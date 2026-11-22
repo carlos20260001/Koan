@@ -227,6 +227,8 @@ InputServer::_InitKeyboardMouseStates()
 	fFrame = fScreen.Frame();
 	if (fFrame == BRect(0, 0, 0, 0))
 		fFrame = BRect(0, 0, 799, 599);
+	fTouchScreen = BRect();
+	fTouchRotation = 0;
 	fMousePos = BPoint((int32)((fFrame.right + 1) / 2),
 		(int32)((fFrame.bottom + 1) / 2));
 
@@ -583,8 +585,16 @@ InputServer::MessageReceived(BMessage* message)
 			if (message->FindInt32("screen_reflection", &reflection) != B_OK)
 				reflection = 0;
 
-			// air/OS: the monitors inside the screen bounds; the parts of
-			// the bounds no monitor shows are kept free of the cursor
+			// where the built-in panel a touch screen is part of is, and
+			// whether its picture is turned (a 2-in-1 standing as a tent)
+			BRect touchScreen;
+			if (message->FindRect("touch_screen", &touchScreen) != B_OK)
+				touchScreen = BRect();
+			fTouchScreen = touchScreen;
+			fTouchRotation = message->GetInt32("touch_rotation", 0);
+
+			// the monitors inside the screen bounds; the parts of the
+			// bounds no monitor shows are kept free of the cursor
 			BRegion displays;
 			BRect displayFrame;
 			for (int32 i = 0; message->FindRect("display_frames", i,
@@ -1877,11 +1887,24 @@ InputServer::_SanitizeEvents(EventList& events)
 						"\n", where.x, where.y, x, y));
 				} else if (event->FindFloat("x", &absX) == B_OK
 					&& event->FindFloat("y", &absY) == B_OK) {
-					// Tablet add-ons are external pen tablets, which keep
-					// their own orientation; panel digitizers come through
-					// the mouse add-on, which applies the panel transform.
-					where.x = absX * fFrame.Width();
-					where.y = absY * fFrame.Height();
+					// The device gives us absolute screen coords in range 0..1;
+					// convert them to absolute screen position
+					// (the message is supposed to contain the original
+					// absolute coordinates as "be:tablet_x/y").
+					BRect area = fFrame;
+					if (event->GetBool("be:display_digitizer", false)) {
+						// A touch screen is on the built-in panel, not on
+						// the desktop around every monitor; a panel shown
+						// upside down has it upside down as well.
+						if (fTouchScreen.IsValid())
+							area = fTouchScreen;
+						if (fTouchRotation == 180) {
+							absX = 1 - absX;
+							absY = 1 - absY;
+						}
+					}
+					where.x = area.left + absX * area.Width();
+					where.y = area.top + absY * area.Height();
 
 					event->RemoveName("x");
 					event->RemoveName("y");

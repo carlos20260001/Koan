@@ -35,8 +35,11 @@ class EventStream {
 		// reflection: B_PANEL_REFLECTION_*. Not pure, so backends that
 		// don't care about rotation or reflection need no change.
 		// displays: the parts of bounds that are monitors (NULL: all).
+		// touchScreen: the built-in panel a touch screen is part of (not
+		// valid: none), touchRotation: its picture's turn (0 or 180).
 		virtual void UpdateScreenBounds(BRect bounds, int32 orientation,
-				int32 reflection = 0, const BRegion* displays = NULL)
+				int32 reflection = 0, const BRegion* displays = NULL,
+				BRect touchScreen = BRect(), int32 touchRotation = 0)
 				{ UpdateScreenBounds(bounds); }
 
 		// Relays the seat pointer constraint (flags: 1 = confined to
@@ -75,7 +78,8 @@ class InputServerStream : public EventStream {
 
 		virtual void UpdateScreenBounds(BRect bounds);
 		virtual void UpdateScreenBounds(BRect bounds, int32 orientation,
-				int32 reflection = 0, const BRegion* displays = NULL);
+				int32 reflection = 0, const BRegion* displays = NULL,
+				BRect touchScreen = BRect(), int32 touchRotation = 0);
 
 		virtual void SetPointerConstraint(uint32 flags,
 				const BRect& rect);

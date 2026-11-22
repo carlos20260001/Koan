@@ -89,18 +89,19 @@ InputManager::PutStream(EventStream* stream)
 
 void
 InputManager::UpdateScreenBounds(BRect bounds, int32 orientation,
-	int32 reflection, const BRegion* displays)
+	int32 reflection, const BRegion* displays, BRect touchScreen,
+	int32 touchRotation)
 {
 	BAutolock _(this);
 
 	for (int32 i = fUsedStreams.CountItems(); i-- > 0;) {
 		fUsedStreams.ItemAt(i)->UpdateScreenBounds(bounds, orientation,
-			reflection, displays);
+			reflection, displays, touchScreen, touchRotation);
 	}
 
 	for (int32 i = fFreeStreams.CountItems(); i-- > 0;) {
 		fFreeStreams.ItemAt(i)->UpdateScreenBounds(bounds, orientation,
-			reflection, displays);
+			reflection, displays, touchScreen, touchRotation);
 	}
 }
 
