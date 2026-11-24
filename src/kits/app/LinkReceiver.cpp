@@ -20,6 +20,7 @@
 #include <string.h>
 #include <new>
 
+#include <AppMisc.h>
 #include <ServerProtocol.h>
 #include <String.h>
 #include <Region.h>
@@ -345,14 +346,21 @@ LinkReceiver::Read(void *data, ssize_t passedSize)
 		area_id sourceArea;
 		memcpy((void*)&sourceArea, fRecvBuffer + fRecvPosition, size);
 
+		// The sender made the area for this data and transferred it to this
+		// team (LinkSender::Attach()), where it may not be mapped yet. The id
+		// is only a number in a message, though: one that is no area, or one
+		// too small for what is asked for, is refused.
 		void* areaAddress = NULL;
 		area_id clonedArea = B_ERROR;
 
 		area_info areaInfo;
-		if (get_area_info(sourceArea, &areaInfo) == B_OK)
+		if (sourceArea < 0 || get_area_info(sourceArea, &areaInfo) < B_OK
+			|| areaInfo.size < (size_t)passedSize) {
+			fReadError = B_BAD_VALUE;
+		} else
 			areaAddress = areaInfo.address;
 
-		if (areaAddress == NULL) {
+		if (fReadError >= B_OK && areaAddress == NULL) {
 			// Area was transferred to us; clone it into our address space.
 			clonedArea = clone_area("recv_area", &areaAddress,
 				B_ANY_ADDRESS, B_READ_AREA | B_WRITE_AREA, sourceArea);
@@ -504,19 +512,29 @@ err:
 status_t
 LinkReceiver::ReadRegion(BRegion* region)
 {
-	status_t status = Read(&region->fCount, sizeof(int32));
+	// The region stays empty unless all of it arrived: a count without its
+	// rectangles (the count is the sender's word) must not be left in it,
+	// some callers use the region whatever is returned here.
+	int32 count = 0;
+	clipping_rect bounds;
+	status_t status = Read(&count, sizeof(int32));
 	if (status >= B_OK)
-		status = Read(&region->fBounds, sizeof(clipping_rect));
-	if (status >= B_OK) {
-		if (!region->_SetSize(region->fCount)) {
+		status = Read(&bounds, sizeof(clipping_rect));
+	if (status >= B_OK && count < 0)
+		status = B_BAD_VALUE;
+	if (status >= B_OK && count > 0) {
+		if (!region->_SetSize(count))
 			status = B_NO_MEMORY;
-		} else if (region->fCount > 0) {
-			status = Read(region->fData,
-				region->fCount * sizeof(clipping_rect));
-		}
-		if (status < B_OK)
-			region->MakeEmpty();
+		else
+			status = Read(region->fData, count * sizeof(clipping_rect));
 	}
+	if (status < B_OK) {
+		region->MakeEmpty();
+		return status;
+	}
+
+	region->fCount = count;
+	region->fBounds = bounds;
 	return status;
 }
 
