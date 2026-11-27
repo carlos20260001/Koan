@@ -402,9 +402,10 @@ public:
 	}
 
 	virtual status_t SendMessageToClient(const BMessage *message,
-			int32 target = B_NULL_TOKEN) const
+			int32 target = B_NULL_TOKEN, bool keep = false) const
 	{
 		(void)target;
+		(void)keep;
 		if (fPopup) {
 			/* A popup's window has no xdg_toplevel of its own: fToplevel
 			 * is its parent's, which must not be closed, configured or

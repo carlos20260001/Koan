@@ -87,6 +87,7 @@ Server(
 		DisplayLayout.cpp
 		DrawState.cpp
 		EventDispatcher.cpp
+		ClientMessageQueue.cpp
 		PowerManager.cpp
 		EventStream.cpp
 		InputManager.cpp

@@ -76,8 +76,12 @@ public:
 									{ return fHandlerMessenger; }
 
 			void				ScreenChanged(const BMessage* message);
+	// virtual: a Wayland client's window answers some messages itself
 	virtual	status_t			SendMessageToClient(const BMessage* message,
-									int32 target = B_NULL_TOKEN) const;
+									int32 target = B_NULL_TOKEN,
+									bool keep = false) const;
+									// keep: never dropped, even for a
+									// client that reads nothing for long
 
 	virtual	::Window*			MakeWindow(BRect frame, const char* name,
 									window_look look, window_feel feel,
