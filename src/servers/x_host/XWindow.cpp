@@ -1,0 +1,491 @@
+/*
+ * Copyright 2026, Koan contributors. All rights reserved.
+ * Distributed under the terms of the MIT License.
+ */
+
+
+#include "XWindow.h"
+
+#include <Message.h>
+#include <Screen.h>
+
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include "KeyMap.h"
+#include "XHost.h"
+
+
+static uint32
+now_ms()
+{
+	return (uint32)(system_time() / 1000);
+}
+
+
+static BRect
+frame_for(const host_geometry& geometry)
+{
+	return BRect(geometry.x, geometry.y,
+		geometry.x + (int32)geometry.width - 1,
+		geometry.y + (int32)geometry.height - 1);
+}
+
+
+// The view the frames are drawn in; everything it receives goes to X.
+class XView : public BView {
+public:
+	XView(XWindow* window, BRect bounds)
+		:
+		BView(bounds, "x", B_FOLLOW_ALL, B_WILL_DRAW),
+		fWindow(window),
+		fButtons(0),
+		fInside(false)
+	{
+		SetViewColor(B_TRANSPARENT_COLOR);
+	}
+
+	virtual void Draw(BRect updateRect)
+	{
+		if (fWindow->fBitmap != NULL)
+			DrawBitmap(fWindow->fBitmap, updateRect, updateRect);
+	}
+
+	virtual void MouseDown(BPoint where)
+	{
+		SetMouseEventMask(B_POINTER_EVENTS, B_NO_POINTER_HISTORY);
+		_Pointer(where, HOST_POINTER_MOTION);
+		_Buttons();
+	}
+
+	virtual void MouseUp(BPoint where)
+	{
+		_Pointer(where, HOST_POINTER_MOTION);
+		_Buttons();
+	}
+
+	virtual void MouseMoved(BPoint where, uint32 transit,
+		const BMessage* dragMessage)
+	{
+		switch (transit) {
+			case B_ENTERED_VIEW:
+				fInside = true;
+				_Pointer(where, HOST_POINTER_ENTER);
+				break;
+			case B_EXITED_VIEW:
+				fInside = false;
+				// A drag keeps the pointer with X until the buttons go up.
+				if (fButtons == 0)
+					_Pointer(where, HOST_POINTER_LEAVE);
+				else
+					_Pointer(where, HOST_POINTER_MOTION);
+				break;
+			default:
+				_Pointer(where, HOST_POINTER_MOTION);
+				break;
+		}
+	}
+
+	virtual void MessageReceived(BMessage* message)
+	{
+		switch (message->what) {
+			case B_MOUSE_WHEEL_CHANGED:
+			{
+				host_scroll scroll = {};
+				scroll.time = now_ms();
+				scroll.dx = message->GetFloat("be:wheel_delta_x", 0);
+				scroll.dy = message->GetFloat("be:wheel_delta_y", 0);
+				fWindow->fConnection->Send(HOST_SCROLL, &scroll,
+					sizeof(scroll));
+				break;
+			}
+			default:
+				BView::MessageReceived(message);
+				break;
+		}
+	}
+
+private:
+	void _Pointer(BPoint where, uint32 kind)
+	{
+		host_pointer pointer = {};
+		pointer.id = kind == HOST_POINTER_LEAVE ? 0 : fWindow->fId;
+		pointer.x = where.x;
+		pointer.y = where.y;
+		pointer.time = now_ms();
+		pointer.kind = kind;
+		fWindow->fConnection->Send(HOST_POINTER, &pointer, sizeof(pointer));
+	}
+
+	// The buttons of the message being handled, against those sent.
+	void _Buttons()
+	{
+		int32 buttons = 0;
+		BMessage* message = Window()->CurrentMessage();
+		if (message != NULL)
+			message->FindInt32("buttons", &buttons);
+
+		static const struct {
+			uint32 bit;
+			uint16 code;
+		} kButtons[] = {
+			{ B_PRIMARY_MOUSE_BUTTON, kButtonLeft },
+			{ B_SECONDARY_MOUSE_BUTTON, kButtonRight },
+			{ B_TERTIARY_MOUSE_BUTTON, kButtonMiddle },
+			{ 1 << 3, kButtonSide },
+			{ 1 << 4, kButtonExtra },
+		};
+		uint32 changed = fButtons ^ (uint32)buttons;
+		for (size_t i = 0; i < sizeof(kButtons) / sizeof(kButtons[0]); i++) {
+			if ((changed & kButtons[i].bit) == 0)
+				continue;
+			host_button button = {};
+			button.time = now_ms();
+			button.button = kButtons[i].code;
+			button.pressed = (buttons & kButtons[i].bit) != 0;
+			fWindow->fConnection->Send(HOST_BUTTON, &button, sizeof(button));
+		}
+		fButtons = (uint32)buttons;
+		if (fButtons == 0 && !fInside) {
+			host_pointer pointer = {};
+			pointer.time = now_ms();
+			pointer.kind = HOST_POINTER_LEAVE;
+			fWindow->fConnection->Send(HOST_POINTER, &pointer,
+				sizeof(pointer));
+		}
+	}
+
+	XWindow*	fWindow;
+	uint32		fButtons;
+	bool		fInside;
+};
+
+
+XWindow::XWindow(XHost* host, const server_mapped& info, const char* title)
+	:
+	BWindow(frame_for(info.geometry), title,
+		info.kind == HOST_WINDOW_POPUP
+			? B_NO_BORDER_WINDOW_LOOK : B_TITLED_WINDOW_LOOK,
+		info.kind == HOST_WINDOW_POPUP
+			? B_FLOATING_ALL_WINDOW_FEEL : B_NORMAL_WINDOW_FEEL,
+		B_ASYNCHRONOUS_CONTROLS | B_NO_WORKSPACE_ACTIVATION
+			| (info.kind == HOST_WINDOW_POPUP
+				? B_AVOID_FOCUS | B_NOT_MOVABLE | B_NOT_RESIZABLE : 0)
+			| ((info.flags & HOST_WINDOW_NOT_RESIZABLE) != 0
+				? B_NOT_RESIZABLE | B_NOT_ZOOMABLE : 0)),
+	fHost(host),
+	fConnection(host->Connection()),
+	fId(info.id),
+	fView(NULL),
+	fBitmap(NULL),
+	fShown(false),
+	fGeneration(0),
+	fMap(NULL),
+	fMapSize(0),
+	fWidth(0),
+	fHeight(0),
+	fStride(0),
+	fApplied(frame_for(info.geometry)),
+	fModifiers(modifiers())
+{
+	fView = new XView(this, Bounds());
+	AddChild(fView);
+	fView->MakeFocus(true);
+
+	float minWidth = info.min_width > 0 ? info.min_width - 1 : 0;
+	float minHeight = info.min_height > 0 ? info.min_height - 1 : 0;
+	float maxWidth = info.max_width > 0 ? info.max_width - 1 : 32767;
+	float maxHeight = info.max_height > 0 ? info.max_height - 1 : 32767;
+	SetSizeLimits(minWidth, maxWidth, minHeight, maxHeight);
+
+	UpdateCursor();
+	// Hidden until its first frame.
+	Hide();
+	Show();
+}
+
+
+XWindow::~XWindow()
+{
+	_ReleaseBacking();
+	delete fBitmap;
+}
+
+
+void
+XWindow::SetBacking(const server_backing& backing, int fd)
+{
+	_ReleaseBacking();
+	size_t slot = (size_t)backing.height * backing.stride;
+	size_t size = slot * HOST_BACKING_SLOTS;
+	void* map = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
+	close(fd);
+	if (map == MAP_FAILED) {
+		fprintf(stderr, "x_host: mapping backing of %llu: %s\n",
+			(unsigned long long)fId, strerror(errno));
+		return;
+	}
+	fMap = (uint8*)map;
+	fMapSize = size;
+	fGeneration = backing.generation;
+	fWidth = backing.width;
+	fHeight = backing.height;
+	fStride = backing.stride;
+
+	BRect bounds(0, 0, fWidth - 1, fHeight - 1);
+	if (fBitmap == NULL || fBitmap->Bounds() != bounds) {
+		delete fBitmap;
+		fBitmap = new BBitmap(bounds, B_RGB32);
+	}
+}
+
+
+void
+XWindow::ShowFrame(const server_frame& frame, const host_rect* damage)
+{
+	host_frame_released release = {};
+	release.id = frame.id;
+	release.generation = frame.generation;
+	release.seq = frame.seq;
+	release.slot = frame.slot;
+
+	if (fMap != NULL && frame.generation == fGeneration
+		&& frame.slot < HOST_BACKING_SLOTS && fBitmap != NULL
+		&& fBitmap->InitCheck() == B_OK) {
+		size_t slot = (size_t)fHeight * fStride;
+		fBitmap->ImportBits(fMap + frame.slot * slot, (int32)slot,
+			(int32)fStride, 0, B_RGB32);
+	}
+	// The bytes are copied: the slot is free again.
+	fConnection->Send(HOST_FRAME_RELEASED, &release, sizeof(release));
+
+	if (frame.damage_count == 0)
+		fView->Invalidate();
+	for (uint32 i = 0; i < frame.damage_count; i++) {
+		const host_rect& r = damage[i];
+		fView->Invalidate(BRect(r.x, r.y, r.x + (int32)r.width - 1,
+			r.y + (int32)r.height - 1));
+	}
+
+	if (!fShown) {
+		fShown = true;
+		Show();
+		if ((Flags() & B_AVOID_FOCUS) == 0)
+			Activate();
+	}
+}
+
+
+void
+XWindow::ApplyGeometry(const host_geometry& geometry)
+{
+	BRect frame = frame_for(geometry);
+	fApplied = frame;
+	if (Frame().LeftTop() != frame.LeftTop())
+		MoveTo(frame.LeftTop());
+	if (Frame().Width() != frame.Width() || Frame().Height() != frame.Height())
+		ResizeTo(frame.Width(), frame.Height());
+}
+
+
+void
+XWindow::ApplyInfo(const server_info& info, const char* title)
+{
+	SetTitle(title);
+	float minWidth = info.min_width > 0 ? info.min_width - 1 : 0;
+	float minHeight = info.min_height > 0 ? info.min_height - 1 : 0;
+	float maxWidth = info.max_width > 0 ? info.max_width - 1 : 32767;
+	float maxHeight = info.max_height > 0 ? info.max_height - 1 : 32767;
+	SetSizeLimits(minWidth, maxWidth, minHeight, maxHeight);
+}
+
+
+void
+XWindow::ApplyRequest(const server_wm_request& request)
+{
+	switch (request.request) {
+		case HOST_WM_ACTIVATE:
+			Activate();
+			break;
+		case HOST_WM_MINIMIZE:
+			BWindow::Minimize(true);
+			break;
+		case HOST_WM_MAXIMIZE:
+		{
+			// The native zoom toggles between the user's frame and the
+			// screen's; ask only when it would change the state.
+			BRect screen = BScreen(this).Frame();
+			bool maximized = Frame().Width() >= screen.Width() - 1
+				&& Frame().Height() >= screen.Height() - 32;
+			if ((request.arg != 0) != maximized)
+				Zoom();
+			break;
+		}
+		case HOST_WM_FULLSCREEN:
+		{
+			if (request.arg != 0) {
+				SetLook(B_NO_BORDER_WINDOW_LOOK);
+				BRect screen = BScreen(this).Frame();
+				MoveTo(screen.LeftTop());
+				ResizeTo(screen.Width(), screen.Height());
+			} else
+				SetLook(B_TITLED_WINDOW_LOOK);
+			break;
+		}
+		default:
+			// Close is the client's own; interactive move and resize from
+			// a client are not supported by the native window system.
+			break;
+	}
+}
+
+
+void
+XWindow::UpdateCursor()
+{
+	if (fView != NULL)
+		fView->SetViewCursor(fHost->Cursor(), true);
+}
+
+
+void
+XWindow::DispatchMessage(BMessage* message, BHandler* handler)
+{
+	// Keys go to X as they are: no window shortcuts, no keyboard
+	// navigation.
+	switch (message->what) {
+		case B_KEY_DOWN:
+		case B_UNMAPPED_KEY_DOWN:
+		case B_KEY_UP:
+		case B_UNMAPPED_KEY_UP:
+		{
+			int32 key = 0;
+			if (message->FindInt32("key", &key) == B_OK) {
+				uint16 code = evdev_for_key(key);
+				if (code != 0) {
+					_Key(code, message->what == B_KEY_DOWN
+						|| message->what == B_UNMAPPED_KEY_DOWN);
+				}
+			}
+			return;
+		}
+		case B_MODIFIERS_CHANGED:
+		{
+			int32 mods = 0;
+			if (message->FindInt32("modifiers", &mods) == B_OK)
+				_Modifiers((uint32)mods);
+			return;
+		}
+	}
+	BWindow::DispatchMessage(message, handler);
+}
+
+
+void
+XWindow::FrameMoved(BPoint origin)
+{
+	if (origin == fApplied.LeftTop())
+		return;
+	_SendConfigure(HOST_MOVED);
+}
+
+
+void
+XWindow::FrameResized(float width, float height)
+{
+	if (width == fApplied.Width() && height == fApplied.Height())
+		return;
+	_SendConfigure(HOST_RESIZED);
+}
+
+
+void
+XWindow::WindowActivated(bool active)
+{
+	if (active) {
+		// Modifiers held while another window was active.
+		_Modifiers(modifiers());
+		host_window window = { fId };
+		fConnection->Send(HOST_ACTIVATED, &window, sizeof(window));
+	} else
+		fConnection->Send(HOST_DEACTIVATED, NULL, 0);
+}
+
+
+void
+XWindow::Minimize(bool minimize)
+{
+	BWindow::Minimize(minimize);
+	host_state state = {};
+	state.id = fId;
+	state.state = minimize ? HOST_STATE_MINIMIZED : 0;
+	fConnection->Send(HOST_STATE_CHANGED, &state, sizeof(state));
+}
+
+
+bool
+XWindow::QuitRequested()
+{
+	// The client decides (WM_DELETE_WINDOW); yserver unmaps the window,
+	// and x_host closes it then.
+	host_window window = { fId };
+	fConnection->Send(HOST_CLOSE_REQUESTED, &window, sizeof(window));
+	return false;
+}
+
+
+void
+XWindow::_SendConfigure(uint16 type)
+{
+	BRect frame = Frame();
+	host_configure configure = {};
+	configure.id = fId;
+	configure.serial = fHost->NextSerial();
+	configure.geometry.x = (int32)frame.left;
+	configure.geometry.y = (int32)frame.top;
+	configure.geometry.width = (uint16)(frame.IntegerWidth() + 1);
+	configure.geometry.height = (uint16)(frame.IntegerHeight() + 1);
+	fApplied = frame;
+	fConnection->Send(type, &configure, sizeof(configure));
+}
+
+
+void
+XWindow::_ReleaseBacking()
+{
+	if (fMap != NULL)
+		munmap(fMap, fMapSize);
+	fMap = NULL;
+	fMapSize = 0;
+}
+
+
+void
+XWindow::_Key(uint16 code, bool pressed)
+{
+	host_key key = {};
+	key.time = now_ms();
+	key.code = code;
+	key.pressed = pressed ? 1 : 0;
+	fConnection->Send(HOST_KEY, &key, sizeof(key));
+}
+
+
+void
+XWindow::_Modifiers(uint32 mods)
+{
+	uint32 changed = fModifiers ^ mods;
+	for (size_t i = 0; i < sizeof(kModifierKeys) / sizeof(kModifierKeys[0]);
+			i++) {
+		if ((changed & kModifierKeys[i].bit) != 0)
+			_Key(kModifierKeys[i].evdev, (mods & kModifierKeys[i].bit) != 0);
+	}
+	// Caps Lock is a lock: one press and release per change.
+	if ((changed & B_CAPS_LOCK) != 0) {
+		_Key(kEvdevCapsLock, true);
+		_Key(kEvdevCapsLock, false);
+	}
+	fModifiers = mods;
+}

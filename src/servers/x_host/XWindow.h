@@ -1,0 +1,78 @@
+/*
+ * Copyright 2026, Koan contributors. All rights reserved.
+ * Distributed under the terms of the MIT License.
+ */
+#ifndef X_WINDOW_H
+#define X_WINDOW_H
+
+
+#include <Bitmap.h>
+#include <View.h>
+#include <Window.h>
+
+#include "HostProtocol.h"
+
+
+class HostConnection;
+class XHost;
+
+
+// One X top-level: a native window whose view shows the frames yserver
+// writes into the shared backing, and sends the view's input back.
+class XWindow : public BWindow {
+public:
+								XWindow(XHost* host, const server_mapped& info,
+									const char* title);
+	virtual						~XWindow();
+
+			uint64				Id() const { return fId; }
+
+	// Called with the window locked, from the connection's reader.
+			void				SetBacking(const server_backing& backing,
+									int fd);
+			void				ShowFrame(const server_frame& frame,
+									const host_rect* damage);
+			void				ApplyGeometry(const host_geometry& geometry);
+			void				ApplyInfo(const server_info& info,
+									const char* title);
+			void				ApplyRequest(const server_wm_request& request);
+			void				UpdateCursor();
+
+	virtual	void				DispatchMessage(BMessage* message,
+									BHandler* handler);
+	virtual	void				FrameMoved(BPoint origin);
+	virtual	void				FrameResized(float width, float height);
+	virtual	void				WindowActivated(bool active);
+	virtual	void				Minimize(bool minimize);
+	virtual	bool				QuitRequested();
+
+private:
+	friend class XView;
+
+			void				_SendConfigure(uint16 type);
+			void				_ReleaseBacking();
+			void				_Key(uint16 code, bool pressed);
+			void				_Modifiers(uint32 modifiers);
+
+			XHost*				fHost;
+			HostConnection*		fConnection;
+			uint64				fId;
+			BView*				fView;
+			BBitmap*			fBitmap;
+			bool				fShown;
+
+			uint64				fGeneration;
+			uint8*				fMap;
+			size_t				fMapSize;
+			uint16				fWidth;
+			uint16				fHeight;
+			uint32				fStride;
+
+			// The geometry yserver last set: the native move or resize it
+			// causes is not sent back.
+			BRect				fApplied;
+			uint32				fModifiers;
+};
+
+
+#endif	// X_WINDOW_H

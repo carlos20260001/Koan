@@ -12,6 +12,8 @@ set(SYSTEM_SERVERS
 	registrar
 	keystore_server
 	notifications_bridge
+	# Only with VOS_WITH_YSERVER (src/servers/x_host).
+	x_host
 )
 VosKeepTargets(SYSTEM_SERVERS)
 ImageInclude("/system/servers" ${SYSTEM_SERVERS})

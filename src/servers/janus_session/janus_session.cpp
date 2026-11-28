@@ -88,6 +88,9 @@ static const KnownServer kFanOutServers[] = {
 	{ "mdns_server",         "application/x-vnd.vos-mdns_server",      false, false },
 	{ "power_daemon",        "application/x-vnd.vos-powermanagement",  false, false },
 	{ "mcp_server",          "application/x-vnd.vos-mcp_server",       false, false },
+	// X programs as native windows (PORTING.md M12); only in builds
+	// with VOS_WITH_YSERVER.
+	{ "x_host",              "application/x-vnd.vos-x_host",           false, false },
 	{ NULL, NULL, false, false }
 };
 

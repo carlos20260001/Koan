@@ -777,7 +777,7 @@ Waves (each on its own `port/*` branch, merged here when green):
             | ps, top, watch, df, mount, unmount, clear, pidof, logger, renice, vmstat, shutdown, badblocks, setarch, fstrim, eject | (c), open | Debian's procps/util-linux/coreutils/ncurses/systemd own these names in the image; the sources read kernel team/VM/device info (`get_next_team_info`, `B_TRIM_DEVICE`, ...). A port needs `/proc`, `FITRIM`, `CDROMEJECT` and a non-colliding name |
             | fdinfo, safemode, rescan, ramdisk, resizefs, checkfs, boot_process_done, autologin | (c), open | old-kernel interfaces: `/proc/<pid>/fd`, kernel command line, udev trigger, `brd`/zram, `resize2fs`-style helpers, fsck, launch_daemon targets → systemd, display-manager autologin |
             | comm, id, logname, printenv, tty | (c), open | not in air/OS's Jamfile either; coreutils provides them |
-            | addattr, keystore, locale, pc, query, xclientsig, jam | (a) | ported; `locale` built, not installed (libc-bin owns it) |
+            | addattr, keystore, locale, pc, query, jam | (a) | ported (xclientsig removed 2026-11-28, M12); `locale` built, not installed (libc-bin owns it) |
             | bfs_tools (+lib) | (a) | ported: bfsinfo chkindex bfswhich recover read a BFS image/device with file I/O |
             | desklink, media_client | (a) | ported on the classic `libmedia`; media_client built, not installed (a test client) |
             | keymap | (a) | ported (target `keymap_cli`; `keymap` is the host compiler) |
@@ -1064,6 +1064,64 @@ VitruvianOS's `drm`/`fbdev` backends stay as fallbacks (user, 2026-11-22).
   (`src/add-ons/accelerants`, `kernel/drivers/graphics`, built only with
   `VOS_WITH_HAIKU_GPU_DRIVERS`), which no Linux profile uses.
 
+### M12 - X11 through yserver, rootless, as an app_server add-on (user, 2026-11-28)
+
+Decision: X11 programs are served by [yserver](https://github.com/joske/yserver)
+(MIT, Rust) running **rootless**: every X top-level window is its own native
+BWindow, the way yserver already does it on its other desktop hosts. None of
+VitruvianOS's X11 code stays: the X client attach library (`src/libs/xclient`,
+`libvos_x_client`) and `xclientsig` are removed (this commit), so X programs get
+no roster registration and `vos-desktop-sync` launchers no computed signature
+until M13.
+
+- [x] **P0 — Toolchain:** Rust 1.99.1 pinned in `docker/Dockerfile` (rustup-init
+      checked against its published digest; `RUSTUP_TOOLCHAIN` overrides yserver's
+      `rust-toolchain.toml`, which names `stable`), clippy, `glslc`, `libxshmfence-dev`,
+      `libfontconfig-dev`. Crates vendored in the fork (`vendor/`, Linux x86_64/aarch64
+      only, `cargo vendor-filterer`, 119 MB) with an offline cargo config. Option
+      `VOS_WITH_YSERVER` (default `OFF`, `src/servers/x_host/CMakeLists.txt`); pass it
+      with `VOS_CMAKE_EXTRA_OPTS="-DVOS_WITH_YSERVER=ON"`. Native builds only.
+- [x] **P1 — Source:** fork `carlos20260001/yserver` as the `3rdparty/yserver`
+      submodule, branch `koan` (upstream master + vendored crates); the host work on
+      `feat/native-host`.
+- [x] **P2 — Socket host** (Rust, the fork's
+      `crates/yserver/src/rootless/socket_host.rs`, spec
+      `docs/superpowers/specs/2026-11-28-socket-host-design.md`): yserver `--host-fd N`
+      runs card-less and rootless with no DRM card, console or libinput; a
+      `DisplayHost` over one `SOCK_SEQPACKET` socket; CPU frames through a sealed memfd
+      of two slots per top-level; input as evdev codes. Protocol:
+      `src/servers/x_host/HostProtocol.h` (version 1). 7 unit tests over a real socket
+      pair; clippy `--all-targets -D warnings` clean.
+- [ ] **P3 — Native shell** (`src/servers/x_host`, `/system/servers/x_host`): written
+      — BApplication, one BWindow + BView per X top-level, frames copied into a
+      BBitmap, pointer/buttons/wheel/keys (key codes through the keyboard add-on's
+      evdev table, modifiers from `B_MODIFIERS_CHANGED`), move/resize with serials,
+      activate, minimise, close through the client, cursors. Not run yet. Missing:
+      clipboard, shapes, interactive move/resize requested by clients, stacking from X,
+      scale factors other than 1.
+- [ ] **P4 — Start and detection:** written — `janus_session` starts `x_host` with the
+      login (non-essential, skipped when not installed). `x_host` uses an X server
+      already serving `DISPLAY` or a live `/tmp/.X11-unix/X*`, else starts yserver
+      (`-displayfd`), and publishes the display in `$XDG_RUNTIME_DIR/vos-x-display`,
+      read by `/system/data/profile.d/vos-x-display.sh` for shells. Programs started
+      from Deskbar/Tracker do not get `DISPLAY` yet (their environment is set at
+      login).
+- [ ] **P5 — GPU:** yserver renders through Vulkan only. `x_host` sets
+      `YSERVER_ALLOW_SOFTWARE_VULKAN=1` when there is no render node; mesa/nvidia
+      profiles use their ICD. Native Vulkan surfaces on BViews come with M11 P6
+      (user, 2026-11-28: later).
+- [ ] **P6 — Tests:** xterm, xeyes, a GTK 3 and a Qt program on X11 in QEMU; map,
+      move, resize, close, focus, clipboard, scaling at 1.0/1.25/1.5/1.75.
+- Not wanted: Xorg, Xwayland, or a Wayland server in app_server.
+
+### M13 - Native freedesktop `.desktop` support (user, 2026-11-28)
+
+Replaces the shell workaround in `data/libexec/vos-desktop-sync` with native
+support: the roster/registrar and Tracker read `.desktop` entries (Exec, Icon,
+MimeType, StartupWMClass, single-instance hints) directly, so X and other
+foreign programs get stable signatures, icons and file types without
+generated launchers. Scope and owner to decide.
+
 ### Not started (later milestones)
 - Kits (`libbe`) and `input_server` on CMake, needed before M5 can link
 - app_server on DRM, registrar, the rest of the VitruvianOS userland
@@ -1114,3 +1172,5 @@ VitruvianOS's `drm`/`fbdev` backends stay as fallbacks (user, 2026-11-22).
 | 2026-11-22 | (this commit) | Restored the tablet, wacom, virtio, serial_mouse and LE-mouse input device add-ons that `ad30c6701c` deleted (25 files, Jamfiles included): user rule, userland code is ported or kept open, never deleted. Classified (c) open, kept; their Jamfiles have no parent including them, like easypen's |
 | 2026-11-22 | `1daa73351d` | Command-line tools on CMake (`port/bin`): `src/bin` built in the normal pass from CMakeLists written off air/OS's Jamfiles; upstream's Linux fixes for 15 tools and its jam/seticon/setapptype/xclientsig; driveinfo on block ioctls + sysfs, listdev on the Devices sysfs/udev wrapper, Mail's Fortune filter on `/bin/fortune_vos`. BIN_DIRECTORY builds all but vos-signature-migrate (and screenshot_cli, installed by apps.cmake); 30 more commands in BIN_COMMANDS. Kept open, nothing deleted: getarch, Debian-colliding tools, old-kernel tools, cddb_lookup, consoled, hardware tools, mkfs, makebootable, writembr, multiuser, pkgman, unzip, debug, network tools but wakeonlan. Compile-only Release build: ninja exit 0, `ldd -r` 110/110 0 not found/0 undefined, ctest 23 passed, 2 skipped; pipeline (`VOS_IMAGE_TYPES=none`) exit 0. Jamfiles: 391 |
 | 2026-11-23 | `e3875218cd` | VitruvianOS's GL kit and renderer chooser removed (`port/gl-cleanup`): `src/kits/opengl`, `headers/os/opengl`, `headers/private/opengl`, hwaccel's `GLRendererSelect`/`GLRendererPriority` (hwaccel keeps `Overclock`), `fake_renderer` test; air/OS's Mesa hgl (`libGL-hgl` + Zink add-on, `vos-mesa-hgl`) is the only GL stack. `GL-hgl` gives Mesa's patched `HaikuGL` headers to GLTeapot, Terminal-OpenGL and the GL savers; Mesa configured again without the removed include dirs. Compile-only Release build (`VOS_BUILD_TESTS=ON`): pipeline exit 0, "Mesa hgl: ON", ninja no-op rerun exit 0, `ldd -r` of libGL-hgl, Zink, GLTeapot, Terminal-OpenGL, flurry/glife/gravity 0 not found/0 undefined (chroot loader), ninja deps show Mesa's `HaikuGL/GLView.h`, ctest 23 passed, 2 skipped. Kept, open: `data/system/data/opengl/zink_quirks`, `src/tests/kits/opengl`, `src/tests/add-ons/opengl/Jamfile`, `-I…/headers/os/opengl` in `data/develop/vos.specs` |
+| 2026-11-28 | `3efa37f3d1` | VitruvianOS's X11 code removed: `src/libs/xclient` (`libvos_x_client`), `src/bin/xclientsig`, their profile/list entries and `vos-desktop-sync`'s signature call. X11 to come from yserver (M12); native `.desktop` support is M13 |
+| 2026-11-28 | (this commit) | M12 started: yserver fork `carlos20260001/yserver` as `3rdparty/yserver` (branch `koan`: vendored crates; `feat/native-host`: `--host-fd` socket host), pinned Rust 1.99.1 + glslc in the build image, `VOS_WITH_YSERVER` (default OFF), `src/servers/x_host` (protocol header, native window host), janus_session fan-out, `vos-x-display.sh`. Compile-only Release pipeline with `-DVOS_WITH_YSERVER=ON` exit 0; socket host tests 7/7, clippy clean; not run in QEMU |

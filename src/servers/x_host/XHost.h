@@ -1,0 +1,84 @@
+/*
+ * Copyright 2026, Koan contributors. All rights reserved.
+ * Distributed under the terms of the MIT License.
+ */
+#ifndef X_HOST_H
+#define X_HOST_H
+
+
+#include <Application.h>
+#include <Cursor.h>
+#include <Locker.h>
+#include <OS.h>
+
+#include <map>
+#include <sys/types.h>
+
+#include "HostProtocol.h"
+
+
+class XWindow;
+
+
+// The link to yserver: one SOCK_SEQPACKET socket, written from any thread.
+class HostConnection {
+public:
+								HostConnection(int socket);
+								~HostConnection();
+
+			int					Socket() const { return fSocket; }
+			status_t			Send(uint16 type, const void* body,
+									size_t size);
+
+private:
+			int					fSocket;
+			BLocker				fLock;
+};
+
+
+// Shows every X top-level of a rootless yserver as a native window
+// (PORTING.md M12): starts yserver with one end of a socket pair, reads
+// what it says on its own thread, and sends the windows' input back.
+class XHost : public BApplication {
+public:
+								XHost();
+	virtual						~XHost();
+
+	virtual	void				ReadyToRun();
+	virtual	bool				QuitRequested();
+
+			HostConnection*		Connection() { return fConnection; }
+			const BCursor*		Cursor() const { return fCursor; }
+
+			uint64				NextSerial();
+
+private:
+	static	status_t			_ReaderEntry(void* data);
+			void				_Reader();
+			void				_Handle(uint16 type, const uint8* body,
+									size_t size, int fd);
+
+			bool				_UseRunningServer();
+			status_t			_StartServer();
+			void				_PublishDisplay(const char* display);
+			void				_SendHello();
+
+			XWindow*			_Window(uint64 id);
+			void				_RemoveWindow(uint64 id);
+			void				_Mapped(const uint8* body, size_t size);
+			void				_SetCursor(const uint8* body, size_t size);
+
+			HostConnection*		fConnection;
+			pid_t				fServer;
+			thread_id			fReader;
+			int					fDisplayPipe;
+
+			BLocker				fWindowsLock;
+			std::map<uint64, XWindow*> fWindows;
+
+			BCursor*			fCursor;
+			uint64				fSerial;
+};
+
+
+#endif	// X_HOST_H

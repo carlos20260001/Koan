@@ -79,6 +79,38 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     meson python3-mako libvulkan-dev libzstd-dev patch \
     && rm -rf /var/lib/apt/lists/*
 
+# The X server (3rdparty/yserver, built with VOS_WITH_YSERVER): its shader
+# compiler and the libraries it links besides those above, and a pinned
+# Rust toolchain. rustup-init is checked against the digest published next
+# to it; the toolchain version is the one the yserver branch is tested on.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    glslc libxshmfence-dev libfontconfig-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG RUSTUP_VERSION=1.28.2
+ARG RUST_VERSION=1.99.1
+# RUSTUP_TOOLCHAIN wins over a project's rust-toolchain.toml (yserver's
+# names "stable"), so a build never downloads another toolchain.
+ENV RUSTUP_HOME=/opt/rust/rustup \
+    CARGO_HOME=/opt/rust/cargo \
+    RUSTUP_TOOLCHAIN=$RUST_VERSION \
+    PATH=/opt/rust/cargo/bin:$PATH
+RUN case "$(dpkg --print-architecture)" in \
+        amd64) triple=x86_64-unknown-linux-gnu ;; \
+        arm64) triple=aarch64-unknown-linux-gnu ;; \
+        *) echo "no Rust toolchain for $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac \
+    && url="https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/${triple}/rustup-init" \
+    && curl --proto '=https' --tlsv1.2 -fsSL "$url" -o /tmp/rustup-init \
+    && curl --proto '=https' --tlsv1.2 -fsSL "$url.sha256" \
+        | awk '{ print $1 "  /tmp/rustup-init" }' | sha256sum -c - \
+    && chmod +x /tmp/rustup-init \
+    && /tmp/rustup-init -y --no-modify-path --profile minimal --component clippy \
+        --default-toolchain "$RUST_VERSION" \
+    && rm /tmp/rustup-init \
+    && chmod -R a+rX /opt/rust \
+    && rustc --version && cargo --version
+
 # Translator add-ons (src/add-ons/translators): the image codecs not
 # already installed above (PNG, JPEG, TIFF, WebP and AVIF are).
 RUN apt-get update && apt-get install -y --no-install-recommends \

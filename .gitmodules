@@ -6,3 +6,7 @@
 	path = 3rdparty/mesa
 	url = https://github.com/X547/mesa.git
 	shallow = true
+[submodule "3rdparty/yserver"]
+	path = 3rdparty/yserver
+	url = https://github.com/carlos20260001/yserver.git
+	branch = koan
