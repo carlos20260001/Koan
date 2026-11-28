@@ -9,12 +9,12 @@
 #include <Message.h>
 #include <Screen.h>
 
+#include <algorithm>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
-#include "KeyMap.h"
 #include "XHost.h"
 
 
@@ -181,6 +181,7 @@ XWindow::XWindow(XHost* host, const server_mapped& info, const char* title)
 	fView(NULL),
 	fBitmap(NULL),
 	fShown(false),
+	fPlaced(false),
 	fGeneration(0),
 	fMap(NULL),
 	fMapSize(0),
@@ -188,8 +189,29 @@ XWindow::XWindow(XHost* host, const server_mapped& info, const char* title)
 	fHeight(0),
 	fStride(0),
 	fApplied(frame_for(info.geometry)),
-	fModifiers(modifiers())
+	fModifiers(modifiers()),
+	fLastSerial(0)
 {
+	modifier_keys(fModifierKeys);
+
+	// X programs that state no position are mapped at the origin and
+	// left to the window manager: cascade them below the title tabs.
+	if (info.kind == HOST_WINDOW_MANAGED && info.geometry.x == 0
+		&& info.geometry.y == 0) {
+		static int32 sCascade = 0;
+		BRect screen = BScreen(this).Frame();
+		float x = 48 + (sCascade % 8) * 32;
+		float y = 64 + (sCascade % 8) * 32;
+		sCascade++;
+		if (x + Frame().Width() > screen.right)
+			x = std::max(0.0f, screen.right - Frame().Width());
+		if (y + Frame().Height() > screen.bottom)
+			y = std::max(32.0f, screen.bottom - Frame().Height());
+		MoveTo(x, y);
+		fApplied = Frame();
+		fPlaced = true;
+	}
+
 	fView = new XView(this, Bounds());
 	AddChild(fView);
 	fView->MakeFocus(true);
@@ -279,8 +301,12 @@ XWindow::ShowFrame(const server_frame& frame, const host_rect* damage)
 
 
 void
-XWindow::ApplyGeometry(const host_geometry& geometry)
+XWindow::ApplyGeometry(const host_geometry& geometry, uint64 acked)
 {
+	// The answer to a move sent before a later resize (a zoom sends both)
+	// has the old size: the later answer follows.
+	if (acked != 0 && acked < fLastSerial)
+		return;
 	BRect frame = frame_for(geometry);
 	fApplied = frame;
 	if (Frame().LeftTop() != frame.LeftTop())
@@ -437,17 +463,32 @@ XWindow::QuitRequested()
 
 
 void
+XWindow::SendPosition()
+{
+	_SendConfigure(HOST_MOVED);
+}
+
+
+void
 XWindow::_SendConfigure(uint16 type)
 {
 	BRect frame = Frame();
 	host_configure configure = {};
 	configure.id = fId;
 	configure.serial = fHost->NextSerial();
+	fLastSerial = configure.serial;
 	configure.geometry.x = (int32)frame.left;
 	configure.geometry.y = (int32)frame.top;
 	configure.geometry.width = (uint16)(frame.IntegerWidth() + 1);
 	configure.geometry.height = (uint16)(frame.IntegerHeight() + 1);
-	fApplied = frame;
+	// Only what this message tells yserver: a zoom moves and resizes
+	// before either hook runs, and the resize must still be sent.
+	if (type == HOST_MOVED)
+		fApplied.OffsetTo(frame.LeftTop());
+	else {
+		fApplied.right = fApplied.left + frame.Width();
+		fApplied.bottom = fApplied.top + frame.Height();
+	}
 	fConnection->Send(type, &configure, sizeof(configure));
 }
 
@@ -477,10 +518,11 @@ void
 XWindow::_Modifiers(uint32 mods)
 {
 	uint32 changed = fModifiers ^ mods;
-	for (size_t i = 0; i < sizeof(kModifierKeys) / sizeof(kModifierKeys[0]);
-			i++) {
-		if ((changed & kModifierKeys[i].bit) != 0)
-			_Key(kModifierKeys[i].evdev, (mods & kModifierKeys[i].bit) != 0);
+	for (int i = 0; i < kModifierKeyCount; i++) {
+		if ((changed & fModifierKeys[i].bit) != 0) {
+			_Key(fModifierKeys[i].evdev,
+				(mods & fModifierKeys[i].bit) != 0);
+		}
 	}
 	// Caps Lock is a lock: one press and release per change.
 	if ((changed & B_CAPS_LOCK) != 0) {

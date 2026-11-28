@@ -1475,7 +1475,9 @@ fanout_thread(void*)
 			// air/OS session services (kFanOutServers)
 			"media_controls_server", "osd_server", "quick_look_server",
 			"accessibility_server", "location_server", "mdns_server",
-			"power_daemon", "mcp_server", NULL
+			"power_daemon", "mcp_server",
+			// X programs as native windows (PORTING.md M12)
+			"x_host", NULL
 		};
 		for (int i = 0; kFanOut[i] != NULL; i++)
 			fire_launch(kFanOut[i]);

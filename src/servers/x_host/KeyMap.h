@@ -9,6 +9,8 @@
 #include <InterfaceDefs.h>
 #include <SupportDefs.h>
 
+#include <stdlib.h>
+
 // The keyboard add-on's evdev -> key code table, inverted: B_KEY_DOWN's
 // "key" back to the evdev code yserver takes.
 #include "LinuxKeycodeMap.h"
@@ -34,23 +36,54 @@ evdev_for_key(int32 key)
 
 
 // The modifier keys, which come as B_MODIFIERS_CHANGED and not as key
-// events: each side's bit and the evdev code of the key that sets it in
-// the default keymap.
+// events: each role's bit, and the evdev code of the physical key the
+// active keymap gives that role (a keymap may swap Control and Command).
 struct ModifierKey {
 	uint32	bit;
 	uint16	evdev;
 };
 
-static const ModifierKey kModifierKeys[] = {
-	{ B_LEFT_SHIFT_KEY,		42 },	// KEY_LEFTSHIFT
-	{ B_RIGHT_SHIFT_KEY,	54 },	// KEY_RIGHTSHIFT
-	{ B_LEFT_CONTROL_KEY,	29 },	// KEY_LEFTCTRL
-	{ B_RIGHT_CONTROL_KEY,	97 },	// KEY_RIGHTCTRL
-	{ B_LEFT_COMMAND_KEY,	56 },	// KEY_LEFTALT
-	{ B_RIGHT_COMMAND_KEY,	100 },	// KEY_RIGHTALT
-	{ B_LEFT_OPTION_KEY,	125 },	// KEY_LEFTMETA
-	{ B_RIGHT_OPTION_KEY,	126 },	// KEY_RIGHTMETA
-};
+static const int kModifierKeyCount = 8;
+
+// Fills `keys` from the active keymap; the default layout's keys where
+// the keymap cannot be read.
+static inline void
+modifier_keys(ModifierKey keys[kModifierKeyCount])
+{
+	static const ModifierKey kDefaults[kModifierKeyCount] = {
+		{ B_LEFT_SHIFT_KEY,		42 },	// KEY_LEFTSHIFT
+		{ B_RIGHT_SHIFT_KEY,	54 },	// KEY_RIGHTSHIFT
+		{ B_LEFT_CONTROL_KEY,	29 },	// KEY_LEFTCTRL
+		{ B_RIGHT_CONTROL_KEY,	97 },	// KEY_RIGHTCTRL
+		{ B_LEFT_COMMAND_KEY,	56 },	// KEY_LEFTALT
+		{ B_RIGHT_COMMAND_KEY,	100 },	// KEY_RIGHTALT
+		{ B_LEFT_OPTION_KEY,	125 },	// KEY_LEFTMETA
+		{ B_RIGHT_OPTION_KEY,	126 },	// KEY_RIGHTMETA
+	};
+	for (int i = 0; i < kModifierKeyCount; i++)
+		keys[i] = kDefaults[i];
+
+	key_map* map = NULL;
+	char* chars = NULL;
+	get_key_map(&map, &chars);
+	if (map == NULL) {
+		free(chars);
+		return;
+	}
+	const uint32 physical[kModifierKeyCount] = {
+		map->left_shift_key, map->right_shift_key,
+		map->left_control_key, map->right_control_key,
+		map->left_command_key, map->right_command_key,
+		map->left_option_key, map->right_option_key,
+	};
+	for (int i = 0; i < kModifierKeyCount; i++) {
+		uint16 code = evdev_for_key((int32)physical[i]);
+		if (code != 0)
+			keys[i].evdev = code;
+	}
+	free(map);
+	free(chars);
+}
 
 static const uint16 kEvdevCapsLock = 58;	// KEY_CAPSLOCK
 

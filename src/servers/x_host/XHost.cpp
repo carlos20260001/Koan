@@ -424,7 +424,7 @@ XHost::_Handle(uint16 type, const uint8* body, size_t size, int fd)
 			server_configured configured
 				= body_as<server_configured>(body, size);
 			if (XWindow* window = _Window(configured.id)) {
-				window->ApplyGeometry(configured.geometry);
+				window->ApplyGeometry(configured.geometry, configured.acked);
 				window->Unlock();
 			}
 			break;
@@ -569,6 +569,12 @@ XHost::_Mapped(const uint8* body, size_t size)
 
 	host_window ready = { info.id };
 	fConnection->Send(HOST_WINDOW_READY, &ready, sizeof(ready));
+
+	if (window->Lock()) {
+		if (window->WasPlaced())
+			window->SendPosition();
+		window->Unlock();
+	}
 }
 
 

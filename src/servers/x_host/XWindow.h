@@ -11,6 +11,7 @@
 #include <Window.h>
 
 #include "HostProtocol.h"
+#include "KeyMap.h"
 
 
 class HostConnection;
@@ -26,13 +27,18 @@ public:
 	virtual						~XWindow();
 
 			uint64				Id() const { return fId; }
+			// Moved from where X put it to a free spot on screen: yserver
+			// must hear the new position.
+			bool				WasPlaced() const { return fPlaced; }
+			void				SendPosition();
 
 	// Called with the window locked, from the connection's reader.
 			void				SetBacking(const server_backing& backing,
 									int fd);
 			void				ShowFrame(const server_frame& frame,
 									const host_rect* damage);
-			void				ApplyGeometry(const host_geometry& geometry);
+			void				ApplyGeometry(const host_geometry& geometry,
+									uint64 acked);
 			void				ApplyInfo(const server_info& info,
 									const char* title);
 			void				ApplyRequest(const server_wm_request& request);
@@ -60,6 +66,7 @@ private:
 			BView*				fView;
 			BBitmap*			fBitmap;
 			bool				fShown;
+			bool				fPlaced;
 
 			uint64				fGeneration;
 			uint8*				fMap;
@@ -72,6 +79,10 @@ private:
 			// causes is not sent back.
 			BRect				fApplied;
 			uint32				fModifiers;
+			// The serial of the last move or resize sent: an answer to an
+			// older one carries a geometry already superseded.
+			uint64				fLastSerial;
+			ModifierKey			fModifierKeys[8];
 };
 
 

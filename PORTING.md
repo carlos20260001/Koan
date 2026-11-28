@@ -1092,26 +1092,35 @@ until M13.
       of two slots per top-level; input as evdev codes. Protocol:
       `src/servers/x_host/HostProtocol.h` (version 1). 7 unit tests over a real socket
       pair; clippy `--all-targets -D warnings` clean.
-- [ ] **P3 — Native shell** (`src/servers/x_host`, `/system/servers/x_host`): written
-      — BApplication, one BWindow + BView per X top-level, frames copied into a
+- [x] **P3 — Native shell** (`src/servers/x_host`, `/system/servers/x_host`):
+      BApplication, one BWindow + BView per X top-level, frames copied into a
       BBitmap, pointer/buttons/wheel/keys (key codes through the keyboard add-on's
-      evdev table, modifiers from `B_MODIFIERS_CHANGED`), move/resize with serials,
-      activate, minimise, close through the client, cursors. Not run yet. Missing:
-      clipboard, shapes, interactive move/resize requested by clients, stacking from X,
-      scale factors other than 1.
-- [ ] **P4 — Start and detection:** written — `janus_session` starts `x_host` with the
-      login (non-essential, skipped when not installed). `x_host` uses an X server
-      already serving `DISPLAY` or a live `/tmp/.X11-unix/X*`, else starts yserver
-      (`-displayfd`), and publishes the display in `$XDG_RUNTIME_DIR/vos-x-display`,
-      read by `/system/data/profile.d/vos-x-display.sh` for shells. Programs started
-      from Deskbar/Tracker do not get `DISPLAY` yet (their environment is set at
-      login).
+      evdev table, modifiers from the active keymap's physical keys), move/resize
+      with serials (stale answers dropped), activate, minimise, zoom, close through
+      the client, cursors, override-redirect popups as borderless windows, and
+      windows X maps at the origin cascaded below the title tabs. Missing:
+      clipboard, shapes, interactive move/resize requested by clients, stacking from
+      X, scale factors other than 1.
+- [x] **P4 — Start and detection:** `janus_session` starts `x_host` with the login
+      (fan-out list; non-essential, skipped when not installed). `x_host` uses an X
+      server already serving `DISPLAY` or a live `/tmp/.X11-unix/X*`, else starts
+      yserver (`-displayfd`), and publishes the display in
+      `$XDG_RUNTIME_DIR/vos-x-display`, read by
+      `/system/data/profile.d/vos-x-display.sh` for shells. Programs started from
+      Deskbar/Tracker do not get `DISPLAY` yet (their environment is set at login).
 - [ ] **P5 — GPU:** yserver renders through Vulkan only. `x_host` sets
       `YSERVER_ALLOW_SOFTWARE_VULKAN=1` when there is no render node; mesa/nvidia
       profiles use their ICD. Native Vulkan surfaces on BViews come with M11 P6
       (user, 2026-11-28: later).
-- [ ] **P6 — Tests:** xterm, xeyes, a GTK 3 and a Qt program on X11 in QEMU; map,
-      move, resize, close, focus, clipboard, scaling at 1.0/1.25/1.5/1.75.
+- [ ] **P6 — Tests:** QEMU (headless, virtio-vga without a render node, yserver on
+      lavapipe), 2026-11-28, Release ISO with `-DVOS_WITH_YSERVER=ON`: x_host starts
+      with the login and serves `:0`; xclock, xeyes and xterm map as native windows
+      at the placed positions (X agrees, `xwininfo`); typing incl. Shift, Ctrl+C;
+      pointer tracking (xeyes); native drag-move and zoom reach X; X-side move/resize
+      (`xdotool`) moves the native window; close button closes the client; xterm's
+      Ctrl-click menu shows as a popup at the right place. Not yet: native
+      corner-drag resize (not reproduced with the test harness), GTK 3 / Qt
+      programs, clipboard, scaling at 1.25/1.5/1.75, real hardware.
 - Not wanted: Xorg, Xwayland, or a Wayland server in app_server.
 
 ### M13 - Native freedesktop `.desktop` support (user, 2026-11-28)
@@ -1173,4 +1182,5 @@ generated launchers. Scope and owner to decide.
 | 2026-11-22 | `1daa73351d` | Command-line tools on CMake (`port/bin`): `src/bin` built in the normal pass from CMakeLists written off air/OS's Jamfiles; upstream's Linux fixes for 15 tools and its jam/seticon/setapptype/xclientsig; driveinfo on block ioctls + sysfs, listdev on the Devices sysfs/udev wrapper, Mail's Fortune filter on `/bin/fortune_vos`. BIN_DIRECTORY builds all but vos-signature-migrate (and screenshot_cli, installed by apps.cmake); 30 more commands in BIN_COMMANDS. Kept open, nothing deleted: getarch, Debian-colliding tools, old-kernel tools, cddb_lookup, consoled, hardware tools, mkfs, makebootable, writembr, multiuser, pkgman, unzip, debug, network tools but wakeonlan. Compile-only Release build: ninja exit 0, `ldd -r` 110/110 0 not found/0 undefined, ctest 23 passed, 2 skipped; pipeline (`VOS_IMAGE_TYPES=none`) exit 0. Jamfiles: 391 |
 | 2026-11-23 | `e3875218cd` | VitruvianOS's GL kit and renderer chooser removed (`port/gl-cleanup`): `src/kits/opengl`, `headers/os/opengl`, `headers/private/opengl`, hwaccel's `GLRendererSelect`/`GLRendererPriority` (hwaccel keeps `Overclock`), `fake_renderer` test; air/OS's Mesa hgl (`libGL-hgl` + Zink add-on, `vos-mesa-hgl`) is the only GL stack. `GL-hgl` gives Mesa's patched `HaikuGL` headers to GLTeapot, Terminal-OpenGL and the GL savers; Mesa configured again without the removed include dirs. Compile-only Release build (`VOS_BUILD_TESTS=ON`): pipeline exit 0, "Mesa hgl: ON", ninja no-op rerun exit 0, `ldd -r` of libGL-hgl, Zink, GLTeapot, Terminal-OpenGL, flurry/glife/gravity 0 not found/0 undefined (chroot loader), ninja deps show Mesa's `HaikuGL/GLView.h`, ctest 23 passed, 2 skipped. Kept, open: `data/system/data/opengl/zink_quirks`, `src/tests/kits/opengl`, `src/tests/add-ons/opengl/Jamfile`, `-I…/headers/os/opengl` in `data/develop/vos.specs` |
 | 2026-11-28 | `3efa37f3d1` | VitruvianOS's X11 code removed: `src/libs/xclient` (`libvos_x_client`), `src/bin/xclientsig`, their profile/list entries and `vos-desktop-sync`'s signature call. X11 to come from yserver (M12); native `.desktop` support is M13 |
-| 2026-11-28 | (this commit) | M12 started: yserver fork `carlos20260001/yserver` as `3rdparty/yserver` (branch `koan`: vendored crates; `feat/native-host`: `--host-fd` socket host), pinned Rust 1.99.1 + glslc in the build image, `VOS_WITH_YSERVER` (default OFF), `src/servers/x_host` (protocol header, native window host), janus_session fan-out, `vos-x-display.sh`. Compile-only Release pipeline with `-DVOS_WITH_YSERVER=ON` exit 0; socket host tests 7/7, clippy clean; not run in QEMU |
+| 2026-11-28 | `a5d7c12a30` | M12 started: yserver fork `carlos20260001/yserver` as `3rdparty/yserver` (branch `koan`: vendored crates; `feat/native-host`: `--host-fd` socket host), pinned Rust 1.99.1 + glslc in the build image, `VOS_WITH_YSERVER` (default OFF), `src/servers/x_host` (protocol header, native window host), janus_session fan-out, `vos-x-display.sh`. Compile-only Release pipeline with `-DVOS_WITH_YSERVER=ON` exit 0; socket host tests 7/7, clippy clean; not run in QEMU |
+| 2026-11-28 | (this commit) | M12 in QEMU (Release ISO, lavapipe): x_host autostarts from janus_session's fan-out list, X windows map, draw, type, move, zoom, close and pop up menus. Fixes from the run: fan-out entry, placement of windows X maps at the origin, global coordinate policy for the socket host (fork `71b289ed`), modifiers from the active keymap's physical keys, stale configure answers and zoom resizes |
