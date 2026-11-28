@@ -10,7 +10,7 @@ if(NOT BUILDTOOLS_MODE STREQUAL "1")
 foreach(_dir
 		addattr bfs_tools desklink jam keymap keystore listdev listusb locale
 		mail_utils media_client network neural package package_repo pc query
-		rc screen_blanker screenmode xclientsig)
+		rc screen_blanker screenmode)
 	add_subdirectory(${_dir})
 endforeach()
 

@@ -5,9 +5,9 @@
 # Puts the applications installed from .desktop entries (Debian packages,
 # flatpak exports) into the Deskbar Applications menu: one small launcher
 # per entry: a symlink to the program, with the icon taken from the entry's
-# Icon=. The program gets the signature xclientsig computes and the argv-only
-# single launch flags. Entries it made are listed in a manifest; stale ones are
-# removed, others never touched.
+# Icon=. The program gets the argv-only single launch flags. Entries it
+# made are listed in a manifest; stale ones are removed, others never
+# touched.
 # dpkg runs this through the vos trigger on the applications directories
 # and from postinst.
 #
@@ -184,7 +184,6 @@ for dir in $DIRS; do
 			forget=1
 		fi
 		sigs=-
-		[ "$have_nexus" = 1 ] && sigs=$(xclientsig "$bin" 2>/dev/null)
 		printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$launcher" "$desktop" "${iconfile:--}" "$forget" "${sigs:--}" "${mimes:--}" "$name" >> "$NEW"
 	done
 done

@@ -86,7 +86,6 @@ set(SYSTEM_LIBS
 	midi
 	midi2
 	outputaddon
-	vos_x_client
 )
 VosKeepTargets(SYSTEM_LIBS)
 ImageInclude("/lib" ${SYSTEM_LIBS})

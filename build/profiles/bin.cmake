@@ -73,7 +73,6 @@
 	translate
 	filepanel
 	vos-signature-migrate
-	xclientsig
 	screen_blanker
 	# screenshot_cli: apps.cmake installs the command line screenshot tool
 	# (target screenshot) to /system/bin.
