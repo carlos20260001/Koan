@@ -10,6 +10,7 @@
 #include <Screen.h>
 
 #include <algorithm>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -62,6 +63,16 @@ public:
 
 	virtual void MouseUp(BPoint where)
 	{
+		// The release still goes to X, which saw the press: where the
+		// drag began, as if the pointer had not moved (the window manager
+		// had it), so the client takes no drag of its own from it.
+		if (fWindow->_Dragging()) {
+			fWindow->_EndDrag();
+			_Pointer(fWindow->fDragLocal, HOST_POINTER_MOTION);
+			_Buttons();
+			_Pointer(where, HOST_POINTER_MOTION);
+			return;
+		}
 		_Pointer(where, HOST_POINTER_MOTION);
 		_Buttons();
 	}
@@ -69,6 +80,17 @@ public:
 	virtual void MouseMoved(BPoint where, uint32 transit,
 		const BMessage* dragMessage)
 	{
+		if (fWindow->_Dragging()) {
+			// The window manager has the pointer: X hears nothing until
+			// the buttons go up.
+			BPoint screenWhere;
+			BMessage* message = Window()->CurrentMessage();
+			if (message == NULL
+				|| message->FindPoint("screen_where", &screenWhere) != B_OK)
+				screenWhere = ConvertToScreen(where);
+			fWindow->_DragTo(screenWhere);
+			return;
+		}
 		switch (transit) {
 			case B_ENTERED_VIEW:
 				fInside = true;
@@ -182,6 +204,7 @@ XWindow::XWindow(XHost* host, const server_mapped& info, const char* title)
 	fBitmap(NULL),
 	fShown(false),
 	fPlaced(false),
+	fPopup(info.kind == HOST_WINDOW_POPUP),
 	fGeneration(0),
 	fMap(NULL),
 	fMapSize(0),
@@ -190,7 +213,9 @@ XWindow::XWindow(XHost* host, const server_mapped& info, const char* title)
 	fStride(0),
 	fApplied(frame_for(info.geometry)),
 	fModifiers(modifiers()),
-	fLastSerial(0)
+	fLastSerial(0),
+	fDrag(kDragNone),
+	fDragEdge(0)
 {
 	modifier_keys(fModifierKeys);
 
@@ -360,11 +385,97 @@ XWindow::ApplyRequest(const server_wm_request& request)
 				SetLook(B_TITLED_WINDOW_LOOK);
 			break;
 		}
+		case HOST_WM_BEGIN_MOVE:
+		case HOST_WM_BEGIN_RESIZE:
+			_BeginDrag(request.request, request.arg);
+			break;
 		default:
-			// Close is the client's own; interactive move and resize from
-			// a client are not supported by the native window system.
+			// Close is the client's own.
 			break;
 	}
+}
+
+
+void
+XWindow::_BeginDrag(uint32 request, uint32 arg)
+{
+	if ((Flags() & B_NOT_MOVABLE) != 0)
+		return;
+	if (request == HOST_WM_BEGIN_RESIZE && (Flags() & B_NOT_RESIZABLE) != 0)
+		return;
+	// Asked for with a button down: when it is already up, the click is
+	// over and there is nothing to follow.
+	BPoint where;
+	uint32 buttons = 0;
+	fView->GetMouse(&where, &buttons, false);
+	if (buttons == 0)
+		return;
+	uint32 edge = (arg >> 8) & 0xff;
+	if (request == HOST_WM_BEGIN_RESIZE && edge > HOST_EDGE_LEFT)
+		return;
+
+	fDrag = request == HOST_WM_BEGIN_MOVE ? kDragMove : kDragResize;
+	fDragEdge = edge;
+	fDragLocal = where;
+	fDragStart = fView->ConvertToScreen(where);
+	fDragFrame = Frame();
+	// The view's MouseDown asked for every pointer event until the
+	// release, wherever the pointer goes: the drag follows them.
+}
+
+
+void
+XWindow::_DragTo(BPoint screenWhere)
+{
+	float dx = screenWhere.x - fDragStart.x;
+	float dy = screenWhere.y - fDragStart.y;
+	if (fDrag == kDragMove) {
+		MoveTo(fDragFrame.left + dx, fDragFrame.top + dy);
+		return;
+	}
+
+	float minWidth, maxWidth, minHeight, maxHeight;
+	GetSizeLimits(&minWidth, &maxWidth, &minHeight, &maxHeight);
+	BRect frame = fDragFrame;
+	bool left = fDragEdge == HOST_EDGE_TOP_LEFT
+		|| fDragEdge == HOST_EDGE_LEFT || fDragEdge == HOST_EDGE_BOTTOM_LEFT;
+	bool right = fDragEdge == HOST_EDGE_TOP_RIGHT
+		|| fDragEdge == HOST_EDGE_RIGHT || fDragEdge == HOST_EDGE_BOTTOM_RIGHT;
+	bool top = fDragEdge == HOST_EDGE_TOP_LEFT || fDragEdge == HOST_EDGE_TOP
+		|| fDragEdge == HOST_EDGE_TOP_RIGHT;
+	bool bottom = fDragEdge == HOST_EDGE_BOTTOM_LEFT
+		|| fDragEdge == HOST_EDGE_BOTTOM
+		|| fDragEdge == HOST_EDGE_BOTTOM_RIGHT;
+	// The edge that does not move stays where it was, within the limits.
+	if (left) {
+		frame.left = std::min(std::max(frame.left + dx,
+			frame.right - maxWidth), frame.right - minWidth);
+	} else if (right) {
+		frame.right = std::min(std::max(frame.right + dx,
+			frame.left + minWidth), frame.left + maxWidth);
+	}
+	if (top) {
+		frame.top = std::min(std::max(frame.top + dy,
+			frame.bottom - maxHeight), frame.bottom - minHeight);
+	} else if (bottom) {
+		frame.bottom = std::min(std::max(frame.bottom + dy,
+			frame.top + minHeight), frame.top + maxHeight);
+	}
+	frame.left = roundf(frame.left);
+	frame.top = roundf(frame.top);
+	frame.right = roundf(frame.right);
+	frame.bottom = roundf(frame.bottom);
+	if (frame.LeftTop() != Frame().LeftTop())
+		MoveTo(frame.LeftTop());
+	if (frame.Width() != Frame().Width() || frame.Height() != Frame().Height())
+		ResizeTo(frame.Width(), frame.Height());
+}
+
+
+void
+XWindow::_EndDrag()
+{
+	fDrag = kDragNone;
 }
 
 

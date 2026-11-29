@@ -67,6 +67,7 @@ enum host_message_type {
 	HOST_FRAME_RELEASED		= 12,
 	HOST_SCREEN_CHANGED		= 13,
 	HOST_WINDOW_READY		= 14,
+	HOST_CLIPBOARD			= 15,	/* + 1 memfd when size > 0 */
 
 	/* yserver -> x_host */
 	SERVER_HELLO			= 0x101,
@@ -80,7 +81,8 @@ enum host_message_type {
 	SERVER_BACKING			= 0x109,	/* + 1 memfd */
 	SERVER_FRAME			= 0x10a,
 	SERVER_CURSOR			= 0x10b,
-	SERVER_POINTER_LOCK		= 0x10c
+	SERVER_POINTER_LOCK		= 0x10c,
+	SERVER_CLIPBOARD		= 0x10d		/* + 1 memfd when size > 0 */
 };
 
 
@@ -182,6 +184,18 @@ enum host_wm_request {
 	HOST_WM_CLOSE			= 5,
 	HOST_WM_BEGIN_MOVE		= 6,	/* arg: button */
 	HOST_WM_BEGIN_RESIZE	= 7		/* arg: edge << 8 | button */
+};
+
+/* HOST_WM_BEGIN_RESIZE's edge, as _NET_WM_MOVERESIZE numbers it. */
+enum host_resize_edge {
+	HOST_EDGE_TOP_LEFT		= 0,
+	HOST_EDGE_TOP			= 1,
+	HOST_EDGE_TOP_RIGHT		= 2,
+	HOST_EDGE_RIGHT			= 3,
+	HOST_EDGE_BOTTOM_RIGHT	= 4,
+	HOST_EDGE_BOTTOM		= 5,
+	HOST_EDGE_BOTTOM_LEFT	= 6,
+	HOST_EDGE_LEFT			= 7
 };
 
 typedef struct server_wm_request {
@@ -308,6 +322,18 @@ typedef struct host_frame_released {
 	uint32_t	slot;
 	uint32_t	reserved;
 } host_frame_released;
+
+/* HOST_CLIPBOARD: the native clipboard changed; SERVER_CLIPBOARD: an X
+   client took CLIPBOARD. size bytes of UTF-8 text from the start of the
+   memfd that comes with it; size 0 (and no memfd): no text. At most
+   HOST_MAX_CLIPBOARD bytes. yserver ignores the host's echo of the text
+   it sent last. */
+#define HOST_MAX_CLIPBOARD		(16 << 20)
+
+typedef struct host_clipboard {
+	uint32_t	size;
+	uint32_t	reserved;
+} host_clipboard;
 
 /* HOST_SCREEN_CHANGED: the host's screen changed size or scale. */
 typedef struct host_screen {
