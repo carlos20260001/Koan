@@ -12,6 +12,7 @@
 #include <OS.h>
 
 #include <map>
+#include <string>
 #include <sys/types.h>
 
 #include "HostProtocol.h"
@@ -28,7 +29,7 @@ public:
 
 			int					Socket() const { return fSocket; }
 			status_t			Send(uint16 type, const void* body,
-									size_t size);
+									size_t size, int fd = -1);
 
 private:
 			int					fSocket;
@@ -45,6 +46,7 @@ public:
 	virtual						~XHost();
 
 	virtual	void				ReadyToRun();
+	virtual	void				MessageReceived(BMessage* message);
 	virtual	bool				QuitRequested();
 
 			HostConnection*		Connection() { return fConnection; }
@@ -68,10 +70,19 @@ private:
 			void				_Mapped(const uint8* body, size_t size);
 			void				_SetCursor(const uint8* body, size_t size);
 
+			void				_Restacked(const server_restacked& restacked);
+
+			void				_SendClipboard();
+			void				_ReceiveClipboard(const uint8* body,
+									size_t size, int fd);
+
 			HostConnection*		fConnection;
 			pid_t				fServer;
 			thread_id			fReader;
 			int					fDisplayPipe;
+			// The display file x_host wrote for the server it started:
+			// removed when that server goes.
+			std::string			fDisplayFile;
 
 			BLocker				fWindowsLock;
 			std::map<uint64, XWindow*> fWindows;

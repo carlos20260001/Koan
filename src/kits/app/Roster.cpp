@@ -307,6 +307,57 @@ compare_queried_apps(const entry_ref* app1, const entry_ref* app2)
 }
 
 
+/*!	Adds the session's X display to a launch environment that has none.
+
+	The session environment is set at login, before x_host knows which
+	display it serves; x_host writes it to $XDG_RUNTIME_DIR/vos-x-display
+	once the X server listens (PORTING.md M12). Programs launched later
+	read it here, as login shells do in profile.d/vos-x-display.sh.
+
+	\param environment The environment the caller asked for.
+	\param storage Holds the DISPLAY entry when one is added.
+	\param entries Holds the extended environment when one is built.
+	\return \a environment, or the extended copy in \a entries.
+*/
+static const char**
+add_session_display(const char** environment, BString& storage,
+	vector<const char*>& entries)
+{
+	if (environment == NULL)
+		return environment;
+
+	BString path;
+	for (const char** entry = environment; *entry != NULL; entry++) {
+		if (strncmp(*entry, "DISPLAY=", 8) == 0)
+			return environment;
+		if (strncmp(*entry, "XDG_RUNTIME_DIR=", 16) == 0)
+			path = *entry + 16;
+	}
+	if (path.IsEmpty())
+		path = "/tmp";
+	path << "/vos-x-display";
+
+	FILE* file = fopen(path.String(), "re");
+	if (file == NULL)
+		return environment;
+	char display[64];
+	bool valid = fgets(display, sizeof(display), file) != NULL;
+	fclose(file);
+	if (!valid)
+		return environment;
+	display[strcspn(display, "\n")] = '\0';
+	if (display[0] != ':' || !isdigit((unsigned char)display[1]))
+		return environment;
+
+	storage.SetToFormat("DISPLAY=%s", display);
+	for (const char** entry = environment; *entry != NULL; entry++)
+		entries.push_back(*entry);
+	entries.push_back(storage.String());
+	entries.push_back(NULL);
+	return &entries[0];
+}
+
+
 /*!	Finds an app by signature on any mounted volume.
 
 	\param signature The app's signature.
@@ -2105,8 +2156,12 @@ BRoster::_LaunchApp(const char* mimeType, const entry_ref* ref,
 		if (error == B_OK && !alreadyRunning) {
 			DBG(OUT("  token: %" B_PRIu32 "\n", appToken));
 			// load the app image
+			BString displayEntry;
+			vector<const char*> launchEnvironment;
 			appThread = __load_image_etc_with_status(argVector.Count(),
-				const_cast<const char**>(argVector.Args()), environment,
+				const_cast<const char**>(argVector.Args()),
+				add_session_display(environment, displayEntry,
+					launchEnvironment),
 				B_LOAD_IMAGE_DETACHED, &execStatusFd);
 
 			// get the app team

@@ -1121,29 +1121,59 @@ until M13.
       evdev table, modifiers from the active keymap's physical keys), move/resize
       with serials (stale answers dropped), activate, minimise, zoom, close through
       the client, cursors, override-redirect popups as borderless windows, and
-      windows X maps at the origin cascaded below the title tabs. Missing:
-      clipboard, shapes, interactive move/resize requested by clients, stacking from
-      X, scale factors other than 1.
+      windows X maps at the origin cascaded below the title tabs. Since 2026-11-29:
+      the clipboard both ways (CLIPBOARD as UTF-8 text through yserver's clipboard
+      bridge, `HOST_CLIPBOARD`/`SERVER_CLIPBOARD` with a sealed memfd, fork
+      `feat/native-host-p3`), client-requested move/resize (`_NET_WM_MOVERESIZE`:
+      the window follows the pointer until the buttons go up) and client raises
+      applied natively (the window below goes behind the raised one). Missing:
+      PRIMARY and non-text clipboard data, shapes (`Reshaped` is not on the wire;
+      the native window system has no window shapes), X lowering to the bottom,
+      native stacking reported to X, scale factors other than 1.
 - [x] **P4 — Start and detection:** `janus_session` starts `x_host` with the login
       (fan-out list; non-essential, skipped when not installed). `x_host` uses an X
       server already serving `DISPLAY` or a live `/tmp/.X11-unix/X*`, else starts
       yserver (`-displayfd`), and publishes the display in
       `$XDG_RUNTIME_DIR/vos-x-display`, read by
-      `/system/data/profile.d/vos-x-display.sh` for shells. Programs started from
-      Deskbar/Tracker do not get `DISPLAY` yet (their environment is set at login).
+      `/system/data/profile.d/vos-x-display.sh` for shells. Programs launched later
+      (Deskbar, Tracker, `open`) get it from `BRoster`, which adds `DISPLAY` from that
+      file to a launch environment without one (2026-11-29). x_host removes the file
+      when it quits normally; killed by a signal it leaves it behind.
 - [ ] **P5 — GPU:** yserver renders through Vulkan only. `x_host` sets
       `YSERVER_ALLOW_SOFTWARE_VULKAN=1` when there is no render node; mesa/nvidia
       profiles use their ICD. Native Vulkan surfaces on BViews come with M11 P6
-      (user, 2026-11-28: later).
+      (user, 2026-11-28: later). QEMU with Venus (`virtio-vga-gl`, host AMD 890M),
+      2026-11-29: yserver opens `/dev/dri/renderD128` for DRI3 and advertises DRI3,
+      Present and GLX; `vkcube` (xcb WSI, Venus) renders and animates, 200 frames
+      within 10 s, its swapchain images passed as descriptors (`SCM_RIGHTS` on the
+      X socket, strace). GL: Mesa's default `virgl` driver fails,
+      `xcb_dri3_pixmap_from_buffer[s] failed` / X error 11 (BadAlloc) on every
+      buffer and a black window, so the import of virgl buffers into yserver's
+      Vulkan device is refused; with `MESA_LOADER_DRIVER_OVERRIDE=zink` (zink on
+      Venus) `glxgears` draws at 47-59 FPS. Open: virgl buffers, or zink as the
+      session's GL driver under Venus.
 - [ ] **P6 — Tests:** QEMU (headless, virtio-vga without a render node, yserver on
       lavapipe), 2026-11-28, Release ISO with `-DVOS_WITH_YSERVER=ON`: x_host starts
       with the login and serves `:0`; xclock, xeyes and xterm map as native windows
       at the placed positions (X agrees, `xwininfo`); typing incl. Shift, Ctrl+C;
       pointer tracking (xeyes); native drag-move and zoom reach X; X-side move/resize
       (`xdotool`) moves the native window; close button closes the client; xterm's
-      Ctrl-click menu shows as a popup at the right place. Not yet: native
-      corner-drag resize (not reproduced with the test harness), GTK 3 / Qt
-      programs, clipboard, scaling at 1.25/1.5/1.75, real hardware.
+      Ctrl-click menu shows as a popup at the right place. 2026-11-29 (Release ISO
+      `generated.x11`, Venus): `open /usr/bin/xclock` from an environment without
+      `DISPLAY` maps xclock with `DISPLAY=:0` in its environment; `gtk3-demo` (GTK 3)
+      maps and draws, a header-bar drag moves the window (X agrees, `xwininfo`);
+      `qt6ct` (Qt 6, xcb after the native platform plugin is not found) maps, its
+      combo box popup opens at the right place; clipboard: `xclip` text read by
+      `clipboard -p`, `clipboard -c` text read by `xclip -o`, UTF-8 intact both ways,
+      and the X owner keeps CLIPBOARD after x_host stores its text (TARGETS still
+      the client's); `_NET_WM_MOVERESIZE` sent with the left button held: move
+      (-100,+100), bottom-right and top-left resizes follow the pointer (X geometry
+      matches, xterm's size increments applied), no stray selection in the client;
+      `xdotool windowraise` puts the raised window natively over the other one;
+      native border drags move X windows. Not yet: native corner-drag resize
+      (one attempt changed the height the wrong way, others did not hit the
+      corner: to look at with a real pointer), scaling at 1.25/1.5/1.75, real
+      hardware.
 - Not wanted: Xorg, Xwayland, or a Wayland server in app_server.
 
 ### M13 - Native freedesktop `.desktop` support (user, 2026-11-28)
@@ -1206,6 +1236,8 @@ generated launchers. Scope and owner to decide.
 | 2026-11-23 | `e3875218cd` | VitruvianOS's GL kit and renderer chooser removed (`port/gl-cleanup`): `src/kits/opengl`, `headers/os/opengl`, `headers/private/opengl`, hwaccel's `GLRendererSelect`/`GLRendererPriority` (hwaccel keeps `Overclock`), `fake_renderer` test; air/OS's Mesa hgl (`libGL-hgl` + Zink add-on, `vos-mesa-hgl`) is the only GL stack. `GL-hgl` gives Mesa's patched `HaikuGL` headers to GLTeapot, Terminal-OpenGL and the GL savers; Mesa configured again without the removed include dirs. Compile-only Release build (`VOS_BUILD_TESTS=ON`): pipeline exit 0, "Mesa hgl: ON", ninja no-op rerun exit 0, `ldd -r` of libGL-hgl, Zink, GLTeapot, Terminal-OpenGL, flurry/glife/gravity 0 not found/0 undefined (chroot loader), ninja deps show Mesa's `HaikuGL/GLView.h`, ctest 23 passed, 2 skipped. Kept, open: `data/system/data/opengl/zink_quirks`, `src/tests/kits/opengl`, `src/tests/add-ons/opengl/Jamfile`, `-I…/headers/os/opengl` in `data/develop/vos.specs` |
 | 2026-11-28 | `3efa37f3d1` | VitruvianOS's X11 code removed: `src/libs/xclient` (`libvos_x_client`), `src/bin/xclientsig`, their profile/list entries and `vos-desktop-sync`'s signature call. X11 to come from yserver (M12); native `.desktop` support is M13 |
 | 2026-11-28 | `a5d7c12a30` | M12 started: yserver fork `carlos20260001/yserver` as `3rdparty/yserver` (branch `koan`: vendored crates; `feat/native-host`: `--host-fd` socket host), pinned Rust 1.99.1 + glslc in the build image, `VOS_WITH_YSERVER` (default OFF), `src/servers/x_host` (protocol header, native window host), janus_session fan-out, `vos-x-display.sh`. Compile-only Release pipeline with `-DVOS_WITH_YSERVER=ON` exit 0; socket host tests 7/7, clippy clean; not run in QEMU |
-| 2026-11-28 | (this commit) | M12 in QEMU (Release ISO, lavapipe): x_host autostarts from janus_session's fan-out list, X windows map, draw, type, move, zoom, close and pop up menus. Fixes from the run: fan-out entry, placement of windows X maps at the origin, global coordinate policy for the socket host (fork `71b289ed`), modifiers from the active keymap's physical keys, stale configure answers and zoom resizes |
+| 2026-11-28 | `f34ac6470f` | M12 in QEMU (Release ISO, lavapipe): x_host autostarts from janus_session's fan-out list, X windows map, draw, type, move, zoom, close and pop up menus. Fixes from the run: fan-out entry, placement of windows X maps at the origin, global coordinate policy for the socket host (fork `71b289ed`), modifiers from the active keymap's physical keys, stale configure answers and zoom resizes |
 | 2026-11-29 | `dafafb4eda` | M11 P6: Vulkan in a BView — `vulkan_renku.h` (RenkuOS's VK_RENKU_surface over VK_EXT_headless_surface), implicit layer `VK_LAYER_VOS_view_surface` + `libvos_view_present`, VkTeapot. Unmodified Debian loader and Mesa; QEMU lavapipe: VkTeapot draws at 72 fps, resizes, closes |
-| 2026-11-29 | (this commit) | VkTeapot (GLTeapot's scene and look, shared model data) and the profiling: worker thread per swapchain, layer-implemented present modes; Venus/AMD 890M unpaced 74 → 292 presents/s, FIFO at 75 Hz. `VOS_VM_GPU=venus` headless VM (`2869ccaf0e`) |
+| 2026-11-29 | `3f3a4eb017` | VkTeapot (GLTeapot's scene and look, shared model data) and the profiling: worker thread per swapchain, layer-implemented present modes; Venus/AMD 890M unpaced 74 → 292 presents/s, FIFO at 75 Hz. `VOS_VM_GPU=venus` headless VM (`2869ccaf0e`) |
+| 2026-11-29 | `7c0405b4ca` | Overlays in the KMS GPU pass: area-backed buffers exported through udmabuf, EGL dma-buf import with an upload fallback, key-colour compositing; client maps the area. QEMU Venus (virgl): OverlayTest at ~120 frames/s, verified by GPU frame read-back; virgl cannot import udmabufs, so it uploads; zero-copy import untested on native GPUs |
+| 2026-11-29 | (this commit) | M12 P3-P6 (`m12-x11-pending`): DISPLAY for programs launched through BRoster, clipboard both ways (fork `feat/native-host` `bdbb2421`), client move/resize, client raises, vendored files the fork's ignore rules had dropped (fork `koan` `134659e9`); verified in QEMU with Venus incl. vkcube (DRI3) and glxgears (zink only) |

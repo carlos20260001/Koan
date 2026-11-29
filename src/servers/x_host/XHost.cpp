@@ -8,6 +8,7 @@
 
 #include <Autolock.h>
 #include <Bitmap.h>
+#include <Clipboard.h>
 #include <Screen.h>
 
 #include <dirent.h>
@@ -17,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -52,7 +54,7 @@ HostConnection::~HostConnection()
 
 
 status_t
-HostConnection::Send(uint16 type, const void* body, size_t size)
+HostConnection::Send(uint16 type, const void* body, size_t size, int fd)
 {
 	uint8 packet[HOST_MAX_PACKET];
 	if (size + sizeof(host_header) > sizeof(packet))
@@ -64,10 +66,25 @@ HostConnection::Send(uint16 type, const void* body, size_t size)
 	if (size > 0)
 		memcpy(packet + sizeof(header), body, size);
 
+	iovec iov = { packet, sizeof(header) + size };
+	msghdr message = {};
+	message.msg_iov = &iov;
+	message.msg_iovlen = 1;
+	char control[CMSG_SPACE(sizeof(int))] = {};
+	if (fd >= 0) {
+		message.msg_control = control;
+		message.msg_controllen = sizeof(control);
+		cmsghdr* c = CMSG_FIRSTHDR(&message);
+		c->cmsg_level = SOL_SOCKET;
+		c->cmsg_type = SCM_RIGHTS;
+		c->cmsg_len = CMSG_LEN(sizeof(int));
+		memcpy(CMSG_DATA(c), &fd, sizeof(int));
+	}
+
 	BAutolock locker(fLock);
 	ssize_t sent;
 	do {
-		sent = send(fSocket, packet, sizeof(header) + size, MSG_NOSIGNAL);
+		sent = sendmsg(fSocket, &message, MSG_NOSIGNAL);
 	} while (sent < 0 && errno == EINTR);
 	return sent < 0 ? errno : B_OK;
 }
@@ -92,9 +109,15 @@ XHost::XHost()
 
 XHost::~XHost()
 {
+	if (be_clipboard != NULL)
+		be_clipboard->StopWatching(be_app_messenger);
 	if (fServer > 0) {
 		kill(fServer, SIGTERM);
 		waitpid(fServer, NULL, 0);
+		// Programs launched from now on must not get a display that is
+		// gone (BRoster reads the file, PORTING.md M12 P4).
+		if (!fDisplayFile.empty())
+			unlink(fDisplayFile.c_str());
 	}
 	if (fConnection != NULL)
 		shutdown(fConnection->Socket(), SHUT_RDWR);
@@ -121,6 +144,25 @@ XHost::ReadyToRun()
 	fReader = spawn_thread(_ReaderEntry, "x_host reader", B_DISPLAY_PRIORITY,
 		this);
 	resume_thread(fReader);
+
+	// The native clipboard, for X's CLIPBOARD: what it holds now, and
+	// every change.
+	be_clipboard->StartWatching(be_app_messenger);
+	_SendClipboard();
+}
+
+
+void
+XHost::MessageReceived(BMessage* message)
+{
+	switch (message->what) {
+		case B_CLIPBOARD_CHANGED:
+			_SendClipboard();
+			break;
+		default:
+			BApplication::MessageReceived(message);
+			break;
+	}
 }
 
 
@@ -305,7 +347,10 @@ XHost::_PublishDisplay(const char* display)
 	if (rename(temporary.c_str(), path.c_str()) != 0) {
 		fprintf(stderr, "x_host: %s: %s\n", path.c_str(), strerror(errno));
 		unlink(temporary.c_str());
+		return;
 	}
+	if (fServer > 0)
+		fDisplayFile = path;
 }
 
 
@@ -499,10 +544,17 @@ XHost::_Handle(uint16 type, const uint8* body, size_t size, int fd)
 			_SetCursor(body, size);
 			break;
 
+		case SERVER_CLIPBOARD:
+			_ReceiveClipboard(body, size, fd);
+			fd = -1;
+			break;
+
 		case SERVER_RESTACKED:
+			_Restacked(body_as<server_restacked>(body, size));
+			break;
+
 		case SERVER_POINTER_LOCK:
-			// Stacking follows the native window system; pointer lock is
-			// not supported yet.
+			// Not supported yet.
 			break;
 
 		default:
@@ -607,6 +659,107 @@ XHost::_SetCursor(const uint8* body, size_t size)
 		}
 	}
 	delete previous;
+}
+
+
+// A client restacked its window (XRaiseWindow, a ConfigureWindow with a
+// sibling): `id` now sits directly above `above`. The native window system
+// can only put a window directly behind another, so the one below goes
+// behind the one above; a lowering to the bottom stays native. Popups float
+// above all windows anyway.
+void
+XHost::_Restacked(const server_restacked& restacked)
+{
+	if (restacked.acked != 0 || restacked.above == 0)
+		return;
+	XWindow* window = NULL;
+	XWindow* below = NULL;
+	{
+		BAutolock locker(fWindowsLock);
+		std::map<uint64, XWindow*>::iterator found
+			= fWindows.find(restacked.id);
+		if (found != fWindows.end())
+			window = found->second;
+		found = fWindows.find(restacked.above);
+		if (found != fWindows.end())
+			below = found->second;
+	}
+	// Windows go only from this thread (_RemoveWindow): both stay valid.
+	if (window == NULL || below == NULL || window->IsPopup()
+		|| below->IsPopup())
+		return;
+	below->SendBehind(window);
+}
+
+
+// The native clipboard's text to yserver, in a sealed memfd.
+void
+XHost::_SendClipboard()
+{
+	if (fConnection == NULL)
+		return;
+	std::string text;
+	if (be_clipboard->Lock()) {
+		const void* data = NULL;
+		ssize_t length = 0;
+		BMessage* clip = be_clipboard->Data();
+		if (clip != NULL && clip->FindData("text/plain", B_MIME_TYPE, &data,
+				&length) == B_OK && data != NULL && length > 0) {
+			text.assign((const char*)data, (size_t)length);
+		}
+		be_clipboard->Unlock();
+	}
+	if (text.size() > HOST_MAX_CLIPBOARD)
+		text.clear();
+
+	host_clipboard clipboard = {};
+	int fd = -1;
+	if (!text.empty()) {
+		fd = memfd_create("x_host-clipboard", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+		if (fd < 0 || write(fd, text.data(), text.size())
+				!= (ssize_t)text.size()) {
+			fprintf(stderr, "x_host: clipboard memfd: %s\n", strerror(errno));
+			if (fd >= 0)
+				close(fd);
+			return;
+		}
+		fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE
+			| F_SEAL_SEAL);
+		clipboard.size = (uint32)text.size();
+	}
+	fConnection->Send(HOST_CLIPBOARD, &clipboard, sizeof(clipboard), fd);
+	if (fd >= 0)
+		close(fd);
+}
+
+
+// An X client's CLIPBOARD text, for the native clipboard.
+void
+XHost::_ReceiveClipboard(const uint8* body, size_t size, int fd)
+{
+	host_clipboard clipboard = body_as<host_clipboard>(body, size);
+	std::string text;
+	if (clipboard.size > 0 && clipboard.size <= HOST_MAX_CLIPBOARD
+		&& fd >= 0) {
+		text.resize(clipboard.size);
+		ssize_t read = pread(fd, &text[0], text.size(), 0);
+		if (read != (ssize_t)text.size())
+			text.clear();
+	}
+	if (fd >= 0)
+		close(fd);
+	if (text.empty())
+		return;
+
+	if (!be_clipboard->Lock())
+		return;
+	be_clipboard->Clear();
+	if (BMessage* clip = be_clipboard->Data()) {
+		clip->AddData("text/plain", B_MIME_TYPE, text.data(),
+			(ssize_t)text.size());
+		be_clipboard->Commit();
+	}
+	be_clipboard->Unlock();
 }
 
 

@@ -27,6 +27,7 @@ public:
 	virtual						~XWindow();
 
 			uint64				Id() const { return fId; }
+			bool				IsPopup() const { return fPopup; }
 			// Moved from where X put it to a free spot on screen: yserver
 			// must hear the new position.
 			bool				WasPlaced() const { return fPlaced; }
@@ -60,6 +61,13 @@ private:
 			void				_Key(uint16 code, bool pressed);
 			void				_Modifiers(uint32 modifiers);
 
+			// A move or resize the client asked for (_NET_WM_MOVERESIZE):
+			// the window follows the pointer until the buttons go up.
+			bool				_Dragging() const { return fDrag != kDragNone; }
+			void				_BeginDrag(uint32 request, uint32 arg);
+			void				_DragTo(BPoint screenWhere);
+			void				_EndDrag();
+
 			XHost*				fHost;
 			HostConnection*		fConnection;
 			uint64				fId;
@@ -67,6 +75,7 @@ private:
 			BBitmap*			fBitmap;
 			bool				fShown;
 			bool				fPlaced;
+			bool				fPopup;
 
 			uint64				fGeneration;
 			uint8*				fMap;
@@ -83,6 +92,13 @@ private:
 			// older one carries a geometry already superseded.
 			uint64				fLastSerial;
 			ModifierKey			fModifierKeys[8];
+
+			enum { kDragNone, kDragMove, kDragResize };
+			int32				fDrag;
+			uint32				fDragEdge;
+			BPoint				fDragStart;
+			BPoint				fDragLocal;
+			BRect				fDragFrame;
 };
 
 
