@@ -88,9 +88,18 @@ set(SYSTEM_LIBS
 	midi
 	midi2
 	outputaddon
+	# Vulkan on BViews (src/add-ons/vulkan/view_surface): the implicit
+	# layer and the view presenter it opens.
+	VkLayer_vos_view_surface
+	vos_view_present
 )
 VosKeepTargets(SYSTEM_LIBS)
 ImageInclude("/lib" ${SYSTEM_LIBS})
+if(TARGET VkLayer_vos_view_surface)
+	ImageIncludeFile(
+		"src/add-ons/vulkan/view_surface/VkLayer_vos_view_surface.json"
+		"/usr/share/vulkan/implicit_layer.d")
+endif()
 
 
 set(SYSTEM_TRANSLATORS

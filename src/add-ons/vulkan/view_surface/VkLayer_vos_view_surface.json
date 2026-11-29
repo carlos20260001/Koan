@@ -1,0 +1,14 @@
+{
+    "file_format_version": "1.2.0",
+    "layer": {
+        "name": "VK_LAYER_VOS_view_surface",
+        "type": "GLOBAL",
+        "library_path": "/lib/libVkLayer_vos_view_surface.so",
+        "api_version": "1.3.0",
+        "implementation_version": "2",
+        "description": "Shows headless swapchains made for a BView (vulkan_renku.h) in that view",
+        "disable_environment": {
+            "VOS_DISABLE_VIEW_SURFACE_LAYER": "1"
+        }
+    }
+}

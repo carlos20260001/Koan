@@ -25,7 +25,8 @@ if(TARGET be)
 			quick_look
 			screen_savers
 			tracker
-			translators)
+			translators
+			vulkan)
 		if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_addon_dir}/CMakeLists.txt")
 			add_subdirectory(${_addon_dir})
 		endif()
