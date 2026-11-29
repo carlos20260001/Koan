@@ -189,6 +189,9 @@ struct KmsDevice::Scanout {
 	uint32				pendingEvents;
 
 	std::vector<KmsRect> damage;		// frame buffer pixels
+	// what overlays' buffers changed, frame buffer pixels: repainted
+	// without the frame buffer being read
+	std::vector<KmsRect> overlayDamage;
 	bool				full;
 	bool				rendering;
 
@@ -253,6 +256,8 @@ KmsDevice::KmsDevice(uint32 flags)
 	fDevice(0)
 {
 	fDriverName[0] = '\0';
+	for (int32 i = 0; i < kMaxOverlays; i++)
+		fOverlayShown[i] = false;
 	memset(&fCurrent, 0, sizeof(fCurrent));
 	memset(&fPending, 0, sizeof(fPending));
 	memset(&fMode, 0, sizeof(fMode));
@@ -1183,7 +1188,9 @@ KmsDevice::_BuildScanouts(const KmsLayout& layout,
 			if (scanout->gl != NULL) {
 				// the first frame, black, to set the mode with
 				std::vector<KmsRect> none;
-				gbm_bo* bo = fGles->Render(scanout->gl, NULL, 0, none, true);
+				std::vector<KmsOverlay> noOverlays;
+				gbm_bo* bo = fGles->Render(scanout->gl, NULL, 0, none, true,
+					noOverlays, none);
 				KmsBuffer* buffer = bo != NULL
 					? KmsBuffer::ForSurfaceBo(Fd(), bo) : NULL;
 				if (buffer == NULL) {
@@ -1626,12 +1633,102 @@ KmsDevice::DamageAll()
 }
 
 
+/*!	What an overlay's buffer changed: the scan-outs with a GPU pass (the
+	only ones that draw overlays) repaint it without reading the frame
+	buffer. */
+void
+KmsDevice::_OverlayDamageLocked(const KmsRect& area)
+{
+	for (size_t s = 0; s < fScanouts.size(); s++) {
+		Scanout* scanout = fScanouts[s];
+		if (scanout->gl == NULL)
+			continue;
+		KmsRect inside = area.Intersect(scanout->region);
+		if (inside.IsEmpty())
+			continue;
+		std::vector<KmsRect>& damage = scanout->overlayDamage;
+		bool merged = false;
+		for (size_t i = 0; i < damage.size() && !merged; i++) {
+			if (!damage[i].Intersect(inside).IsEmpty()) {
+				damage[i] = damage[i].Union(inside);
+				merged = true;
+			}
+		}
+		if (!merged)
+			damage.push_back(inside);
+	}
+	pthread_cond_broadcast(&fCondition);
+}
+
+
+bool
+KmsDevice::SupportsOverlays() const
+{
+#ifdef VOS_HAVE_KMS_EGL
+	if (fGles == NULL || fGlesFailed || !fGles->SupportsOverlays())
+		return false;
+	// every scan-out draws on the GPU: a CPU one cannot show them
+	pthread_mutex_lock(const_cast<pthread_mutex_t*>(&fLock));
+	bool all = !fScanouts.empty();
+	for (size_t s = 0; s < fScanouts.size(); s++)
+		all = all && fScanouts[s]->gl != NULL;
+	pthread_mutex_unlock(const_cast<pthread_mutex_t*>(&fLock));
+	return all;
+#else
+	return false;
+#endif
+}
+
+
+void
+KmsDevice::SetOverlay(int32 index, const KmsOverlay& overlay)
+{
+	if (index < 0 || index >= kMaxOverlays)
+		return;
+	pthread_mutex_lock(&fLock);
+	if (fOverlayShown[index]
+		&& !(fOverlays[index].window == overlay.window)) {
+		// the frame buffer comes back where the window was
+		_DamageLocked(fOverlays[index].window);
+	}
+	fOverlays[index] = overlay;
+	fOverlayShown[index] = true;
+	_OverlayDamageLocked(overlay.window);
+	pthread_mutex_unlock(&fLock);
+}
+
+
+void
+KmsDevice::HideOverlay(int32 index)
+{
+	if (index < 0 || index >= kMaxOverlays)
+		return;
+	pthread_mutex_lock(&fLock);
+	if (fOverlayShown[index]) {
+		fOverlayShown[index] = false;
+		_DamageLocked(fOverlays[index].window);
+	}
+	pthread_mutex_unlock(&fLock);
+}
+
+
+void
+KmsDevice::ForgetOverlayBuffer(uint64 buffer)
+{
+#ifdef VOS_HAVE_KMS_EGL
+	if (fGles != NULL)
+		fGles->ForgetOverlay(buffer);
+#endif
+}
+
+
 bool
 KmsDevice::_CanRender(Scanout* scanout) const
 {
 	if (!fSession.IsActive() || fDPMSMode != B_DPMS_ON || scanout->rendering)
 		return false;
-	if (scanout->damage.empty() && !scanout->full)
+	if (scanout->damage.empty() && scanout->overlayDamage.empty()
+		&& !scanout->full)
 		return false;
 	if (scanout->gl != NULL) {
 		// one frame waiting at most; a newer one replaces it
@@ -1662,7 +1759,9 @@ KmsDevice::_FreeSlot(Scanout* scanout) const
 	locked: the buffer is the present thread's until it is queued. */
 void
 KmsDevice::_Render(Scanout* scanout, const KmsFrontView& front,
-	std::vector<KmsRect>& damage, int32 slot, bool full)
+	std::vector<KmsRect>& damage, int32 slot, bool full,
+	const std::vector<KmsOverlay>& overlays,
+	const std::vector<KmsRect>& overlayDamage)
 {
 	KmsRect frontBounds(0, 0, front.width, front.height);
 	KmsRect region = scanout->region.Intersect(frontBounds);
@@ -1680,8 +1779,26 @@ KmsDevice::_Render(Scanout* scanout, const KmsFrontView& front,
 			local.push_back(KmsRect(rect.x - scanout->region.x,
 				rect.y - scanout->region.y, rect.width, rect.height));
 		}
+		// the overlays and what their buffers changed, in region pixels
+		std::vector<KmsOverlay> shown;
+		for (size_t i = 0; i < overlays.size(); i++) {
+			if (overlays[i].window.Intersect(scanout->region).IsEmpty())
+				continue;
+			KmsOverlay overlay = overlays[i];
+			overlay.window.x -= scanout->region.x;
+			overlay.window.y -= scanout->region.y;
+			shown.push_back(overlay);
+		}
+		std::vector<KmsRect> overlayLocal;
+		for (size_t i = 0; i < overlayDamage.size(); i++) {
+			KmsRect rect = overlayDamage[i].Intersect(region);
+			if (rect.IsEmpty())
+				continue;
+			overlayLocal.push_back(KmsRect(rect.x - scanout->region.x,
+				rect.y - scanout->region.y, rect.width, rect.height));
+		}
 		gbm_bo* bo = fGles->Render(scanout->gl, complete ? source : NULL,
-			front.bytesPerRow, local, full || !complete);
+			front.bytesPerRow, local, full || !complete, shown, overlayLocal);
 		KmsBuffer* buffer = NULL;
 		if (bo != NULL) {
 			for (size_t i = 0; i < scanout->glBuffers.size(); i++) {
@@ -1919,6 +2036,14 @@ KmsDevice::_FlipDone(Scanout* scanout, uint32 crtcId, bigtime_t when)
 	if (scanout->gl != NULL && old != NULL && old != scanout->shown) {
 		// the surface gets the buffer back on the present thread
 		scanout->release.push_back((gbm_bo*)old);
+	}
+	// an overlay's buffer may have changed since: show it again at the
+	// next refresh, as a scanned-out overlay would
+	if (scanout->gl != NULL) {
+		for (int32 i = 0; i < kMaxOverlays; i++) {
+			if (fOverlayShown[i])
+				_OverlayDamageLocked(fOverlays[i].window);
+		}
 	}
 	_Commit(scanout);
 	pthread_cond_broadcast(&fCondition);
@@ -2738,6 +2863,7 @@ KmsDevice::_PresentThread()
 	struct Job {
 		Scanout*				scanout;
 		std::vector<KmsRect>	damage;
+		std::vector<KmsRect>	overlayDamage;
 		bool					full;
 		int32					slot;
 	};
@@ -2794,6 +2920,7 @@ KmsDevice::_PresentThread()
 			Job job;
 			job.scanout = scanout;
 			job.damage.swap(scanout->damage);
+			job.overlayDamage.swap(scanout->overlayDamage);
 			job.full = scanout->full;
 			job.slot = scanout->gl != NULL ? 0 : _FreeSlot(scanout);
 			scanout->full = false;
@@ -2802,11 +2929,16 @@ KmsDevice::_PresentThread()
 		}
 		fRendering = !jobs.empty();
 		uint32 generation = fGeneration;
+		std::vector<KmsOverlay> overlays;
+		for (int32 i = 0; i < kMaxOverlays; i++) {
+			if (fOverlayShown[i])
+				overlays.push_back(fOverlays[i]);
+		}
 		pthread_mutex_unlock(&fLock);
 
 		for (size_t j = 0; j < jobs.size(); j++) {
 			_Render(jobs[j].scanout, front, jobs[j].damage, jobs[j].slot,
-				jobs[j].full);
+				jobs[j].full, overlays, jobs[j].overlayDamage);
 		}
 		source->UnlockFront();
 

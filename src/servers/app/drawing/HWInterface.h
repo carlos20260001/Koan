@@ -212,6 +212,10 @@ public:
 	virtual const overlay_buffer* AllocateOverlayBuffer(int32 width,
 									int32 height, color_space space);
 	virtual void				FreeOverlayBuffer(const overlay_buffer* buffer);
+	// The area that holds \a buffer, at its start, for the client to map;
+	// B_ERROR where the client reaches the buffer through its address.
+	virtual area_id				OverlayBufferArea(
+									const overlay_buffer* buffer) const;
 
 	virtual void				ConfigureOverlay(Overlay* overlay);
 	virtual void				HideOverlay(Overlay* overlay);

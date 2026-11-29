@@ -14,7 +14,12 @@
 
 struct overlay_client_data {
 	sem_id	lock;
+	// The buffer in app_server's memory; NULL while the overlay is
+	// suspended. Programs use the area below instead where there is one.
 	uint8*	buffer;
+	// The area that holds the buffer, at its start, or -1: the client maps
+	// it itself (an address in app_server is no address in the client).
+	area_id	area;
 };
 
 

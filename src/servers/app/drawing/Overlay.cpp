@@ -121,6 +121,7 @@ Overlay::Resume(ServerBitmap* bitmap)
 		return status;
 
 	fClientData->buffer = (uint8*)fOverlayBuffer->buffer;
+	fClientData->area = fHWInterface.OverlayBufferArea(fOverlayBuffer);
 	return B_OK;
 }
 
@@ -137,6 +138,7 @@ Overlay::Suspend(ServerBitmap* bitmap, bool needTemporary)
 
 	_FreeBuffer();
 	fClientData->buffer = NULL;
+	fClientData->area = -1;
 
 	return B_OK;
 }
@@ -168,6 +170,7 @@ Overlay::SetClientData(overlay_client_data* clientData)
 	fClientData = clientData;
 	fClientData->lock = fSemaphore;
 	fClientData->buffer = (uint8*)fOverlayBuffer->buffer;
+	fClientData->area = fHWInterface.OverlayBufferArea(fOverlayBuffer);
 }
 
 

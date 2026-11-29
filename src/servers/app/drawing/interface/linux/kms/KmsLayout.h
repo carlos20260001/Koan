@@ -53,6 +53,25 @@ struct KmsRect {
 };
 
 
+/*	An overlay over the frame buffer: a client's buffer (a dma-buf of
+	XRGB8888, an app_server area through udmabuf) shown in a rectangle of
+	the region, where the frame buffer has the key colour (a view's
+	SetViewOverlay()). The buffer is imported once and kept, by its id,
+	until it is forgotten. */
+struct KmsOverlay {
+	uint64				buffer;		// the buffer's id
+	int					fd;			// its dma-buf
+	const uint8*		bits;		// its pixels, where it is uploaded
+	uint32				width;
+	uint32				height;
+	uint32				stride;
+	KmsRect				source;		// the part shown, in buffer pixels
+	KmsRect				window;		// where, in region pixels (unclipped)
+	bool				keyed;		// only where the frame buffer is key[]
+	uint8				key[3];		// red, green, blue
+};
+
+
 /*!	One connector as the layout sees it. \c modes points into the device's
 	own copy of the connector's modes. */
 struct KmsLayoutOutput {

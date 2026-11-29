@@ -28,6 +28,7 @@
 #include <string>
 
 #include "MutexLock.h"
+#include "area_memfd.h"
 #include "../kernel/nexus/nexus/nexus.h"
 #include "Team.h"
 #include "proc_read.h"
@@ -174,6 +175,16 @@ static int protection_to_prot(uint32_t prot)
 extern "C" {
 
 
+int
+__vos_area_memfd(area_id area)
+{
+	BKernelPrivate::LocalArea local;
+	if (!BKernelPrivate::AreaPool::Get().Get(area, local))
+		return -1;
+	return local.memfd;
+}
+
+
 area_id
 create_area(const char* name, void** startAddr, uint32 addrSpec,
 	size_t size, uint32 lock, uint32 protection)
@@ -190,7 +201,9 @@ create_area(const char* name, void** startAddr, uint32 addrSpec,
 	size_t pageSize = sysconf(_SC_PAGESIZE);
 	size = (size + pageSize - 1) & ~(pageSize - 1);
 
-	int memfd = syscall(SYS_memfd_create, name, 0);
+	// Sealable, so that the creator can seal it against resizing (udmabuf
+	// takes only such memfds): see __vos_area_memfd().
+	int memfd = syscall(SYS_memfd_create, name, MFD_ALLOW_SEALING);
 	if (memfd < 0)
 		return B_NO_MEMORY;
 

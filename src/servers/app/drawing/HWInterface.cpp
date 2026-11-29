@@ -2100,6 +2100,13 @@ HWInterface::FreeOverlayBuffer(const overlay_buffer* buffer)
 }
 
 
+area_id
+HWInterface::OverlayBufferArea(const overlay_buffer* buffer) const
+{
+	return B_ERROR;
+}
+
+
 void
 HWInterface::ConfigureOverlay(Overlay* overlay)
 {

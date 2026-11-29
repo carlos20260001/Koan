@@ -66,6 +66,73 @@ struct BitmapIconData {
 static BObjectList<BitmapIconData, true> sBitmapIcons;
 static mutex sBitmapIconsLock = MUTEX_INITIALIZER("BBitmap icons");
 
+// Overlay bitmaps' buffers: each its own area, which the client maps
+// itself (overlay_client_data::area). One mapping per bitmap, redone when
+// app_server moved the buffer to another area.
+struct OverlayMapping {
+	const BBitmap*	bitmap;
+	area_id			source;
+	area_id			clone;
+	void*			address;
+};
+static BObjectList<OverlayMapping, true> sOverlayMappings(4);
+static mutex sOverlayMappingsLock = MUTEX_INITIALIZER("BBitmap overlays");
+
+
+static void*
+overlay_bits(const BBitmap* bitmap, const overlay_client_data* data)
+{
+	if (data->buffer == NULL)
+		return NULL;
+	if (data->area < 0)
+		return data->buffer;
+
+	MutexLocker lock(sOverlayMappingsLock);
+	for (int32 i = 0; i < sOverlayMappings.CountItems(); i++) {
+		OverlayMapping* mapping = sOverlayMappings.ItemAt(i);
+		if (mapping->bitmap != bitmap)
+			continue;
+		if (mapping->source == data->area)
+			return mapping->address;
+		delete_area(mapping->clone);
+		sOverlayMappings.RemoveItemAt(i);
+		delete mapping;
+		break;
+	}
+	void* address = NULL;
+	area_id clone = clone_area("overlay buffer", &address, B_ANY_ADDRESS,
+		B_READ_AREA | B_WRITE_AREA, data->area);
+	if (clone < B_OK)
+		return NULL;
+	OverlayMapping* mapping = new(std::nothrow) OverlayMapping;
+	if (mapping == NULL || !sOverlayMappings.AddItem(mapping)) {
+		delete mapping;
+		delete_area(clone);
+		return NULL;
+	}
+	mapping->bitmap = bitmap;
+	mapping->source = data->area;
+	mapping->clone = clone;
+	mapping->address = address;
+	return address;
+}
+
+
+static void
+forget_overlay_bits(const BBitmap* bitmap)
+{
+	MutexLocker lock(sOverlayMappingsLock);
+	for (int32 i = 0; i < sOverlayMappings.CountItems(); i++) {
+		OverlayMapping* mapping = sOverlayMappings.ItemAt(i);
+		if (mapping->bitmap != bitmap)
+			continue;
+		delete_area(mapping->clone);
+		sOverlayMappings.RemoveItemAt(i);
+		delete mapping;
+		return;
+	}
+}
+
 static BitmapIconData*
 find_bitmap_icon(const BBitmap* bitmap)
 {
@@ -688,6 +755,13 @@ BBitmap::LockBits(uint32* state)
 	if ((fFlags & B_BITMAP_WILL_OVERLAY) != 0) {
 		overlay_client_data* data = (overlay_client_data*)fBasePointer;
 
+		// A buffer in an area of its own is written through this team's
+		// mapping of it, which stays valid whatever app_server does with
+		// the buffer meanwhile; its lock is app_server's semaphore, which
+		// is no semaphore in this team. Only a suspended overlay is busy.
+		if (data->area >= 0)
+			return data->buffer != NULL ? B_OK : B_BUSY;
+
 		status_t status;
 		do {
 			status = acquire_sem(data->lock);
@@ -720,6 +794,8 @@ BBitmap::UnlockBits()
 		return;
 
 	overlay_client_data* data = (overlay_client_data*)fBasePointer;
+	if (data->area >= 0)
+		return;
 	release_sem_etc(data->lock, 1, B_DO_NOT_RESCHEDULE);
 }
 
@@ -745,7 +821,7 @@ BBitmap::Bits() const
 
 	if ((fFlags & B_BITMAP_WILL_OVERLAY) != 0) {
 		overlay_client_data* data = (overlay_client_data*)fBasePointer;
-		return data->buffer;
+		return overlay_bits(this, data);
 	}
 
 	return (void*)fBasePointer;
@@ -1449,6 +1525,9 @@ BBitmap::_CleanUp()
 		fWindow = NULL;
 			// this will leak fWindow if it couldn't be locked
 	}
+
+	if ((fFlags & B_BITMAP_WILL_OVERLAY) != 0)
+		forget_overlay_bits(this);
 
 	if (fBasePointer == NULL)
 		return;

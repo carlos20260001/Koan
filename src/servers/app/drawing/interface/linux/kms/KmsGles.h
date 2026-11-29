@@ -20,12 +20,18 @@
 
 #include "KmsLayout.h"
 
+#include <map>
+#include <mutex>
+
 #include <vector>
 
 
 struct gbm_bo;
 struct gbm_device;
 struct KmsGlTarget;
+struct KmsGlImport;
+
+
 
 
 class KmsGles {
@@ -58,11 +64,30 @@ public:
 									const uint8* source,
 									uint32 sourceBytesPerRow,
 									const std::vector<KmsRect>& damage,
-									bool full);
+									bool full,
+									const std::vector<KmsOverlay>& overlays,
+									const std::vector<KmsRect>&
+										overlayDamage);
+			/*!	The overlays draw over the frame buffer on top of a frame;
+				\a overlayDamage (region pixels) are repainted without the
+				frame buffer being uploaded again: an overlay's buffer
+				changes without app_server drawing. */
+			bool				SupportsOverlays() const
+									{ return fUploadProgram != 0; }
+			// may be called from any thread: the import goes at the
+			// next frame
+			void				ForgetOverlay(uint64 buffer);
 			void				ReleaseFrame(KmsGlTarget* target, gbm_bo* bo);
 
 private:
 			bool				_MakeCurrent(KmsGlTarget* target);
+			bool				_InitOverlays();
+			KmsGlImport*		_Import(const KmsOverlay& overlay);
+			void				_DropForgotten();
+			void				_DrawOverlays(KmsGlTarget* target,
+									const std::vector<KmsOverlay>& overlays);
+			void				_UploadRect(const uint8* source,
+									uint32 bytesPerRow, const KmsRect& rect);
 			void				_Upload(KmsGlTarget* target,
 									const uint8* source,
 									uint32 sourceBytesPerRow,
@@ -81,6 +106,26 @@ private:
 			int32				fMaxTextureSize;
 			char				fRenderer[128];
 			std::vector<uint8>	fStaging;
+
+			// overlays
+			uint32				fOverlayProgram;
+			int32				fOverlayPositionLocation;
+			int32				fOverlayCoordinateLocation;
+			int32				fOverlayFrameLocation;
+			int32				fOverlayImageLocation;
+			int32				fOverlayKeyedLocation;
+			int32				fOverlayKeyLocation;
+			// where a dma-buf cannot be imported (a virtual GPU): the
+			// overlay uploaded from its pixels, one copy
+			uint32				fUploadProgram;
+			int32				fUploadFrameLocation;
+			int32				fUploadImageLocation;
+			int32				fUploadKeyedLocation;
+			int32				fUploadKeyLocation;
+			bool				fImportFailed;
+			std::map<uint64, KmsGlImport*> fImports;
+			std::mutex			fForgottenLock;
+			std::vector<uint64>	fForgotten;
 };
 
 

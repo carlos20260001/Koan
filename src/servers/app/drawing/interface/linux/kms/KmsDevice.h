@@ -126,6 +126,15 @@ public:
 
 	// presentation
 			void				Damage(const KmsRect& area);
+
+			// overlays (the GPU pass only): \a overlay's window in frame
+			// buffer pixels; kept on screen, and repainted from its buffer
+			// at every flip, until hidden
+			bool				SupportsOverlays() const;
+			void				SetOverlay(int32 index,
+									const KmsOverlay& overlay);
+			void				HideOverlay(int32 index);
+			void				ForgetOverlayBuffer(uint64 buffer);
 									// in frame buffer pixels
 			void				DamageAll();
 			void				WantRetrace();
@@ -206,12 +215,16 @@ private:
 			status_t			_Drain(bigtime_t timeout);
 
 			void				_DamageLocked(const KmsRect& area);
+			void				_OverlayDamageLocked(const KmsRect& area);
 			bool				_CanRender(Scanout* scanout) const;
 			int32				_FreeSlot(Scanout* scanout) const;
 			void				_Render(Scanout* scanout,
 									const KmsFrontView& front,
 									std::vector<KmsRect>& damage, int32 slot,
-									bool full);
+									bool full,
+									const std::vector<KmsOverlay>& overlays,
+									const std::vector<KmsRect>&
+										overlayDamage);
 			status_t			_Commit(Scanout* scanout);
 			void				_FlipDone(Scanout* scanout, uint32 crtcId,
 									bigtime_t when);
@@ -260,6 +273,10 @@ private:
 			bool				fHasPending;
 			display_mode		fMode;
 			std::vector<Scanout*> fScanouts;
+			// overlays, windows in frame buffer pixels
+	static	const int32			kMaxOverlays = 8;
+			KmsOverlay			fOverlays[kMaxOverlays];
+			bool				fOverlayShown[kMaxOverlays];
 			uint32				fGeneration;	// of fScanouts
 			uint32				fBlankGeneration;
 			bool				fSplashQuit;

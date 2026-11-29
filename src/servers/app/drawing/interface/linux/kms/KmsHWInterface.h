@@ -23,6 +23,7 @@
 #include "HWInterface.h"
 
 #include <AutoDeleter.h>
+#include <List.h>
 #include <Locker.h>
 
 #include "KmsDevice.h"
@@ -98,6 +99,22 @@ public:
 	virtual	void				SetDragBitmap(const ServerBitmap* bitmap,
 									const BPoint& offsetFromCursor);
 
+	// overlays: buffers in areas the GPU pass reads as dma-bufs
+	// (udmabuf), shown where the frame buffer has the key colour
+	virtual overlay_token		AcquireOverlayChannel();
+	virtual void				ReleaseOverlayChannel(overlay_token token);
+	virtual status_t			GetOverlayRestrictions(const Overlay* overlay,
+									overlay_restrictions* restrictions);
+	virtual bool				CheckOverlayRestrictions(int32 width,
+									int32 height, color_space colorSpace);
+	virtual const overlay_buffer* AllocateOverlayBuffer(int32 width,
+									int32 height, color_space space);
+	virtual void				FreeOverlayBuffer(const overlay_buffer* buffer);
+	virtual area_id				OverlayBufferArea(
+									const overlay_buffer* buffer) const;
+	virtual void				ConfigureOverlay(Overlay* overlay);
+	virtual void				HideOverlay(Overlay* overlay);
+
 	virtual	RenderingBuffer*	FrontBuffer() const;
 	virtual	RenderingBuffer*	BackBuffer() const;
 	virtual	bool				IsDoubleBuffered() const;
@@ -123,6 +140,11 @@ private:
 			void				_UpdateHardwareCursor(bool force = false);
 			void				_MoveHardwareCursor(float x, float y);
 			sem_id				_SemaphoreFor(uint32 id);
+
+			struct OverlayBuffer;
+			OverlayBuffer*		_FindOverlayBuffer(
+									const overlay_buffer* buffer) const;
+			int32				_OverlayIndex(overlay_token token) const;
 	static	status_t			_DisplayChangeThread(void* data);
 
 			char				fDevicePath[64];
@@ -153,6 +175,14 @@ private:
 			thread_id			fDisplayChangeThread;
 
 			struct backlight*	fBacklight;
+
+			// overlays
+	static	const int32			kMaxOverlayChannels = 8;
+			mutable BLocker		fOverlayLock;
+			bool				fOverlayChannels[kMaxOverlayChannels];
+			BList				fOverlayBuffers;
+			uint64				fNextOverlayBuffer;
+			int					fUdmabuf;
 };
 
 

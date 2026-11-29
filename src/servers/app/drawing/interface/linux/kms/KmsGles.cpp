@@ -11,6 +11,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -27,9 +29,52 @@
 #ifndef EGL_BUFFER_AGE_EXT
 #	define EGL_BUFFER_AGE_EXT 0x313D
 #endif
+#ifndef GL_TEXTURE_EXTERNAL_OES
+#	define GL_TEXTURE_EXTERNAL_OES 0x8D65
+#endif
+
+// DRM_FORMAT_XRGB8888 ('XR24'): B_RGB32's B, G, R, X in memory.
+static const EGLint kFourccXrgb8888 = 0x34325258;
+
+static PFNEGLCREATEIMAGEKHRPROC sCreateImage;
+static PFNEGLDESTROYIMAGEKHRPROC sDestroyImage;
+static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC sImageTargetTexture;
+
+
+struct KmsGlImport {
+	EGLImageKHR			image;		// EGL_NO_IMAGE_KHR: uploaded
+	GLuint				texture;
+	bool				upload;
+};
 
 
 static const int32 kDamageHistory = 4;
+
+// Debugging what the GPU pass shows (the frame buffer and the overlays):
+// while this file exists, the next frame is read back into kDumpFile (a
+// PPM) and the request removed. Looked for every 60 frames.
+static const char* kDumpRequest = "/tmp/vos-kms-dump-request";
+static const char* kDumpFile = "/tmp/vos-kms-frame.ppm";
+static int32 sDumpCountdown = 0;
+
+
+static void
+dump_frame(uint32 width, uint32 height)
+{
+	std::vector<uint8> pixels((size_t)width * height * 4);
+	glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, &pixels[0]);
+	FILE* file = fopen(kDumpFile, "wb");
+	if (file == NULL)
+		return;
+	fprintf(file, "P6\n%u %u\n255\n", width, height);
+	// GL's rows go upwards
+	for (int32 y = (int32)height - 1; y >= 0; y--) {
+		const uint8* row = &pixels[(size_t)y * width * 4];
+		for (uint32 x = 0; x < width; x++)
+			fwrite(row + x * 4, 1, 3, file);
+	}
+	fclose(file);
+}
 
 
 struct KmsGlTarget {
@@ -63,6 +108,95 @@ static const char* kFragmentShader =
 	"void main() {\n"
 	"	gl_FragColor = vec4(texture2D(source, coordinate).bgr, 1.0);\n"
 	"}\n";
+
+
+// An overlay: positions in region pixels scaled to 0..1, rows downwards,
+// where the frame buffer quad's are upwards.
+static const char* kOverlayVertexShader =
+	"attribute vec2 position;\n"
+	"attribute vec2 imagePosition;\n"
+	"varying vec2 frameCoordinate;\n"
+	"varying vec2 imageCoordinate;\n"
+	"void main() {\n"
+	"	frameCoordinate = position;\n"
+	"	imageCoordinate = imagePosition;\n"
+	"	gl_Position = vec4(position.x * 2.0 - 1.0, 1.0 - position.y * 2.0,\n"
+	"		0.0, 1.0);\n"
+	"}\n";
+
+// Where the overlay is keyed, only over frame buffer pixels of the key
+// colour: windows drawn over the view hide it.
+static const char* kOverlayFragmentShader =
+	"#extension GL_OES_EGL_image_external : require\n"
+	"precision mediump float;\n"
+	"varying vec2 frameCoordinate;\n"
+	"varying vec2 imageCoordinate;\n"
+	"uniform sampler2D frame;\n"
+	"uniform samplerExternalOES image;\n"
+	"uniform bool keyed;\n"
+	"uniform vec3 key;\n"
+	"void main() {\n"
+	"	if (keyed) {\n"
+	"		vec3 shown = floor(texture2D(frame, frameCoordinate).bgr * 255.0\n"
+	"			+ 0.5);\n"
+	"		if (any(greaterThan(abs(shown - key), vec3(0.5))))\n"
+	"			discard;\n"
+	"	}\n"
+	"	gl_FragColor = vec4(texture2D(image, imageCoordinate).rgb, 1.0);\n"
+	"}\n";
+
+// The same over an overlay uploaded from its pixels: B, G, R, X in
+// memory, uploaded as RGBA.
+static const char* kUploadFragmentShader =
+	"precision mediump float;\n"
+	"varying vec2 frameCoordinate;\n"
+	"varying vec2 imageCoordinate;\n"
+	"uniform sampler2D frame;\n"
+	"uniform sampler2D image;\n"
+	"uniform bool keyed;\n"
+	"uniform vec3 key;\n"
+	"void main() {\n"
+	"	if (keyed) {\n"
+	"		vec3 shown = floor(texture2D(frame, frameCoordinate).bgr * 255.0\n"
+	"			+ 0.5);\n"
+	"		if (any(greaterThan(abs(shown - key), vec3(0.5))))\n"
+	"			discard;\n"
+	"	}\n"
+	"	gl_FragColor = vec4(texture2D(image, imageCoordinate).bgr, 1.0);\n"
+	"}\n";
+
+
+static GLuint compile_shader(GLenum type, const char* text);
+
+
+static GLuint
+link_overlay_program(const char* fragmentText)
+{
+	GLuint vertex = compile_shader(GL_VERTEX_SHADER, kOverlayVertexShader);
+	GLuint fragment = compile_shader(GL_FRAGMENT_SHADER, fragmentText);
+	if (vertex == 0 || fragment == 0) {
+		if (vertex != 0)
+			glDeleteShader(vertex);
+		if (fragment != 0)
+			glDeleteShader(fragment);
+		return 0;
+	}
+	GLuint program = glCreateProgram();
+	glAttachShader(program, vertex);
+	glAttachShader(program, fragment);
+	glBindAttribLocation(program, 0, "position");
+	glBindAttribLocation(program, 1, "imagePosition");
+	glLinkProgram(program);
+	glDeleteShader(vertex);
+	glDeleteShader(fragment);
+	GLint linked = 0;
+	glGetProgramiv(program, GL_LINK_STATUS, &linked);
+	if (!linked) {
+		glDeleteProgram(program);
+		return 0;
+	}
+	return program;
+}
 
 
 static GLuint
@@ -112,7 +246,20 @@ KmsGles::KmsGles()
 	fUnpackSubimage(false),
 	fBufferAge(false),
 	fSoftware(false),
-	fMaxTextureSize(0)
+	fMaxTextureSize(0),
+	fOverlayProgram(0),
+	fOverlayPositionLocation(-1),
+	fOverlayCoordinateLocation(-1),
+	fOverlayFrameLocation(-1),
+	fOverlayImageLocation(-1),
+	fOverlayKeyedLocation(-1),
+	fOverlayKeyLocation(-1),
+	fUploadProgram(0),
+	fUploadFrameLocation(-1),
+	fUploadImageLocation(-1),
+	fUploadKeyedLocation(-1),
+	fUploadKeyLocation(-1),
+	fImportFailed(false)
 {
 	fRenderer[0] = '\0';
 }
@@ -211,6 +358,16 @@ KmsGles::Uninit()
 {
 	if (fDisplay == NULL)
 		return;
+	// the imports' textures went with the context
+	for (std::map<uint64, KmsGlImport*>::iterator it = fImports.begin();
+			it != fImports.end(); it++) {
+		if (sDestroyImage != NULL && it->second->image != EGL_NO_IMAGE_KHR)
+			sDestroyImage(fDisplay, it->second->image);
+		delete it->second;
+	}
+	fImports.clear();
+	fOverlayProgram = 0;
+	fUploadProgram = 0;
 	eglMakeCurrent(fDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 	if (fContext != NULL)
 		eglDestroyContext(fDisplay, fContext);
@@ -262,9 +419,259 @@ KmsGles::_MakeCurrent(KmsGlTarget* target)
 	fProgram = program;
 	fPositionLocation = 0;
 	fTextureLocation = glGetUniformLocation(program, "source");
-	TRACE("%s%s%s\n", fRenderer, fUnpackSubimage ? ", unpack subimage" : "",
-		fBufferAge ? ", buffer age" : "");
+	bool overlays = _InitOverlays();
+	TRACE("%s%s%s%s\n", fRenderer, fUnpackSubimage ? ", unpack subimage" : "",
+		fBufferAge ? ", buffer age" : "", overlays ? ", overlays" : "");
 	return true;
+}
+
+
+/*!	The overlay programs: one samples a dma-buf EGL imports (no copy),
+	where the extensions are there; the other an overlay uploaded from its
+	pixels, which every context can draw. Called with a surface current. */
+bool
+KmsGles::_InitOverlays()
+{
+	fUploadProgram = link_overlay_program(kUploadFragmentShader);
+	if (fUploadProgram == 0)
+		return false;
+	fUploadFrameLocation = glGetUniformLocation(fUploadProgram, "frame");
+	fUploadImageLocation = glGetUniformLocation(fUploadProgram, "image");
+	fUploadKeyedLocation = glGetUniformLocation(fUploadProgram, "keyed");
+	fUploadKeyLocation = glGetUniformLocation(fUploadProgram, "key");
+	fOverlayPositionLocation = 0;
+	fOverlayCoordinateLocation = 1;
+
+	const char* eglExtensions = eglQueryString(fDisplay, EGL_EXTENSIONS);
+	const char* glExtensions = (const char*)glGetString(GL_EXTENSIONS);
+	if (!has_extension(eglExtensions, "EGL_EXT_image_dma_buf_import")
+		|| !has_extension(eglExtensions, "EGL_KHR_image_base")
+		|| !has_extension(glExtensions, "GL_OES_EGL_image_external"))
+		return true;
+	sCreateImage = (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress(
+		"eglCreateImageKHR");
+	sDestroyImage = (PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress(
+		"eglDestroyImageKHR");
+	sImageTargetTexture = (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)
+		eglGetProcAddress("glEGLImageTargetTexture2DOES");
+	if (sCreateImage == NULL || sDestroyImage == NULL
+		|| sImageTargetTexture == NULL)
+		return true;
+	GLuint program = link_overlay_program(kOverlayFragmentShader);
+	if (program == 0)
+		return true;
+	fOverlayProgram = program;
+	fOverlayFrameLocation = glGetUniformLocation(program, "frame");
+	fOverlayImageLocation = glGetUniformLocation(program, "image");
+	fOverlayKeyedLocation = glGetUniformLocation(program, "keyed");
+	fOverlayKeyLocation = glGetUniformLocation(program, "key");
+	return true;
+}
+
+
+void
+KmsGles::ForgetOverlay(uint64 buffer)
+{
+	std::lock_guard<std::mutex> lock(fForgottenLock);
+	fForgotten.push_back(buffer);
+}
+
+
+//! Drops the imports of forgotten buffers. Called with a surface current.
+void
+KmsGles::_DropForgotten()
+{
+	std::vector<uint64> forgotten;
+	{
+		std::lock_guard<std::mutex> lock(fForgottenLock);
+		forgotten.swap(fForgotten);
+	}
+	for (size_t i = 0; i < forgotten.size(); i++) {
+		std::map<uint64, KmsGlImport*>::iterator found
+			= fImports.find(forgotten[i]);
+		if (found == fImports.end())
+			continue;
+		glDeleteTextures(1, &found->second->texture);
+		if (found->second->image != EGL_NO_IMAGE_KHR)
+			sDestroyImage(fDisplay, found->second->image);
+		delete found->second;
+		fImports.erase(found);
+	}
+}
+
+
+/*!	The overlay's buffer as a texture: its dma-buf imported the first time,
+	or, where the GPU cannot import it, a texture it is uploaded into. */
+KmsGlImport*
+KmsGles::_Import(const KmsOverlay& overlay)
+{
+	std::map<uint64, KmsGlImport*>::iterator found
+		= fImports.find(overlay.buffer);
+	if (found != fImports.end())
+		return found->second;
+
+	KmsGlImport* import = new(std::nothrow) KmsGlImport;
+	if (import == NULL)
+		return NULL;
+	import->image = EGL_NO_IMAGE_KHR;
+	import->texture = 0;
+	import->upload = true;
+
+	if (fOverlayProgram != 0 && !fImportFailed) {
+		const EGLint attributes[] = {
+			EGL_WIDTH, (EGLint)overlay.width,
+			EGL_HEIGHT, (EGLint)overlay.height,
+			EGL_LINUX_DRM_FOURCC_EXT, kFourccXrgb8888,
+			EGL_DMA_BUF_PLANE0_FD_EXT, overlay.fd,
+			EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
+			EGL_DMA_BUF_PLANE0_PITCH_EXT, (EGLint)overlay.stride,
+			EGL_NONE
+		};
+		EGLImageKHR image = sCreateImage(fDisplay, EGL_NO_CONTEXT,
+			EGL_LINUX_DMA_BUF_EXT, NULL, attributes);
+		if (image != EGL_NO_IMAGE_KHR) {
+			glGenTextures(1, &import->texture);
+			glBindTexture(GL_TEXTURE_EXTERNAL_OES, import->texture);
+			glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER,
+				GL_LINEAR);
+			glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER,
+				GL_LINEAR);
+			glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_S,
+				GL_CLAMP_TO_EDGE);
+			glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_T,
+				GL_CLAMP_TO_EDGE);
+			sImageTargetTexture(GL_TEXTURE_EXTERNAL_OES, (GLeglImageOES)image);
+			if (glGetError() == GL_NO_ERROR) {
+				import->image = image;
+				import->upload = false;
+				fImports[overlay.buffer] = import;
+				return import;
+			}
+			glDeleteTextures(1, &import->texture);
+			import->texture = 0;
+			sDestroyImage(fDisplay, image);
+		}
+		// one GPU that cannot import one cannot import the others: the
+		// next ones are uploaded from the start
+		fImportFailed = true;
+		TRACE("overlays: the GPU imports no dma-buf of memory (EGL 0x%x), "
+			"they are uploaded\n", eglGetError());
+	}
+
+	glGenTextures(1, &import->texture);
+	glBindTexture(GL_TEXTURE_2D, import->texture);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, overlay.width, overlay.height, 0,
+		GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+	if (glGetError() != GL_NO_ERROR) {
+		glDeleteTextures(1, &import->texture);
+		delete import;
+		return NULL;
+	}
+	fImports[overlay.buffer] = import;
+	return import;
+}
+
+
+/*!	Draws the overlays over the frame buffer quad just drawn: the viewport
+	is the region's destination, the scissor what is repainted. */
+void
+KmsGles::_DrawOverlays(KmsGlTarget* target,
+	const std::vector<KmsOverlay>& overlays)
+{
+	if (fUploadProgram == 0 || overlays.empty())
+		return;
+	const float regionWidth = target->regionWidth;
+	const float regionHeight = target->regionHeight;
+	KmsRect regionBounds(0, 0, target->regionWidth, target->regionHeight);
+
+	// the key is a colour exactly: no blending of neighbours
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, target->texture);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+	for (size_t i = 0; i < overlays.size(); i++) {
+		const KmsOverlay& overlay = overlays[i];
+		if (overlay.window.IsEmpty() || overlay.source.IsEmpty())
+			continue;
+		KmsRect shown = overlay.window.Intersect(regionBounds);
+		if (shown.IsEmpty())
+			continue;
+		// imports bind on unit 1: unit 0 is the frame buffer's
+		glActiveTexture(GL_TEXTURE1);
+		KmsGlImport* import = _Import(overlay);
+		if (import == NULL)
+			continue;
+
+		if (import->upload) {
+			if (overlay.bits == NULL)
+				continue;
+			// the part shown, as the client left it
+			glBindTexture(GL_TEXTURE_2D, import->texture);
+			KmsRect part = overlay.source.Intersect(
+				KmsRect(0, 0, overlay.width, overlay.height));
+			_UploadRect(overlay.bits, overlay.stride, part);
+			glUseProgram(fUploadProgram);
+			glUniform1i(fUploadFrameLocation, 0);
+			glUniform1i(fUploadImageLocation, 1);
+			glUniform1i(fUploadKeyedLocation, overlay.keyed ? 1 : 0);
+			glUniform3f(fUploadKeyLocation, overlay.key[0], overlay.key[1],
+				overlay.key[2]);
+		} else {
+			glBindTexture(GL_TEXTURE_EXTERNAL_OES, import->texture);
+			glUseProgram(fOverlayProgram);
+			glUniform1i(fOverlayFrameLocation, 0);
+			glUniform1i(fOverlayImageLocation, 1);
+			glUniform1i(fOverlayKeyedLocation, overlay.keyed ? 1 : 0);
+			glUniform3f(fOverlayKeyLocation, overlay.key[0], overlay.key[1],
+				overlay.key[2]);
+		}
+
+		// the shown part's corners, in region and in buffer coordinates
+		float left = shown.x / regionWidth;
+		float right = shown.Right() / regionWidth;
+		float top = shown.y / regionHeight;
+		float bottom = shown.Bottom() / regionHeight;
+		float scaleX = (float)overlay.source.width / overlay.window.width;
+		float scaleY = (float)overlay.source.height / overlay.window.height;
+		float imageLeft = (overlay.source.x
+			+ (shown.x - overlay.window.x) * scaleX) / overlay.width;
+		float imageRight = (overlay.source.x
+			+ (shown.Right() - overlay.window.x) * scaleX) / overlay.width;
+		float imageTop = (overlay.source.y
+			+ (shown.y - overlay.window.y) * scaleY) / overlay.height;
+		float imageBottom = (overlay.source.y
+			+ (shown.Bottom() - overlay.window.y) * scaleY) / overlay.height;
+		const GLfloat positions[] = {
+			left, top, right, top, left, bottom, right, bottom
+		};
+		const GLfloat imagePositions[] = {
+			imageLeft, imageTop, imageRight, imageTop,
+			imageLeft, imageBottom, imageRight, imageBottom
+		};
+		glVertexAttribPointer(fOverlayPositionLocation, 2, GL_FLOAT, GL_FALSE,
+			0, positions);
+		glVertexAttribPointer(fOverlayCoordinateLocation, 2, GL_FLOAT,
+			GL_FALSE, 0, imagePositions);
+		glEnableVertexAttribArray(fOverlayPositionLocation);
+		glEnableVertexAttribArray(fOverlayCoordinateLocation);
+		glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+		glDisableVertexAttribArray(fOverlayPositionLocation);
+		glDisableVertexAttribArray(fOverlayCoordinateLocation);
+	}
+
+	glActiveTexture(GL_TEXTURE1);
+	glBindTexture(GL_TEXTURE_2D, 0);
+	if (fOverlayProgram != 0)
+		glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, target->texture);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 }
 
 
@@ -352,6 +759,35 @@ KmsGles::DestroyTarget(KmsGlTarget* target)
 }
 
 
+/*!	Uploads \a rect of \a source (4 bytes a pixel, rows \a bytesPerRow
+	apart) into the texture bound to GL_TEXTURE_2D, at the same place. */
+void
+KmsGles::_UploadRect(const uint8* source, uint32 bytesPerRow,
+	const KmsRect& rect)
+{
+	if (rect.IsEmpty())
+		return;
+	glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+	const uint8* first = source + (size_t)rect.y * bytesPerRow
+		+ (size_t)rect.x * 4;
+	if (fUnpackSubimage) {
+		glPixelStorei(GL_UNPACK_ROW_LENGTH_EXT, bytesPerRow / 4);
+		glTexSubImage2D(GL_TEXTURE_2D, 0, rect.x, rect.y, rect.width,
+			rect.height, GL_RGBA, GL_UNSIGNED_BYTE, first);
+		glPixelStorei(GL_UNPACK_ROW_LENGTH_EXT, 0);
+		return;
+	}
+	size_t rowBytes = (size_t)rect.width * 4;
+	fStaging.resize(rowBytes * rect.height);
+	for (int32 y = 0; y < rect.height; y++) {
+		memcpy(&fStaging[y * rowBytes], first + (size_t)y * bytesPerRow,
+			rowBytes);
+	}
+	glTexSubImage2D(GL_TEXTURE_2D, 0, rect.x, rect.y, rect.width, rect.height,
+		GL_RGBA, GL_UNSIGNED_BYTE, &fStaging[0]);
+}
+
+
 void
 KmsGles::_Upload(KmsGlTarget* target, const uint8* source,
 	uint32 sourceBytesPerRow, const KmsRect& rect)
@@ -379,12 +815,16 @@ KmsGles::_Upload(KmsGlTarget* target, const uint8* source,
 
 gbm_bo*
 KmsGles::Render(KmsGlTarget* target, const uint8* source,
-	uint32 sourceBytesPerRow, const std::vector<KmsRect>& damage, bool full)
+	uint32 sourceBytesPerRow, const std::vector<KmsRect>& damage, bool full,
+	const std::vector<KmsOverlay>& overlays,
+	const std::vector<KmsRect>& overlayDamage)
 {
 	if (!_MakeCurrent(target)) {
 		TRACE("eglMakeCurrent: 0x%x\n", eglGetError());
 		return NULL;
 	}
+	if (fUploadProgram != 0)
+		_DropForgotten();
 
 	glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 	glBindTexture(GL_TEXTURE_2D, target->texture);
@@ -412,6 +852,15 @@ KmsGles::Render(KmsGlTarget* target, const uint8* source,
 			if (rect.IsEmpty())
 				continue;
 			_Upload(target, source, sourceBytesPerRow, rect);
+			changed = changed.Union(kms_map_damage(rect, regionBounds,
+				target->destination));
+		}
+	}
+	// what an overlay's buffer changed: repainted from the frame buffer
+	// texture as it is
+	for (size_t i = 0; i < overlayDamage.size() && !full; i++) {
+		KmsRect rect = overlayDamage[i].Intersect(regionBounds);
+		if (!rect.IsEmpty()) {
 			changed = changed.Union(kms_map_damage(rect, regionBounds,
 				target->destination));
 		}
@@ -457,7 +906,18 @@ KmsGles::Render(KmsGlTarget* target, const uint8* source,
 		glEnableVertexAttribArray(fPositionLocation);
 		glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 		glDisableVertexAttribArray(fPositionLocation);
+		_DrawOverlays(target, overlays);
 		glDisable(GL_SCISSOR_TEST);
+	}
+	if (--sDumpCountdown <= 0) {
+		sDumpCountdown = 60;
+		struct stat request;
+		if (stat(kDumpRequest, &request) == 0) {
+			// with buffer age the buffer is whole after the repaint
+			dump_frame(target->width, target->height);
+			unlink(kDumpRequest);
+			TRACE("frame read back into %s\n", kDumpFile);
+		}
 	}
 	bool swapped = eglSwapBuffers(fDisplay, target->eglSurface);
 	if (!swapped)

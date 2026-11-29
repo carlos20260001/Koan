@@ -12,18 +12,27 @@
 
 #include <new>
 
+#include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <unistd.h>
+
+#include <linux/udmabuf.h>
 
 #include <Autolock.h>
 #include <String.h>
 
+#include <area_memfd.h>
+
 #include "KmsEdid.h"
 #include "MallocBuffer.h"
+#include "Overlay.h"
 #include "ServerCursor.h"
 
 #ifdef VOS_HAVE_KMS_UDEV
@@ -55,6 +64,244 @@ same_mode(const display_mode& a, const display_mode& b)
 /*!	app_server's way in (ScreenManager::_CreateLinuxHWInterface()): NULL when
 	the backend cannot be built for this machine; otherwise an interface
 	whose InitCheck() says whether a KMS device could be opened. */
+// #pragma mark - overlays
+
+
+/*!	An overlay buffer: an area of its own, so that the client can map it
+	(app_server's address is no address in the client), and the dma-buf the
+	GPU pass reads it through. The overlay_buffer comes first: it is what
+	the HWInterface callers hold. */
+struct KmsHWInterface::OverlayBuffer {
+	overlay_buffer		buffer;
+	area_id				area;
+	int					dmabuf;
+	uint64				id;
+};
+
+
+KmsHWInterface::OverlayBuffer*
+KmsHWInterface::_FindOverlayBuffer(const overlay_buffer* buffer) const
+{
+	for (int32 i = 0; i < fOverlayBuffers.CountItems(); i++) {
+		OverlayBuffer* item = (OverlayBuffer*)fOverlayBuffers.ItemAt(i);
+		if (&item->buffer == buffer)
+			return item;
+	}
+	return NULL;
+}
+
+
+int32
+KmsHWInterface::_OverlayIndex(overlay_token token) const
+{
+	if (token == NULL)
+		return -1;
+	int32 index = (int32)((bool*)token - fOverlayChannels);
+	return index >= 0 && index < kMaxOverlayChannels ? index : -1;
+}
+
+
+overlay_token
+KmsHWInterface::AcquireOverlayChannel()
+{
+	if (fDevice == NULL || !fDevice->SupportsOverlays())
+		return NULL;
+	BAutolock _(fOverlayLock);
+	for (int32 i = 0; i < kMaxOverlayChannels; i++) {
+		if (!fOverlayChannels[i]) {
+			fOverlayChannels[i] = true;
+			return &fOverlayChannels[i];
+		}
+	}
+	return NULL;
+}
+
+
+void
+KmsHWInterface::ReleaseOverlayChannel(overlay_token token)
+{
+	int32 index = _OverlayIndex(token);
+	if (index < 0)
+		return;
+	fDevice->HideOverlay(index);
+	BAutolock _(fOverlayLock);
+	fOverlayChannels[index] = false;
+}
+
+
+status_t
+KmsHWInterface::GetOverlayRestrictions(const Overlay* overlay,
+	overlay_restrictions* restrictions)
+{
+	if (overlay == NULL || restrictions == NULL)
+		return B_BAD_VALUE;
+	if (fDevice == NULL || !fDevice->SupportsOverlays())
+		return B_NOT_SUPPORTED;
+	// the GPU scales and places it: any size, any position
+	memset(restrictions, 0, sizeof(overlay_restrictions));
+	restrictions->source.min_width = 1;
+	restrictions->source.max_width = 8192;
+	restrictions->source.min_height = 1;
+	restrictions->source.max_height = 8192;
+	restrictions->destination.min_width = 1;
+	restrictions->destination.max_width = 16384;
+	restrictions->destination.min_height = 1;
+	restrictions->destination.max_height = 16384;
+	restrictions->min_width_scale = 1.0f / 64;
+	restrictions->max_width_scale = 64.0f;
+	restrictions->min_height_scale = 1.0f / 64;
+	restrictions->max_height_scale = 64.0f;
+	return B_OK;
+}
+
+
+bool
+KmsHWInterface::CheckOverlayRestrictions(int32 width, int32 height,
+	color_space colorSpace)
+{
+	if (fDevice == NULL || !fDevice->SupportsOverlays())
+		return false;
+	if (width < 1 || width > 8192 || height < 1 || height > 8192)
+		return false;
+	// what B_RGB32 holds: the GPU samples it as XRGB8888
+	return colorSpace == B_RGB32 || colorSpace == B_RGBA32;
+}
+
+
+const overlay_buffer*
+KmsHWInterface::AllocateOverlayBuffer(int32 width, int32 height,
+	color_space space)
+{
+	if (!CheckOverlayRestrictions(width, height, space))
+		return NULL;
+
+	BAutolock _(fOverlayLock);
+	if (fUdmabuf < 0) {
+		fUdmabuf = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+		if (fUdmabuf < 0) {
+			TRACE("overlays: /dev/udmabuf: %s\n", strerror(errno));
+			return NULL;
+		}
+	}
+
+	// rows on 256 bytes, the strictest pitch GPUs import; whole pages
+	uint32 stride = ((uint32)width * 4 + 255) & ~255u;
+	size_t pageSize = B_PAGE_SIZE;
+	size_t size = ((size_t)stride * height + pageSize - 1) & ~(pageSize - 1);
+
+	OverlayBuffer* item = new(std::nothrow) OverlayBuffer;
+	if (item == NULL)
+		return NULL;
+	void* address = NULL;
+	item->area = create_area("overlay buffer", &address, B_ANY_ADDRESS, size,
+		B_FULL_LOCK, B_READ_AREA | B_WRITE_AREA | B_CLONEABLE_AREA);
+	if (item->area < B_OK) {
+		delete item;
+		return NULL;
+	}
+
+	// udmabuf takes a memfd that cannot shrink under the GPU
+	int memfd = __vos_area_memfd(item->area);
+	struct udmabuf_create create = {};
+	create.memfd = memfd;
+	create.flags = UDMABUF_FLAGS_CLOEXEC;
+	create.offset = 0;
+	create.size = size;
+	item->dmabuf = -1;
+	if (memfd >= 0 && fcntl(memfd, F_ADD_SEALS, F_SEAL_SHRINK) == 0)
+		item->dmabuf = ioctl(fUdmabuf, UDMABUF_CREATE, &create);
+	if (item->dmabuf < 0) {
+		TRACE("overlays: no dma-buf for a %" B_PRId32 "x%" B_PRId32
+			" buffer: %s\n", width, height, strerror(errno));
+		delete_area(item->area);
+		delete item;
+		return NULL;
+	}
+
+	memset(address, 0, size);
+	item->buffer.space = space;
+	item->buffer.width = (uint16)width;
+	item->buffer.height = (uint16)height;
+	item->buffer.bytes_per_row = stride;
+	item->buffer.buffer = address;
+	item->buffer.buffer_dma = NULL;
+	item->id = fNextOverlayBuffer++;
+	fOverlayBuffers.AddItem(item);
+	return &item->buffer;
+}
+
+
+void
+KmsHWInterface::FreeOverlayBuffer(const overlay_buffer* buffer)
+{
+	BAutolock _(fOverlayLock);
+	OverlayBuffer* item = _FindOverlayBuffer(buffer);
+	if (item == NULL)
+		return;
+	fOverlayBuffers.RemoveItem(item);
+	// the GPU pass drops its import at its next frame; the dma-buf keeps
+	// the pages until then
+	fDevice->ForgetOverlayBuffer(item->id);
+	close(item->dmabuf);
+	delete_area(item->area);
+	delete item;
+}
+
+
+area_id
+KmsHWInterface::OverlayBufferArea(const overlay_buffer* buffer) const
+{
+	BAutolock _(fOverlayLock);
+	OverlayBuffer* item = _FindOverlayBuffer(buffer);
+	return item != NULL ? item->area : B_ERROR;
+}
+
+
+void
+KmsHWInterface::ConfigureOverlay(Overlay* overlay)
+{
+	int32 index = _OverlayIndex(overlay->OverlayToken());
+	if (index < 0)
+		return;
+	KmsOverlay shown;
+	{
+		BAutolock _(fOverlayLock);
+		OverlayBuffer* item = _FindOverlayBuffer(overlay->OverlayBuffer());
+		if (item == NULL)
+			return;
+		shown.buffer = item->id;
+		shown.fd = item->dmabuf;
+		shown.bits = (const uint8*)item->buffer.buffer;
+		shown.width = item->buffer.width;
+		shown.height = item->buffer.height;
+		shown.stride = item->buffer.bytes_per_row;
+	}
+	const overlay_view* view = overlay->OverlayView();
+	const overlay_window* window = overlay->OverlayWindow();
+	shown.source = KmsRect(view->h_start, view->v_start, view->width,
+		view->height);
+	shown.window = KmsRect(window->h_start, window->v_start, window->width,
+		window->height);
+	// the colour app_server paints the view with; the overlay window's key
+	// fields are an accelerant's, filled for some colour spaces only
+	shown.keyed = (window->flags & B_OVERLAY_COLOR_KEY) != 0;
+	const rgb_color& key = overlay->Color();
+	shown.key[0] = key.red;
+	shown.key[1] = key.green;
+	shown.key[2] = key.blue;
+	fDevice->SetOverlay(index, shown);
+}
+
+
+void
+KmsHWInterface::HideOverlay(Overlay* overlay)
+{
+	int32 index = _OverlayIndex(overlay->OverlayToken());
+	if (index >= 0)
+		fDevice->HideOverlay(index);
+}
+
+
 HWInterface*
 create_kms_hw_interface()
 {
@@ -81,9 +328,14 @@ KmsHWInterface::KmsHWInterface(const char* devicePath)
 	fCursorLock("kms cursor"),
 	fDisplayChangePort(-1),
 	fDisplayChangeThread(-1),
-	fBacklight(NULL)
+	fBacklight(NULL),
+	fOverlayLock("kms overlays"),
+	fNextOverlayBuffer(1),
+	fUdmabuf(-1)
 {
 	fDevicePath[0] = '\0';
+	for (int32 i = 0; i < kMaxOverlayChannels; i++)
+		fOverlayChannels[i] = false;
 	if (devicePath != NULL)
 		strlcpy(fDevicePath, devicePath, sizeof(fDevicePath));
 	memset(&fDisplayMode, 0, sizeof(fDisplayMode));
@@ -117,6 +369,8 @@ KmsHWInterface::~KmsHWInterface()
 	if (fBacklight != NULL)
 		backlight_destroy(fBacklight);
 #endif
+	if (fUdmabuf >= 0)
+		close(fUdmabuf);
 }
 
 
