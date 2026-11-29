@@ -79,6 +79,7 @@ set(SYSTEM_APPS
 	Terminal
 	TextSearch
 	TV
+	VkTeapot
 	WebMail
 	WebPositive
 	Workspaces

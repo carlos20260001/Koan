@@ -109,6 +109,7 @@ set(AIROS_DESKBAR_DEMOS
 	Playground
 	Pulse
 	Sudoku
+	VkTeapot
 )
 
 # What the other profiles already install, so nothing is installed twice.

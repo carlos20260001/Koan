@@ -1037,24 +1037,47 @@ VitruvianOS's `drm`/`fbdev` backends stay as fallbacks (user, 2026-11-22).
 - [ ] **P4 — software profile:** CPU compositing path forced and tested in QEMU without
       `--gpu`; Zink on lavapipe as the default there; softpipe kept as the floor.
 - [ ] **P6 — Vulkan as a Be API** (user, 2026-11-23): programs use Vulkan directly,
-      in their own windows, with **no foreign display server** (no Wayland, neither
-      in-process nor in app_server). Target: a `VkTeapot` demo (an original Vulkan
-      port of GLTeapot's scene) running in a BWindow on every profile.
-      - **WSI extension** for BView/BWindow surfaces, e.g. `VK_VOS_view_surface`
-        (`vkCreateViewSurfaceVOS(instance, {BView*}, …)`), plus `VK_KHR_surface` and
-        `VK_KHR_swapchain` on it. Name to confirm.
-      - **Driver-independent:** implemented as a Vulkan loader layer (implicit, in
-        `vos-mesa-hgl` or its own `vos-vulkan` package), because the drivers are
-        Debian's unmodified Mesa ICDs and the proprietary ICD. Arm's MIT-licensed
-        `vulkan-wsi-layer` (swapchain implemented in a layer) is a candidate base.
-      - **Present path shared with Zink:** the same window-memory copy (and
-        `VK_EXT_external_memory_host` import where the driver has it) that the Zink
-        renderer uses, later direct mode / scanout once P0 is fixed; vsync from the
-        retrace semaphore; resize and minimise through BView/BWindow hooks.
-      - **Be API side:** a small public header (`headers/os/vulkan/…`) and, if wanted,
-        a `BVulkanView` convenience class next to BGLView; the device follows the
-        profile selector (P1).
-      - Compute and offscreen Vulkan already work today (system loader and ICDs).
+      in their own windows, with **no foreign display server**.
+      - [x] **Surface API: RenkuOS's `VK_RENKU_surface`** (user, 2026-11-29; tag and
+        extension 735 registered with Khronos), so RenkuOS programs build here
+        unchanged — `headers/os/vulkan/vulkan_renku.h`. Built on standard Vulkan so
+        the **unmodified Debian loader and Mesa** work: the extension name is
+        `VK_EXT_headless_surface`'s, and `vkCreateSurfaceRENKU()` makes a headless
+        surface with `VkSurfaceCreateInfoRENKU` (the BView) chained to it. A private
+        instance extension was dropped: loader 1.4.309 rejects any name not compiled
+        into it (`LOADER_INSTANCE_EXTENSIONS`) before looking at layers.
+      - [x] **Implicit layer `VK_LAYER_VOS_view_surface`**
+        (`src/add-ons/vulkan/view_surface`, `/lib/libVkLayer_vos_view_surface.so`,
+        manifest in `/usr/share/vulkan/implicit_layer.d`): the swapchain is the
+        driver's own; the layer reports the view's size, adds `TRANSFER_SRC`, and on
+        present waits on the program's semaphores, copies the image to a
+        host-visible buffer, shows it, then forwards the present behind its own
+        semaphore. libbe only through `libvos_view_present.so`, opened on the first
+        view surface. Presentation after RenkuOS's design: two bitmaps as the view
+        bitmap (`SetViewBitmap` + `Sync`), 100 ms lock timeouts dropping frames,
+        unknown size as `UINT32_MAX`, FIFO paced to the screen's refresh, last frame
+        kept across swapchains. Disable with `VOS_DISABLE_VIEW_SURFACE_LAYER=1`.
+      - [x] **VkTeapot** (`src/apps/vkteapot`, Deskbar Demos): GLTeapot's model
+        (shared as `src/apps/glteapot/teapot_data.rdef`) and its look — red material,
+        white and blue eye-fixed lights, black background, UNORM (GL writes no sRGB).
+        `VKTEAPOT_PRESENT_MODE=immediate|mailbox|fifo`.
+      - [x] **Profiled** (2026-11-29, `VOS_VIEW_SURFACE_STATS=1` per-stage timing in
+        the layer, gdb stack sampling): presents were serialised behind a 3.5 ms CPU
+        read of the mapped staging buffer (Venus maps it from the host GPU) and the
+        show, all on the program's thread. Now a worker thread per swapchain with two
+        staging slots waits for the copy, copies into the bitmap and shows it, so
+        rendering overlaps it; the layer offers FIFO/MAILBOX/IMMEDIATE itself (Venus's
+        headless surface has FIFO only). Venus, AMD 890M, 640x480: IMMEDIATE 74 → 292
+        presents/s; FIFO 74 at the screen's 75 Hz. SSE4.1 streaming loads were tried
+        and made the read slower (12 ms): the mapping is not write-combined.
+      - [x] QEMU, lavapipe and Venus: draws, zoom recreates the swapchain, close exits
+        cleanly; yserver (also Vulkan) unaffected by the layer.
+      - [ ] GPU drivers (RADV, ANV, NVK; NVIDIA's ICD) on hardware.
+      - [ ] The copy: import the bitmap with `VK_EXT_external_memory_host` (as Zink
+        does), direct mode once P0 is fixed, vsync from the retrace semaphore.
+      - [ ] A `BVulkanView` convenience class, if wanted.
+      - Foreign Vulkan programs (DXVK/Wine, Chromium, SDL, `vkcube`) use
+        `VK_KHR_xcb_surface` on yserver (M12) with vanilla Mesa; not tested yet.
 - [ ] **P5 — Mesa base:** Mesa 22.0.5 is pinned because air/OS's patch series targets
       it. Newer GPUs and NVIDIA's driver work better with a current Zink; rebasing the
       air/OS + Koan series onto a current Mesa is its own task.
@@ -1184,3 +1207,5 @@ generated launchers. Scope and owner to decide.
 | 2026-11-28 | `3efa37f3d1` | VitruvianOS's X11 code removed: `src/libs/xclient` (`libvos_x_client`), `src/bin/xclientsig`, their profile/list entries and `vos-desktop-sync`'s signature call. X11 to come from yserver (M12); native `.desktop` support is M13 |
 | 2026-11-28 | `a5d7c12a30` | M12 started: yserver fork `carlos20260001/yserver` as `3rdparty/yserver` (branch `koan`: vendored crates; `feat/native-host`: `--host-fd` socket host), pinned Rust 1.99.1 + glslc in the build image, `VOS_WITH_YSERVER` (default OFF), `src/servers/x_host` (protocol header, native window host), janus_session fan-out, `vos-x-display.sh`. Compile-only Release pipeline with `-DVOS_WITH_YSERVER=ON` exit 0; socket host tests 7/7, clippy clean; not run in QEMU |
 | 2026-11-28 | (this commit) | M12 in QEMU (Release ISO, lavapipe): x_host autostarts from janus_session's fan-out list, X windows map, draw, type, move, zoom, close and pop up menus. Fixes from the run: fan-out entry, placement of windows X maps at the origin, global coordinate policy for the socket host (fork `71b289ed`), modifiers from the active keymap's physical keys, stale configure answers and zoom resizes |
+| 2026-11-29 | `dafafb4eda` | M11 P6: Vulkan in a BView — `vulkan_renku.h` (RenkuOS's VK_RENKU_surface over VK_EXT_headless_surface), implicit layer `VK_LAYER_VOS_view_surface` + `libvos_view_present`, VkTeapot. Unmodified Debian loader and Mesa; QEMU lavapipe: VkTeapot draws at 72 fps, resizes, closes |
+| 2026-11-29 | (this commit) | VkTeapot (GLTeapot's scene and look, shared model data) and the profiling: worker thread per swapchain, layer-implemented present modes; Venus/AMD 890M unpaced 74 → 292 presents/s, FIFO at 75 Hz. `VOS_VM_GPU=venus` headless VM (`2869ccaf0e`) |
