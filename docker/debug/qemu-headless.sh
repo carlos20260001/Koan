@@ -15,6 +15,11 @@
 #   serial.log  everything the serial console printed
 #   qmp.sock    QMP monitor (vmctl.py shot / hmp)
 #
+# VOS_VM_GPU=venus passes Vulkan to the host GPU (virtio-gpu Venus with blob
+# resources, rendered through egl-headless): guest RAM becomes a shared memfd,
+# as Venus maps it into host GPU allocations. Needs QEMU >= 9.2 and a
+# virglrenderer with Venus. The default, none, is a 2D frame buffer.
+#
 # Differences from docker/run-qemu.sh: no display window, no audio, no
 # host port forward, its own OVMF vars copy, so it can run next to a VM the
 # user started with run-qemu.sh.
@@ -25,6 +30,7 @@ SRC_DIR=$(cd "$(dirname "$0")/../.." && pwd)
 ISO=${1:-$SRC_DIR/generated.release/output/vos-uefi.iso}
 DBG_DIR=${VOS_DBG_DIR:-/tmp/vosdbg}
 XRES=${VOS_VM_XRES:-1280}
+GPU=${VOS_VM_GPU:-none}
 YRES=${VOS_VM_YRES:-800}
 
 [ -f "$ISO" ] || { echo "error: ISO not found: $ISO" >&2; exit 1; }
@@ -37,13 +43,28 @@ mkdir -p "$DBG_DIR"
 cp -f /usr/share/OVMF/OVMF_VARS_4M.fd "$DBG_DIR/vars.fd"
 rm -f "$DBG_DIR/serial.log" "$DBG_DIR/ser.sock" "$DBG_DIR/qmp.sock"
 
-exec qemu-system-x86_64 -m 4G -cpu host -smp 4 --enable-kvm \
+case "$GPU" in
+	none)
+		MEM_ARGS=""
+		VGA_ARGS="-vga none -device virtio-vga,xres=$XRES,yres=$YRES,edid=on -display none"
+		;;
+	venus)
+		MEM_ARGS="-object memory-backend-memfd,id=mem1,size=4G,share=on -machine memory-backend=mem1"
+		VGA_ARGS="-vga none -device virtio-vga-gl,hostmem=4G,blob=true,venus=true,xres=$XRES,yres=$YRES,edid=on -display egl-headless,gl=on"
+		;;
+	*)
+		echo "error: VOS_VM_GPU must be none or venus (got $GPU)" >&2
+		exit 1
+		;;
+esac
+
+# shellcheck disable=SC2086
+exec qemu-system-x86_64 -m 4G -cpu host -smp 4 --enable-kvm $MEM_ARGS \
 	-drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
 	-drive if=pflash,format=raw,file="$DBG_DIR/vars.fd" \
 	-cdrom "$ISO" -boot order=dc \
 	-netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
-	-vga none -device virtio-vga,xres="$XRES",yres="$YRES",edid=on \
-	-display none \
+	$VGA_ARGS \
 	-chardev socket,id=ser0,path="$DBG_DIR/ser.sock",server=on,wait=off,logfile="$DBG_DIR/serial.log" \
 	-serial chardev:ser0 \
 	-qmp unix:"$DBG_DIR/qmp.sock",server=on,wait=off
