@@ -1,31 +1,36 @@
 # Rust crates for the app_server port.
 #
-# One crate per C++ source file it ports; crates with no C++ counterpart
-# hold what those share.
+# Bindings to libbe and libroot for an app_server in Rust. One crate per
+# C++ source file it binds; crates with no C++ counterpart hold what those
+# share.
 #
-# libroot-sys       raw bindings to <OS.h> (ports, areas, semaphores, threads)
-# be-proto          the AS_* opcodes, ServerProtocolStructs.h, link_message.h
-# be-kernel         ports and areas behind a trait (libroot or in memory),
-#                   status_t errors
-# be-wire           plain values as they go on the wire; region, shape,
-#                   gradient and transform data
-# be-link-sender    LinkSender.cpp
-# be-link-receiver  LinkReceiver.cpp
-# be-message        Message.cpp
-# be-link-compat    tests only: libbe's C++ sources built over an in-memory
-#                   fake kernel, so the Rust crates are checked byte for byte
-#                   against what libbe sends and expects
+# libroot-sys       bindgen of <OS.h> (ports, areas, semaphores, threads)
+# be-proto          bindgen of the AS_* opcodes, ServerProtocolStructs.h,
+#                   link_message.h and the type codes
+# be-status         status_t as a Rust error
+# be-wire           ToWire/FromWire for values sent as their bytes; shape
+#                   and gradient data
+# be-build          build helper: compiles the C shims, links libbe
+# be-region         binds Region.cpp (BRegion)
+# be-message        binds Message.cpp (BMessage)
+# be-link-sender    binds LinkSender.cpp
+# be-link-receiver  binds LinkReceiver.cpp
+# be-host           tests only: libbe's sources over a fake kernel, so the
+#                   bindings run on the build host
+
 [workspace]
 resolver = "2"
 members = [
 	"libroot-sys",
 	"be-proto",
-	"be-kernel",
+	"be-status",
 	"be-wire",
+	"be-build",
+	"be-region",
+	"be-message",
 	"be-link-sender",
 	"be-link-receiver",
-	"be-message",
-	"be-link-compat",
+	"be-host",
 ]
 
 [workspace.package]
@@ -38,7 +43,9 @@ bindgen = "0.72"
 cc = "1"
 libroot-sys = { path = "libroot-sys" }
 be-proto = { path = "be-proto" }
-be-kernel = { path = "be-kernel" }
+be-status = { path = "be-status" }
+be-build = { path = "be-build" }
+be-region = { path = "be-region" }
 be-wire = { path = "be-wire" }
 be-link-sender = { path = "be-link-sender" }
 be-link-receiver = { path = "be-link-receiver" }

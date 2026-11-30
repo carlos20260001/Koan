@@ -1,15 +1,15 @@
-//! Values as libbe puts them on the wire.
+//! Values that go on the wire as their bytes, the way the C++ code does
+//! `Attach(&value, sizeof(value))` and `Read(&value)`: [`ToWire`] and
+//! [`FromWire`] for the plain types and the protocol structs; and shape and
+//! gradient data as the link bindings pass it.
 //!
-//! [`ToWire`]/[`FromWire`]: a `repr(C)` value goes out as its bytes, the way
-//! the C++ code does `Attach(&value, sizeof(value))`. And the data of the
-//! composite values the link protocol has its own encodings for: regions,
-//! shapes, gradients and affine transforms (data only; the classes
-//! themselves get crates of their own when they are ported).
+//! No C++ source corresponds to this crate.
 
-mod types;
+mod shapes;
 mod wire;
 
-pub use types::{AffineTransform, Gradient, GradientKind, Region, Shape};
+pub use shapes::{AffineTransform, Gradient, GradientKind, RawGradient, RawStop, Shape};
+
 pub use wire::{FromWire, ToWire};
 
 pub use be_proto::wire::{clipping_rect, rgb_color, BPoint, BRect};

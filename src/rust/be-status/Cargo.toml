@@ -1,0 +1,10 @@
+[package]
+name = "be-status"
+version = "0.1.0"
+description = "status_t as a Rust error"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+libroot-sys.workspace = true

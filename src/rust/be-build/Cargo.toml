@@ -1,0 +1,11 @@
+[package]
+name = "be-build"
+version = "0.1.0"
+description = "Build scripts' helper: compiles the C shims against the tree's headers and links libbe"
+publish = false
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cc.workspace = true

@@ -1,22 +1,31 @@
-# Rust crates for the app_server port
+# Rust bindings for an app_server in Rust
 
-The first step of an app_server written in Rust that talks to libbe exactly
-as the C++ one does. libbe stays as it is; what has to match is what goes
-over the ports.
+Bindings to libroot and libbe, so that an app_server written in Rust talks
+to clients exactly as the C++ one does: the messaging code on both sides is
+libbe's own.
 
-One crate per C++ source file it ports. Crates with no C++ counterpart
-hold what those share.
+- **libroot** has a C API, so `libroot-sys` is generated from `OS.h` with
+  bindgen.
+- **libbe** is C++, so each binding crate has a small C shim
+  (`<crate>/shim/*.cpp`) with one `extern "C"` function per member function
+  used, compiled against the tree's headers, and a safe Rust type that owns
+  the C++ object. Every call goes to libbe; none of its logic is rewritten.
 
-| Crate | Ports | What it is |
+One crate per C++ source file it binds. Crates with no C++ counterpart hold
+what those share.
+
+| Crate | Binds | What it is |
 |---|---|---|
-| `libroot-sys` | `OS.h` | bindgen of ports, areas, semaphores, threads, `write_port_with_caps()`/`read_port_with_caps_etc()`. Feature `link` links libroot. |
-| `be-proto` | `ServerProtocol.h`, `ServerProtocolStructs.h`, `link_message.h` | The `AS_*` opcodes (with `opcode_name()`), the protocol structs and the link framing, generated from the headers at build time. |
-| `be-kernel` | (none) | Ports and areas behind a `Kernel` trait: `OsKernel` (feature `os`) calls libroot, `MemKernel` keeps them in memory. The shared `status_t` error type. |
-| `be-wire` | (none) | `ToWire`/`FromWire` for values sent as their bytes, and the data of regions, shapes, gradients and affine transforms. |
-| `be-link-sender` | `LinkSender.cpp` | Same batching, watermark, buffer sizes, area hand-off for attachments of 64 KiB or more, vref caps, and encodings of strings, regions, shapes, gradients and transforms. |
-| `be-link-receiver` | `LinkReceiver.cpp` | The other side, with the same error rules. |
-| `be-message` | `Message.cpp` | `BMessage`: fields kept as the C++ class keeps them (header, hash-chained field headers, one data buffer), the typed `Add`/`Find`/`Replace`/`Set` calls, `GetInfo`/`CountNames`, flatten/unflatten with the same validation, and sending to a port (`kPortMessageCode`, reply address, pass-by-area for more than ten pages of data). |
-| `be-link-compat` | (tests only) | Builds libbe's own `LinkSender.cpp`, `LinkReceiver.cpp`, `Message.cpp` and what they need over an in-memory fake kernel, then runs the same calls through C++ and Rust. Link: same statuses, same port bytes and caps, each receiver decodes the other sender's messages, 300 random scripts. Message: same status for every call and same flattened bytes after every call, same answers to every query, each side unflattens the other's bytes, both judge 3000 corrupted buffers alike, sent messages are the same port messages, 200 random scripts. |
+| `libroot-sys` | `OS.h` | bindgen of ports, areas, semaphores, threads, `write_port_with_caps()`/`read_port_with_caps_etc()`, plus the error codes bindgen leaves out. Feature `link` links libroot. |
+| `be-proto` | `ServerProtocol.h`, `ServerProtocolStructs.h`, `link_message.h`, `TypeConstants.h` | bindgen of the `AS_*` opcodes (with `opcode_name()`), the protocol structs, the link framing and the type codes. |
+| `be-status` | (none) | `status_t` as a Rust error. |
+| `be-wire` | (none) | `ToWire`/`FromWire` for values sent as their bytes; shape and gradient data for the link bindings. |
+| `be-build` | (none) | Build helper: compiles a crate's shim with libbe's flags and include path, links libbe when the crate's `link` feature is on. |
+| `be-region` | `Region.cpp` | `Region` owns a `BRegion`: include, exclude, intersect, offset, scale, rects, contains. |
+| `be-message` | `Message.cpp` | `Message` owns a `BMessage`: `AddData`/`FindData`/`ReplaceData`/`SetData`/`RemoveData`/`RemoveName`, the typed accessors, strings, nested messages, messengers, `GetInfo`/`CountNames`, flatten/unflatten, sending to a port and replying. |
+| `be-link-sender` | `LinkSender.cpp` | `LinkSender`: messages, flushing, attachments (bytes, values, strings, regions, shapes, gradients, transforms), vref caps. |
+| `be-link-receiver` | `LinkReceiver.cpp` | `LinkReceiver`: next message, reply flag, reads of the same kinds, vref caps. |
+| `be-host` | (tests only) | libbe's own sources (the bound files and what they need) built over an in-memory fake kernel, standing in for libbe.so so the bindings can be tested on the build host. |
 
 ## Building and testing
 
@@ -30,47 +39,38 @@ or through CMake, with `-DVOS_BUILD_RUST=ON` on the tree, or on its own:
 cmake -S src/rust -B build-rust && cmake --build build-rust && ctest --test-dir build-rust
 ```
 
-Needs cargo and libclang (bindgen reads the tree's headers). The build
-container has neither yet, so `VOS_BUILD_RUST` is off by default.
+Needs cargo, a C++ compiler and libclang (bindgen reads the tree's
+headers). The build container has neither cargo nor libclang yet, so
+`VOS_BUILD_RUST` is off by default.
 
-## Wire details worth knowing
+On a target, enable the binding crates' `link` feature (and
+libroot-sys's) so the binary links libbe.so and libroot.so;
+`VOS_LIBBE_DIR` and `VOS_LIBROOT_DIR` point the linker at them. On the
+build host, tests link `be-host` instead.
 
-- A region goes out as `BRegion` stores it: rects with exclusive
-  `right`/`bottom`, and an empty region's bounds are (0, 0, 0, 0), not the
-  inclusive values `RectAtInt()`/`FrameInt()` return.
-- A string longer than 4096 bytes attached without an explicit length is
-  sent empty.
-- `ReadGradient()` reports `B_ERROR` for `TYPE_NONE`, though the sender
-  sends it.
-- A field name hashes as signed `char`s: bytes from 0x80 up are
-  sign-extended (`_HashName()`), which decides the hash chains of
-  non-ASCII names.
+## libbe behaviour worth knowing
+
+- A region goes over the link as `BRegion` stores it: rects with exclusive
+  `right`/`bottom`, unlike the inclusive ones `RectAtInt()` and
+  `FrameInt()` return (and `Region::rects()` gives).
+- `ReadGradient()` reports `B_ERROR` for a gradient of `TYPE_NONE`, though
+  `AttachGradient()` sends it; `ReadShape()` reports success whatever it
+  read; a `BShape` with no ops drops its points.
 - `AddMessenger()` puts 12 bytes of uninitialized stack on the wire: it
   takes the `BMessenger` by value and the copy constructor leaves the
-  reserved bytes unset. be-message sends zeroes; receivers ignore them.
-
-## Where the Rust side differs from the C++ one
-
-- `read_region()` fails on a negative count (C++ returns a region with
-  that count).
-- `read_shape()` returns the read error (C++ always reports `B_OK`).
-- Structs with a `bool` member read any non-zero byte as `true` instead of
-  making an invalid `bool`.
-- A message passed by area is copied out of the area, which is then
-  deleted; the C++ one maps it and keeps its id in the header until it
-  is written to, so flattening it again gives a different `message_area`.
+  reserved bytes unset. `Message::add_messenger()` adds the same field with
+  those bytes zeroed.
+- `BMessage::Flatten()` is const but writes the header, so `Message` is
+  `Send` but not `Sync`.
+- A message whose sender waits for a reply sends `B_NO_REPLY` when it is
+  deleted unanswered.
 
 ## Not done yet
 
-- In `be-message`: the other flattened formats (R5, Dano, byte-swapped;
-  `MessageAdapter.cpp`), `KMessage` replies, specifiers, local delivery
-  into a looper of the same team, and vref caps for `B_REF_TYPE`/
-  `B_NODE_REF_TYPE` fields (tested only as on a system without a vref
-  device; a message that owns vrefs is refused by `send()`).
-- Registration with the registrar, so that a client's first
-  `AS_GET_DESKTOP` (a `BMessage` through a `BMessenger`) reaches the
-  server.
-- `BRegion` arithmetic, the drawing and font facade over AGG and
-  FreeType, and the server itself.
-- Running against Nexus ports on a target: everything here is tested on the
-  build host with the fake kernel.
+- `BShape` and `BGradient` themselves: the link bindings pass their data,
+  and the shims build or read the C++ objects.
+- `BMessenger`, `BLooper` and registration with the registrar, so that a
+  client's first `AS_GET_DESKTOP` reaches the server.
+- The drawing and font facade over AGG and FreeType, and the server itself.
+- Linking against libbe.so and running on a target with Nexus ports: so
+  far everything runs on the build host, over be-host's fake kernel.

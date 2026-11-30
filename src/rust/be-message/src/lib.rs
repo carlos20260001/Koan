@@ -1,58 +1,159 @@
-//! `BMessage` (src/kits/app/Message.cpp) in Rust: its fields, its flattened
-//! form and its sending to a port.
+//! Bindings to libbe's `BMessage` (src/kits/app/Message.cpp).
 //!
-//! A message is kept the way the C++ class keeps it: a `message_header`, an
-//! array of `field_header`s chained from a five-slot hash table, and one data
-//! buffer holding every field's name and values. Every change follows the
-//! C++ code step for step (where a field goes, how offsets and chains are
-//! fixed up when data grows, shrinks or a field goes away), so
-//! [`Message::flatten`] gives the bytes `BMessage::Flatten()` gives for the
-//! same calls, and [`Message::unflatten`] accepts and rejects what
-//! `BMessage::Unflatten()` does. be-link-compat checks both against
-//! libbe's Message.cpp.
-//!
-//! Not ported here: the other flattened formats (R5, Dano, byte-swapped;
-//! `MessageAdapter.cpp`), `KMessage` replies, vref-carrying fields
-//! (`B_REF_TYPE`/`B_NODE_REF_TYPE` with caps), specifiers, and local
-//! (same-team) delivery straight into a looper's queue.
+//! [`Message`] owns a `BMessage`; every call goes to libbe. The typed
+//! accessors (`add_int32`, `find_point`, ...) are what libbe's own are:
+//! `AddData()`/`FindData()` of a fixed-size value of the type's code.
 
-use be_kernel::{bigtime_t, port_id, team_id, Error, Kernel, Result};
-use be_kernel::{INFINITE_TIMEOUT, PAGE_SIZE};
 use be_proto::wire as proto;
+use be_status::{check, Error, Result, INFINITE_TIMEOUT};
 use be_wire::{FromWire, ToWire};
+use core::ffi::{c_char, c_void, CStr};
+use libroot_sys::{bigtime_t, port_id, status_t, team_id};
+use std::ffi::CString;
 
-/// `MESSAGE_FORMAT_HAIKU` ('1FMH'), the native flattened format.
-pub const MESSAGE_FORMAT: u32 = u32::from_be_bytes(*b"1FMH");
-/// `kPortMessageCode` ('pjpp'): the port message code of a sent message.
-pub const PORT_MESSAGE_CODE: i32 = i32::from_be_bytes(*b"pjpp");
+type Raw = *mut c_void;
+
+/// A message's target: the C side of a `BMessenger` (port, handler token,
+/// team).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Messenger {
+	pub port: port_id,
+	pub token: i32,
+	pub team: team_id,
+}
+
+impl Default for Messenger {
+	/// `BMessenger()`: no target.
+	fn default() -> Self {
+		Messenger {
+			port: -1,
+			token: NULL_TOKEN,
+			team: -1,
+		}
+	}
+}
+
+impl Messenger {
+	pub fn new(team: team_id, port: port_id, token: i32) -> Self {
+		Messenger { port, token, team }
+	}
+}
+
 /// `B_NULL_TOKEN`.
 pub const NULL_TOKEN: i32 = -1;
 /// `B_PREFERRED_TOKEN`.
 pub const PREFERRED_TOKEN: i32 = -2;
 
-const HASH_TABLE_SIZE: usize = 5;
-/// `kMaxUnflattenFields`, `kMaxUnflattenData`.
-const MAX_UNFLATTEN_FIELDS: u32 = 1024 * 1024;
-const MAX_UNFLATTEN_DATA: u32 = 64 * 1024 * 1024;
-/// Messages with more data than this are sent through an area.
-const PASS_BY_AREA_THRESHOLD: u32 = (PAGE_SIZE * 10) as u32;
-
-pub mod flags {
-	pub const VALID: u32 = 0x0001;
-	pub const REPLY_REQUIRED: u32 = 0x0002;
-	pub const REPLY_DONE: u32 = 0x0004;
-	pub const IS_REPLY: u32 = 0x0008;
-	pub const WAS_DELIVERED: u32 = 0x0010;
-	pub const HAS_SPECIFIERS: u32 = 0x0020;
-	pub const WAS_DROPPED: u32 = 0x0040;
-	pub const PASS_BY_AREA: u32 = 0x0080;
-	pub const REPLY_AS_KMESSAGE: u32 = 0x0100;
-	pub const OWNS_VREFS: u32 = 0x0200;
-	pub const CAPS_ADOPTED: u32 = 0x0400;
+extern "C" {
+	fn be_message_new(what: u32) -> Raw;
+	fn be_message_clone(other: Raw) -> Raw;
+	fn be_message_delete(m: Raw);
+	fn be_message_assign(m: Raw, other: Raw);
+	fn be_message_what(m: Raw) -> u32;
+	fn be_message_set_what(m: Raw, what: u32);
+	fn be_message_add_data(
+		m: Raw,
+		name: *const c_char,
+		t: u32,
+		data: *const c_void,
+		size: isize,
+		fixed: bool,
+	) -> status_t;
+	fn be_message_find_data(
+		m: Raw,
+		name: *const c_char,
+		t: u32,
+		index: i32,
+		data: *mut *const c_void,
+		size: *mut isize,
+	) -> status_t;
+	fn be_message_replace_data(
+		m: Raw,
+		name: *const c_char,
+		t: u32,
+		index: i32,
+		data: *const c_void,
+		size: isize,
+	) -> status_t;
+	fn be_message_set_data(
+		m: Raw,
+		name: *const c_char,
+		t: u32,
+		data: *const c_void,
+		size: isize,
+		fixed: bool,
+	) -> status_t;
+	fn be_message_remove_data(m: Raw, name: *const c_char, index: i32) -> status_t;
+	fn be_message_remove_name(m: Raw, name: *const c_char) -> status_t;
+	fn be_message_make_empty(m: Raw) -> status_t;
+	fn be_message_is_empty(m: Raw) -> bool;
+	fn be_message_has_data(m: Raw, name: *const c_char, t: u32, index: i32) -> bool;
+	fn be_message_count_names(m: Raw, t: u32) -> i32;
+	fn be_message_get_info_at(
+		m: Raw,
+		t: u32,
+		index: i32,
+		name: *mut *const c_char,
+		found: *mut u32,
+		count: *mut i32,
+	) -> status_t;
+	fn be_message_get_info(
+		m: Raw,
+		name: *const c_char,
+		t: *mut u32,
+		count: *mut i32,
+		fixed: *mut bool,
+	) -> status_t;
+	fn be_message_add_string(m: Raw, name: *const c_char, string: *const c_char) -> status_t;
+	fn be_message_find_string(
+		m: Raw,
+		name: *const c_char,
+		index: i32,
+		string: *mut *const c_char,
+	) -> status_t;
+	fn be_message_replace_string(
+		m: Raw,
+		name: *const c_char,
+		index: i32,
+		string: *const c_char,
+	) -> status_t;
+	fn be_message_add_message(m: Raw, name: *const c_char, other: Raw) -> status_t;
+	fn be_message_find_message(m: Raw, name: *const c_char, index: i32, out: Raw) -> status_t;
+	fn be_message_add_messenger(m: Raw, name: *const c_char, target: Messenger) -> status_t;
+	fn be_message_find_messenger(
+		m: Raw,
+		name: *const c_char,
+		index: i32,
+		target: *mut Messenger,
+	) -> status_t;
+	fn be_message_flattened_size(m: Raw) -> isize;
+	fn be_message_flatten(m: Raw, buffer: *mut u8, size: isize) -> status_t;
+	fn be_message_unflatten(m: Raw, buffer: *const u8, size: usize) -> status_t;
+	fn be_message_header(m: Raw, out: *mut MessageHeader);
+	fn be_message_header_size() -> usize;
+	fn be_message_set_target(m: Raw, token: i32);
+	fn be_message_set_reply(m: Raw, reply: Messenger);
+	fn be_message_was_delivered(m: Raw) -> bool;
+	fn be_message_is_source_waiting(m: Raw) -> bool;
+	fn be_message_is_reply(m: Raw) -> bool;
+	fn be_message_was_dropped(m: Raw) -> bool;
+	fn be_message_send(
+		m: Raw,
+		port: port_id,
+		owner: team_id,
+		token: i32,
+		timeout: bigtime_t,
+		reply_required: bool,
+		reply_to: Messenger,
+	) -> status_t;
+	fn be_message_send_reply(
+		m: Raw,
+		reply: Raw,
+		reply_to: Messenger,
+		timeout: bigtime_t,
+	) -> status_t;
 }
-
-const FIELD_FLAG_VALID: u16 = 0x0001;
-const FIELD_FLAG_FIXED_SIZE: u16 = 0x0002;
 
 /// `type_code`s of the typed accessors (TypeConstants.h).
 pub mod types {
@@ -94,109 +195,33 @@ pub mod types {
 
 use types::*;
 
-/// `BMessage::message_header`, 68 bytes, all members 4 bytes wide.
+/// `BMessage::message_header`, as `header()` copies it out.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MessageHeader {
 	pub format: u32,
 	pub what: u32,
 	pub flags: u32,
-
 	pub target: i32,
 	pub current_specifier: i32,
 	pub message_area: i32,
-
 	pub reply_port: i32,
 	pub reply_target: i32,
 	pub reply_team: i32,
-
 	pub data_size: u32,
 	pub field_count: u32,
 	pub hash_table_size: u32,
-	pub hash_table: [i32; HASH_TABLE_SIZE],
+	pub hash_table: [i32; 5],
 }
 
-/// `BMessage::field_header`, 24 bytes (packed, but naturally aligned).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct FieldHeader {
-	pub flags: u16,
-	pub name_length: u16,
+/// Information about one field, as `GetInfo()` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldInfo {
+	pub name: String,
 	pub type_code: u32,
 	pub count: u32,
-	pub data_size: u32,
-	pub offset: u32,
-	pub next_field: i32,
+	pub fixed_size: bool,
 }
-
-pub const MESSAGE_HEADER_SIZE: usize = core::mem::size_of::<MessageHeader>();
-pub const FIELD_HEADER_SIZE: usize = core::mem::size_of::<FieldHeader>();
-
-const _: () = assert!(MESSAGE_HEADER_SIZE == 68);
-const _: () = assert!(FIELD_HEADER_SIZE == 24);
-
-unsafe impl ToWire for MessageHeader {}
-impl FromWire for MessageHeader {}
-unsafe impl ToWire for FieldHeader {}
-impl FromWire for FieldHeader {}
-
-impl Default for MessageHeader {
-	/// What `_InitHeader()` writes.
-	fn default() -> Self {
-		MessageHeader {
-			format: MESSAGE_FORMAT,
-			what: 0,
-			flags: flags::VALID,
-			target: NULL_TOKEN,
-			current_specifier: -1,
-			message_area: -1,
-			reply_port: -1,
-			reply_target: NULL_TOKEN,
-			reply_team: -1,
-			data_size: 0,
-			field_count: 0,
-			hash_table_size: HASH_TABLE_SIZE as u32,
-			hash_table: [-1; HASH_TABLE_SIZE],
-		}
-	}
-}
-
-/// A `BMessenger`: 24 bytes on the wire (`B_MESSENGER_TYPE`), the last
-/// twelve reserved. Sent as zeroes here.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Messenger {
-	pub port: port_id,
-	pub token: i32,
-	pub team: team_id,
-	pub reserved: [i32; 3],
-}
-
-impl Default for Messenger {
-	/// `BMessenger()`: no target.
-	fn default() -> Self {
-		Messenger {
-			port: -1,
-			token: NULL_TOKEN,
-			team: -1,
-			reserved: [0; 3],
-		}
-	}
-}
-
-impl Messenger {
-	pub fn new(team: team_id, port: port_id, token: i32) -> Self {
-		Messenger {
-			port,
-			token,
-			team,
-			reserved: [0; 3],
-		}
-	}
-}
-
-unsafe impl ToWire for Messenger {}
-impl FromWire for Messenger {}
 
 /// `BSize` (`B_SIZE_TYPE`).
 #[repr(C)]
@@ -209,303 +234,44 @@ pub struct Size {
 unsafe impl ToWire for Size {}
 impl FromWire for Size {}
 
-/// `_HashName()`. The name's bytes are C `char`s, signed: bytes from 0x80
-/// up are sign-extended before they go into the hash.
-fn hash_name(name: &[u8]) -> u32 {
-	let mut result: u32 = 0;
-	for &byte in name {
-		result = (result << 7) ^ (result >> 24);
-		result ^= byte as i8 as i32 as u32;
-	}
-	result ^= result << 12;
-	result
+/// A name or string for C: up to its first NUL, as `strlen()` sees it.
+fn c_string(s: &str) -> CString {
+	let bytes = s.as_bytes();
+	let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+	CString::new(&bytes[..end]).unwrap()
 }
 
-/// A name as the C++ code sees it: up to its first NUL.
-fn c_name(name: &str) -> &[u8] {
-	let bytes = name.as_bytes();
-	&bytes[..bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len())]
-}
+/// An owned `BMessage`.
+pub struct Message(Raw);
 
-fn read_u32(data: &[u8], at: usize) -> u32 {
-	u32::from_ne_bytes(data[at..at + 4].try_into().unwrap())
-}
-
-/// Information about one field, as `GetInfo()` reports it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FieldInfo {
-	pub name: String,
-	pub type_code: u32,
-	pub count: u32,
-	pub fixed_size: bool,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Message {
-	/// The public `what` member; synced into the header when flattened.
-	pub what: u32,
-	header: MessageHeader,
-	fields: Vec<FieldHeader>,
-	data: Vec<u8>,
-}
-
-impl Default for Message {
-	fn default() -> Self {
-		Message::new(0)
-	}
-}
+// SAFETY: a BMessage has no thread affinity. It is not Sync: some const
+// members write to it (Flatten() syncs `what` into the header).
+unsafe impl Send for Message {}
 
 impl Message {
 	/// `BMessage(what)`.
 	pub fn new(what: u32) -> Self {
-		let header = MessageHeader {
-			what,
-			..MessageHeader::default()
-		};
-		Message {
-			what,
-			header,
-			fields: Vec::new(),
-			data: Vec::new(),
-		}
+		let raw = unsafe { be_message_new(what) };
+		assert!(!raw.is_null(), "out of memory");
+		Message(raw)
 	}
 
-	pub fn header(&self) -> &MessageHeader {
-		&self.header
+	/// The `BMessage*` for passing to other libbe bindings.
+	pub fn as_raw(&self) -> *mut c_void {
+		self.0
 	}
 
-	/// The header as `Flatten()` writes it.
-	pub fn flat_header(&self) -> MessageHeader {
-		MessageHeader {
-			what: self.what,
-			..self.header
-		}
+	pub fn what(&self) -> u32 {
+		unsafe { be_message_what(self.0) }
 	}
 
-	/// `MakeEmpty()`: no fields, a fresh header (`what` stays).
-	pub fn make_empty(&mut self) {
-		self.header = MessageHeader {
-			what: self.what,
-			..MessageHeader::default()
-		};
-		self.fields.clear();
-		self.data.clear();
-	}
-
-	pub fn is_empty(&self) -> bool {
-		self.header.field_count == 0
-	}
-
-	pub fn target(&self) -> i32 {
-		self.header.target
-	}
-
-	pub fn set_target(&mut self, token: i32) {
-		self.header.target = token;
-	}
-
-	/// The messenger replies go to (`ReturnAddress()`).
-	pub fn reply_to(&self) -> Messenger {
-		Messenger::new(
-			self.header.reply_team,
-			self.header.reply_port,
-			self.header.reply_target,
-		)
-	}
-
-	pub fn set_reply(&mut self, messenger: Messenger) {
-		self.header.reply_port = messenger.port;
-		self.header.reply_target = messenger.token;
-		self.header.reply_team = messenger.team;
-	}
-
-	pub fn flags(&self) -> u32 {
-		self.header.flags
-	}
-
-	pub fn was_delivered(&self) -> bool {
-		self.header.flags & flags::WAS_DELIVERED != 0
-	}
-
-	pub fn is_reply(&self) -> bool {
-		self.header.flags & flags::IS_REPLY != 0
-	}
-
-	/// `IsSourceWaiting()`.
-	pub fn is_source_waiting(&self) -> bool {
-		self.header.flags & flags::REPLY_REQUIRED != 0 && self.header.flags & flags::REPLY_DONE == 0
-	}
-
-	pub fn was_dropped(&self) -> bool {
-		self.header.flags & flags::WAS_DROPPED != 0
-	}
-
-	pub fn set_was_dropped(&mut self, dropped: bool) {
-		if dropped {
-			self.header.flags |= flags::WAS_DROPPED;
-		} else {
-			self.header.flags &= !flags::WAS_DROPPED;
-		}
-	}
-
-	pub fn field_count(&self) -> usize {
-		self.header.field_count as usize
-	}
-
-	fn field_name(&self, field: &FieldHeader) -> &[u8] {
-		let start = field.offset as usize;
-		let end = start + field.name_length as usize - 1;
-		&self.data[start..end]
+	pub fn set_what(&mut self, what: u32) {
+		unsafe { be_message_set_what(self.0, what) }
 	}
 
 	// #pragma mark - fields
 
-	/// `_FindField()`: the index of the field called `name`.
-	fn find_field(&self, name: &[u8], type_code: u32) -> Result<usize> {
-		let header = &self.header;
-		if header.field_count == 0 || self.data.is_empty() {
-			return Err(Error::NAME_NOT_FOUND);
-		}
-		if header.hash_table_size == 0 || header.hash_table_size as usize > HASH_TABLE_SIZE {
-			return Err(Error::BAD_VALUE);
-		}
-
-		let hash = hash_name(name) % header.hash_table_size;
-		let mut next = header.hash_table[hash as usize];
-		let mut steps = 0u32;
-		while next >= 0 {
-			// a corrupt next_field chain can loop
-			if next as u32 >= header.field_count || steps >= header.field_count {
-				return Err(Error::BAD_VALUE);
-			}
-			steps += 1;
-
-			let field = &self.fields[next as usize];
-			if field.flags & FIELD_FLAG_VALID == 0 {
-				break;
-			}
-			if field.offset > header.data_size
-				|| field.name_length as u32 > header.data_size - field.offset
-			{
-				return Err(Error::BAD_VALUE);
-			}
-
-			// strncmp() over name_length bytes, the stored NUL included
-			let stored = &self.data
-				[field.offset as usize..field.offset as usize + field.name_length as usize];
-			if strncmp_eq(stored, name) {
-				if type_code != B_ANY_TYPE && field.type_code != type_code {
-					return Err(Error::BAD_TYPE);
-				}
-				return Ok(next as usize);
-			}
-			next = field.next_field;
-		}
-		Err(Error::NAME_NOT_FOUND)
-	}
-
-	/// `_ResizeData()`: makes room for (or removes) `change` bytes at
-	/// `offset` and moves the fields behind it.
-	fn resize_data(&mut self, offset: u32, change: i32) {
-		if change == 0 {
-			return;
-		}
-		let at = offset as usize;
-		if change > 0 {
-			let insert = vec![0u8; change as usize];
-			self.data.splice(at..at, insert);
-		} else {
-			self.data.drain(at..at + (-change) as usize);
-		}
-		self.header.data_size = (self.header.data_size as i64 + change as i64) as u32;
-		// _UpdateOffsets(): every counted field from there on moves
-		for field in &mut self.fields[..self.header.field_count as usize] {
-			if field.offset >= offset {
-				field.offset = (field.offset as i64 + change as i64) as u32;
-			}
-		}
-	}
-
-	/// `_AddField()`: a new, empty field at the end of the data, appended
-	/// to its hash chain.
-	fn add_field(&mut self, name: &[u8], type_code: u32, fixed_size: bool) -> Result<usize> {
-		let index = self.header.field_count as usize;
-		let hash = (hash_name(name) % self.header.hash_table_size) as usize;
-		if self.header.hash_table[hash] < 0 {
-			self.header.hash_table[hash] = index as i32;
-		} else {
-			let mut at = self.header.hash_table[hash] as usize;
-			while self.fields[at].next_field >= 0 {
-				at = self.fields[at].next_field as usize;
-			}
-			self.fields[at].next_field = index as i32;
-		}
-
-		let name_length = name.len() + 1;
-		if name_length > u16::MAX as usize {
-			// The C++ field_header would truncate it.
-			return Err(Error::BAD_VALUE);
-		}
-		let offset = self.header.data_size;
-		self.fields.truncate(index);
-		self.fields.push(FieldHeader {
-			flags: 0,
-			name_length: name_length as u16,
-			type_code,
-			count: 0,
-			data_size: 0,
-			offset,
-			next_field: -1,
-		});
-		self.resize_data(offset, name_length as i32);
-		let at = offset as usize;
-		self.data[at..at + name.len()].copy_from_slice(name);
-		self.data[at + name.len()] = 0;
-
-		let field = &mut self.fields[index];
-		field.flags = FIELD_FLAG_VALID;
-		if fixed_size {
-			field.flags |= FIELD_FLAG_FIXED_SIZE;
-		}
-		self.header.field_count += 1;
-		Ok(index)
-	}
-
-	/// `_RemoveField()`.
-	fn remove_field(&mut self, index: usize) {
-		let field = self.fields[index];
-		self.resize_data(
-			field.offset,
-			-((field.data_size + field.name_length as u32) as i32),
-		);
-
-		let index = index as i32;
-		let mut next = field.next_field;
-		if next > index {
-			next -= 1;
-		}
-		let size = self.header.hash_table_size as usize;
-		for slot in &mut self.header.hash_table[..size] {
-			if *slot > index {
-				*slot -= 1;
-			} else if *slot == index {
-				*slot = next;
-			}
-		}
-		let count = self.header.field_count as usize;
-		for other in &mut self.fields[..count] {
-			if other.next_field > index {
-				other.next_field -= 1;
-			} else if other.next_field == index {
-				other.next_field = next;
-			}
-		}
-		self.fields.remove(index as usize);
-		self.header.field_count -= 1;
-	}
-
-	/// `AddData()`. `fixed_size` fields hold items of one size back to
-	/// back; the others prefix each item with its `uint32` size.
+	/// `AddData()`.
 	pub fn add_data(
 		&mut self,
 		name: &str,
@@ -513,67 +279,38 @@ impl Message {
 		data: &[u8],
 		fixed_size: bool,
 	) -> Result<()> {
-		if data.is_empty() {
-			return Err(Error::BAD_VALUE);
-		}
-		let name = c_name(name);
-
-		let index = match self.find_field(name, type_code) {
-			Ok(index) => index,
-			Err(Error::NAME_NOT_FOUND) => self.add_field(name, type_code, fixed_size)?,
-			Err(error) => return Err(error),
-		};
-
-		let field = self.fields[index];
-		let offset = field.offset + field.name_length as u32 + field.data_size;
-		if field.flags & FIELD_FLAG_FIXED_SIZE != 0 {
-			if field.count != 0 && (field.data_size / field.count) as usize != data.len() {
-				return Err(Error::BAD_VALUE);
-			}
-			self.resize_data(offset, data.len() as i32);
-			let at = offset as usize;
-			self.data[at..at + data.len()].copy_from_slice(data);
-			self.fields[index].data_size += data.len() as u32;
-		} else {
-			let change = data.len() + 4;
-			self.resize_data(offset, change as i32);
-			let at = offset as usize;
-			self.data[at..at + 4].copy_from_slice(&(data.len() as u32).to_ne_bytes());
-			self.data[at + 4..at + change].copy_from_slice(data);
-			self.fields[index].data_size += change as u32;
-		}
-		self.fields[index].count += 1;
-		Ok(())
+		let name = c_string(name);
+		check(unsafe {
+			be_message_add_data(
+				self.0,
+				name.as_ptr(),
+				type_code,
+				data.as_ptr().cast(),
+				data.len() as isize,
+				fixed_size,
+			)
+		})
 	}
 
-	/// Where item `index` of a field starts (its size prefix, for
-	/// variable-size fields) and how many bytes it takes, prefix included.
-	fn item_span(&self, field: &FieldHeader, index: u32) -> (usize, usize) {
-		let start = (field.offset + field.name_length as u32) as usize;
-		if field.flags & FIELD_FLAG_FIXED_SIZE != 0 {
-			let size = (field.data_size / field.count) as usize;
-			(start + index as usize * size, size)
-		} else {
-			let mut at = start;
-			for _ in 0..index {
-				at += read_u32(&self.data, at) as usize + 4;
-			}
-			(at, read_u32(&self.data, at) as usize + 4)
-		}
-	}
-
-	/// `FindData()`: item `index` of the field `name`.
+	/// `FindData()`: item `index` of the field `name`, borrowed from the
+	/// message.
 	pub fn find_data(&self, name: &str, type_code: u32, index: i32) -> Result<&[u8]> {
-		let field = self.fields[self.find_field(c_name(name), type_code)?];
-		if index < 0 || index as u32 >= field.count {
-			return Err(Error::BAD_INDEX);
-		}
-		let (at, size) = self.item_span(&field, index as u32);
-		if field.flags & FIELD_FLAG_FIXED_SIZE != 0 {
-			Ok(&self.data[at..at + size])
-		} else {
-			Ok(&self.data[at + 4..at + size])
-		}
+		let name = c_string(name);
+		let mut data: *const c_void = core::ptr::null();
+		let mut size = 0isize;
+		check(unsafe {
+			be_message_find_data(
+				self.0,
+				name.as_ptr(),
+				type_code,
+				index,
+				&mut data,
+				&mut size,
+			)
+		})?;
+		// SAFETY: libbe points into the message's data, which stays put
+		// while the message is borrowed.
+		Ok(unsafe { core::slice::from_raw_parts(data.cast(), size as usize) })
 	}
 
 	/// `ReplaceData()`.
@@ -584,68 +321,17 @@ impl Message {
 		index: i32,
 		data: &[u8],
 	) -> Result<()> {
-		if data.is_empty() {
-			return Err(Error::BAD_VALUE);
-		}
-		let field_index = self.find_field(c_name(name), type_code)?;
-		let field = self.fields[field_index];
-		if index < 0 || index as u32 >= field.count {
-			return Err(Error::BAD_INDEX);
-		}
-		let (at, size) = self.item_span(&field, index as u32);
-		if field.flags & FIELD_FLAG_FIXED_SIZE != 0 {
-			if size != data.len() {
-				return Err(Error::BAD_VALUE);
-			}
-			self.data[at..at + size].copy_from_slice(data);
-		} else {
-			// The C++ code resizes at the item's size prefix by the
-			// difference, then rewrites prefix and data from there.
-			let change = data.len() as i32 - (size as i32 - 4);
-			self.resize_data(at as u32, change);
-			self.data[at..at + 4].copy_from_slice(&(data.len() as u32).to_ne_bytes());
-			self.data[at + 4..at + 4 + data.len()].copy_from_slice(data);
-			self.fields[field_index].data_size = (field.data_size as i64 + change as i64) as u32;
-		}
-		Ok(())
-	}
-
-	/// `RemoveData()`: item `index` of the field; the field goes with its
-	/// last item.
-	pub fn remove_data(&mut self, name: &str, index: i32) -> Result<()> {
-		if index < 0 {
-			return Err(Error::BAD_INDEX);
-		}
-		let field_index = self.find_field(c_name(name), B_ANY_TYPE)?;
-		let field = self.fields[field_index];
-		if index as u32 >= field.count {
-			return Err(Error::BAD_INDEX);
-		}
-		if field.count == 1 {
-			self.remove_field(field_index);
-			return Ok(());
-		}
-		let (at, size) = self.item_span(&field, index as u32);
-		self.resize_data(at as u32, -(size as i32));
-		let field = &mut self.fields[field_index];
-		field.data_size -= size as u32;
-		field.count -= 1;
-		Ok(())
-	}
-
-	/// `RemoveName()`.
-	pub fn remove_name(&mut self, name: &str) -> Result<()> {
-		let index = self.find_field(c_name(name), B_ANY_TYPE)?;
-		self.remove_field(index);
-		Ok(())
-	}
-
-	/// `HasData()`.
-	pub fn has_data(&self, name: &str, type_code: u32, index: i32) -> bool {
-		match self.find_field(c_name(name), type_code) {
-			Ok(i) => index >= 0 && (index as u32) < self.fields[i].count,
-			Err(_) => false,
-		}
+		let name = c_string(name);
+		check(unsafe {
+			be_message_replace_data(
+				self.0,
+				name.as_ptr(),
+				type_code,
+				index,
+				data.as_ptr().cast(),
+				data.len() as isize,
+			)
+		})
 	}
 
 	/// `SetData()`: replaces item 0, or adds the field.
@@ -656,78 +342,104 @@ impl Message {
 		data: &[u8],
 		fixed_size: bool,
 	) -> Result<()> {
-		if data.is_empty() {
-			return Err(Error::BAD_VALUE);
-		}
-		if self.replace_data(name, type_code, 0, data).is_ok() {
-			return Ok(());
-		}
-		self.add_data(name, type_code, data, fixed_size)
+		let name = c_string(name);
+		check(unsafe {
+			be_message_set_data(
+				self.0,
+				name.as_ptr(),
+				type_code,
+				data.as_ptr().cast(),
+				data.len() as isize,
+				fixed_size,
+			)
+		})
 	}
 
-	/// `GetInfo(name, ...)`.
-	pub fn get_info(&self, name: &str) -> Result<FieldInfo> {
-		let field = self.fields[self.find_field(c_name(name), B_ANY_TYPE)?];
-		Ok(self.info_of(&field))
+	/// `RemoveData()`.
+	pub fn remove_data(&mut self, name: &str, index: i32) -> Result<()> {
+		let name = c_string(name);
+		check(unsafe { be_message_remove_data(self.0, name.as_ptr(), index) })
 	}
 
-	fn info_of(&self, field: &FieldHeader) -> FieldInfo {
-		FieldInfo {
-			name: String::from_utf8_lossy(self.field_name(field)).into_owned(),
-			type_code: field.type_code,
-			count: field.count,
-			fixed_size: field.flags & FIELD_FLAG_FIXED_SIZE != 0,
-		}
+	/// `RemoveName()`.
+	pub fn remove_name(&mut self, name: &str) -> Result<()> {
+		let name = c_string(name);
+		check(unsafe { be_message_remove_name(self.0, name.as_ptr()) })
 	}
 
-	/// `GetInfo(type, index, ...)`: the `index`th field of `type_code`
-	/// (`B_ANY_TYPE` for any), in the order they were added.
-	pub fn get_info_at(&self, type_code: u32, index: i32) -> Result<FieldInfo> {
-		if index < 0 || index as usize >= self.field_count() {
-			return Err(Error::BAD_INDEX);
-		}
-		let fields = &self.fields[..self.field_count()];
-		if type_code == B_ANY_TYPE {
-			return Ok(self.info_of(&fields[index as usize]));
-		}
-		let mut matching = fields
-			.iter()
-			.filter(|f| f.type_code == type_code)
-			.peekable();
-		if matching.peek().is_none() {
-			return Err(Error::BAD_TYPE);
-		}
-		matching
-			.nth(index as usize)
-			.map(|f| self.info_of(f))
-			.ok_or(Error::BAD_INDEX)
+	/// `MakeEmpty()`.
+	pub fn make_empty(&mut self) -> Result<()> {
+		check(unsafe { be_message_make_empty(self.0) })
+	}
+
+	pub fn is_empty(&self) -> bool {
+		unsafe { be_message_is_empty(self.0) }
+	}
+
+	/// `HasData()`.
+	pub fn has_data(&self, name: &str, type_code: u32, index: i32) -> bool {
+		let name = c_string(name);
+		unsafe { be_message_has_data(self.0, name.as_ptr(), type_code, index) }
 	}
 
 	/// `CountNames()`.
 	pub fn count_names(&self, type_code: u32) -> usize {
-		self.fields[..self.field_count()]
-			.iter()
-			.filter(|f| type_code == B_ANY_TYPE || f.type_code == type_code)
-			.count()
+		unsafe { be_message_count_names(self.0, type_code) as usize }
+	}
+
+	/// `GetInfo(type, index, ...)`: the `index`th field of `type_code`
+	/// (`B_ANY_TYPE` for any).
+	pub fn get_info_at(&self, type_code: u32, index: i32) -> Result<FieldInfo> {
+		let mut name: *const c_char = core::ptr::null();
+		let (mut found, mut count) = (0u32, 0i32);
+		check(unsafe {
+			be_message_get_info_at(self.0, type_code, index, &mut name, &mut found, &mut count)
+		})?;
+		// SAFETY: libbe returns the field's NUL-terminated name.
+		let name = unsafe { CStr::from_ptr(name) }
+			.to_string_lossy()
+			.into_owned();
+		let fixed_size = self.get_info(&name).map(|i| i.fixed_size).unwrap_or(false);
+		Ok(FieldInfo {
+			name,
+			type_code: found,
+			count: count as u32,
+			fixed_size,
+		})
+	}
+
+	/// `GetInfo(name, ...)`.
+	pub fn get_info(&self, name: &str) -> Result<FieldInfo> {
+		let cname = c_string(name);
+		let (mut found, mut count, mut fixed) = (0u32, 0i32, false);
+		check(unsafe {
+			be_message_get_info(self.0, cname.as_ptr(), &mut found, &mut count, &mut fixed)
+		})?;
+		Ok(FieldInfo {
+			name: name.to_string(),
+			type_code: found,
+			count: count as u32,
+			fixed_size: fixed,
+		})
 	}
 
 	/// Every field, in the order they were added.
-	pub fn fields(&self) -> impl Iterator<Item = FieldInfo> + '_ {
-		self.fields[..self.field_count()]
-			.iter()
-			.map(|f| self.info_of(f))
+	pub fn fields(&self) -> Vec<FieldInfo> {
+		(0..self.count_names(B_ANY_TYPE) as i32)
+			.filter_map(|i| self.get_info_at(B_ANY_TYPE, i).ok())
+			.collect()
 	}
 
 	// #pragma mark - typed accessors
 
-	/// Adds a fixed-size value of `type_code`.
+	/// Adds a fixed-size value of `type_code`, as libbe's `Add<Type>()`.
 	pub fn add<T: ToWire>(&mut self, name: &str, type_code: u32, value: &T) -> Result<()> {
 		let mut bytes = vec![0u8; core::mem::size_of::<T>()];
 		value.write_wire(&mut bytes);
 		self.add_data(name, type_code, &bytes, true)
 	}
 
-	/// Finds a fixed-size value of `type_code`.
+	/// Finds a fixed-size value of `type_code`, as libbe's `Find<Type>()`.
 	pub fn find<T: FromWire>(&self, name: &str, type_code: u32, index: i32) -> Result<T> {
 		let bytes = self.find_data(name, type_code, index)?;
 		if bytes.len() != core::mem::size_of::<T>() {
@@ -736,7 +448,7 @@ impl Message {
 		Ok(T::from_wire(bytes))
 	}
 
-	/// `Replace...()` of a fixed-size value.
+	/// `Replace<Type>()`.
 	pub fn replace<T: ToWire>(
 		&mut self,
 		name: &str,
@@ -749,299 +461,221 @@ impl Message {
 		self.replace_data(name, type_code, index, &bytes)
 	}
 
-	/// `Set...()` of a fixed-size value.
+	/// `Set<Type>()`.
 	pub fn set<T: ToWire>(&mut self, name: &str, type_code: u32, value: &T) -> Result<()> {
 		let mut bytes = vec![0u8; core::mem::size_of::<T>()];
 		value.write_wire(&mut bytes);
 		self.set_data(name, type_code, &bytes, true)
 	}
 
-	/// `AddString()`: the bytes and a NUL, variable size. Stops at an
-	/// embedded NUL, as `strlen()` would.
+	/// `AddString()`.
 	pub fn add_string(&mut self, name: &str, string: &str) -> Result<()> {
-		let bytes = c_name(string);
-		let mut data = Vec::with_capacity(bytes.len() + 1);
-		data.extend_from_slice(bytes);
-		data.push(0);
-		self.add_data(name, B_STRING_TYPE, &data, false)
+		let (name, string) = (c_string(name), c_string(string));
+		check(unsafe { be_message_add_string(self.0, name.as_ptr(), string.as_ptr()) })
 	}
 
-	/// `FindString()`: the string without its NUL.
+	/// `FindString()`: the string's bytes, without the NUL.
 	pub fn find_string(&self, name: &str, index: i32) -> Result<&[u8]> {
-		let bytes = self.find_data(name, B_STRING_TYPE, index)?;
-		Ok(&bytes[..bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len())])
+		let name = c_string(name);
+		let mut string: *const c_char = core::ptr::null();
+		check(unsafe { be_message_find_string(self.0, name.as_ptr(), index, &mut string) })?;
+		// SAFETY: a NUL-terminated string inside the message's data.
+		Ok(unsafe { CStr::from_ptr(string) }.to_bytes())
 	}
 
 	/// `ReplaceString()`.
 	pub fn replace_string(&mut self, name: &str, index: i32, string: &str) -> Result<()> {
-		let mut data = c_name(string).to_vec();
-		data.push(0);
-		self.replace_data(name, B_STRING_TYPE, index, &data)
+		let (name, string) = (c_string(name), c_string(string));
+		check(unsafe { be_message_replace_string(self.0, name.as_ptr(), index, string.as_ptr()) })
 	}
 
-	/// `AddMessage()`: the flattened message, variable size.
+	/// `AddMessage()`.
 	pub fn add_message(&mut self, name: &str, message: &Message) -> Result<()> {
-		self.add_data(name, B_MESSAGE_TYPE, &message.flatten(), false)
+		let name = c_string(name);
+		check(unsafe { be_message_add_message(self.0, name.as_ptr(), message.0) })
 	}
 
 	/// `FindMessage()`.
 	pub fn find_message(&self, name: &str, index: i32) -> Result<Message> {
-		Message::unflatten(self.find_data(name, B_MESSAGE_TYPE, index)?)
+		let name = c_string(name);
+		let out = Message::new(0);
+		check(unsafe { be_message_find_message(self.0, name.as_ptr(), index, out.0) })?;
+		Ok(out)
 	}
 
-	/// `AddPointer()`: a pointer-sized value, meaningful only to the team
-	/// that put it there.
+	/// `AddMessenger()`, with the `BMessenger`'s reserved bytes zeroed
+	/// (libbe's own call sends uninitialized stack there).
+	pub fn add_messenger(&mut self, name: &str, messenger: Messenger) -> Result<()> {
+		let name = c_string(name);
+		check(unsafe { be_message_add_messenger(self.0, name.as_ptr(), messenger) })
+	}
+
+	/// `FindMessenger()`.
+	pub fn find_messenger(&self, name: &str, index: i32) -> Result<Messenger> {
+		let name = c_string(name);
+		let mut out = Messenger::default();
+		check(unsafe { be_message_find_messenger(self.0, name.as_ptr(), index, &mut out) })?;
+		Ok(out)
+	}
+
+	/// `AddPointer()`.
 	pub fn add_pointer(&mut self, name: &str, pointer: usize) -> Result<()> {
 		self.add(name, B_POINTER_TYPE, &(pointer as u64))
 	}
 
+	/// `FindPointer()`.
 	pub fn find_pointer(&self, name: &str, index: i32) -> Result<usize> {
 		self.find::<u64>(name, B_POINTER_TYPE, index)
 			.map(|p| p as usize)
-	}
-
-	pub fn add_messenger(&mut self, name: &str, messenger: Messenger) -> Result<()> {
-		self.add(name, B_MESSENGER_TYPE, &messenger)
-	}
-
-	pub fn find_messenger(&self, name: &str, index: i32) -> Result<Messenger> {
-		self.find(name, B_MESSENGER_TYPE, index)
 	}
 
 	// #pragma mark - flattening
 
 	/// `FlattenedSize()`.
 	pub fn flattened_size(&self) -> usize {
-		MESSAGE_HEADER_SIZE + self.field_count() * FIELD_HEADER_SIZE + self.data.len()
+		unsafe { be_message_flattened_size(self.0) as usize }
 	}
 
-	/// `Flatten()`: the header (with `what` synced in), the field headers,
-	/// the data.
+	/// `Flatten()`.
 	pub fn flatten(&self) -> Vec<u8> {
-		let mut out = vec![0u8; self.flattened_size()];
-		self.flatten_into(&mut out, self.flat_header());
+		let size = self.flattened_size();
+		let mut out = vec![0u8; size];
+		let status = unsafe { be_message_flatten(self.0, out.as_mut_ptr(), size as isize) };
+		assert_eq!(
+			status,
+			libroot_sys::B_OK,
+			"Flatten() into a buffer of FlattenedSize()"
+		);
 		out
 	}
 
-	fn flatten_into(&self, out: &mut [u8], header: MessageHeader) {
-		header.write_wire(&mut out[..MESSAGE_HEADER_SIZE]);
-		let mut at = MESSAGE_HEADER_SIZE;
-		for field in &self.fields[..self.field_count()] {
-			field.write_wire(&mut out[at..at + FIELD_HEADER_SIZE]);
-			at += FIELD_HEADER_SIZE;
-		}
-		out[at..at + self.data.len()].copy_from_slice(&self.data);
-	}
-
-	/// `Unflatten()` of a native message. A message passed by area cannot
-	/// be read this way; see [`unflatten_with`](Self::unflatten_with).
+	/// `Unflatten()` of `buffer`, never reading past its end.
 	pub fn unflatten(buffer: &[u8]) -> Result<Message> {
-		Self::unflatten_impl(buffer, None::<&be_kernel::MemKernel>)
-	}
-
-	/// `Unflatten()`, reading the fields and data of a message passed by
-	/// area out of that area (and deleting it, as the C++ receiver does
-	/// once the message is done with).
-	pub fn unflatten_with<K: Kernel>(buffer: &[u8], kernel: &K) -> Result<Message> {
-		Self::unflatten_impl(buffer, Some(kernel))
-	}
-
-	fn unflatten_impl<K: Kernel>(buffer: &[u8], kernel: Option<&K>) -> Result<Message> {
-		if buffer.len() < 4 {
-			return Err(Error::BAD_VALUE);
-		}
-		if read_u32(buffer, 0) != MESSAGE_FORMAT {
-			// MessageAdapter's formats are not ported.
-			return Err(Error::NOT_A_MESSAGE);
-		}
-		if buffer.len() < MESSAGE_HEADER_SIZE {
-			return Err(Error::BAD_VALUE);
-		}
-		let mut header = MessageHeader::from_wire(&buffer[..MESSAGE_HEADER_SIZE]);
-		if header.flags & flags::VALID == 0
-			|| header.field_count > MAX_UNFLATTEN_FIELDS
-			|| header.data_size > MAX_UNFLATTEN_DATA
-		{
-			return Err(Error::BAD_VALUE);
-		}
-
-		let fields_size = header.field_count as usize * FIELD_HEADER_SIZE;
-		let body_size = fields_size + header.data_size as usize;
-		let body: Vec<u8>;
-		let body: &[u8] = if header.flags & flags::PASS_BY_AREA != 0 && header.message_area >= 0 {
-			header.flags &= !flags::PASS_BY_AREA;
-			if body_size == 0 {
-				&[]
-			} else {
-				let kernel = kernel.ok_or(Error::BAD_VALUE)?;
-				let mut copy = vec![0u8; body_size];
-				kernel.receive_area(header.message_area, &mut copy)?;
-				body = copy;
-				&body
-			}
-		} else {
-			let rest = &buffer[MESSAGE_HEADER_SIZE..];
-			if rest.len() < body_size {
-				return Err(Error::BAD_VALUE);
-			}
-			&rest[..body_size]
-		};
-		// Read out of the area into our own buffers, as after
-		// _CopyForWrite(): the message no longer refers to an area.
-		header.message_area = -1;
-
-		let fields = body[..fields_size]
-			.chunks_exact(FIELD_HEADER_SIZE)
-			.map(FieldHeader::from_wire)
-			.collect();
-		let data = body[fields_size..].to_vec();
-		let message = Message {
-			what: header.what,
-			header,
-			fields,
-			data,
-		};
-		message.validate()?;
+		let message = Message::new(0);
+		check(unsafe { be_message_unflatten(message.0, buffer.as_ptr(), buffer.len()) })?;
 		Ok(message)
 	}
 
-	/// `_ValidateMessage()`.
-	fn validate(&self) -> Result<()> {
-		let header = &self.header;
-		if header.hash_table_size == 0 || header.hash_table_size as usize > HASH_TABLE_SIZE {
-			return Err(Error::BAD_VALUE);
-		}
-		for &slot in &header.hash_table {
-			if slot < -1 || (slot >= 0 && slot as u32 >= header.field_count) {
-				return Err(Error::BAD_VALUE);
-			}
-		}
-		for field in &self.fields {
-			if field.next_field < -1
-				|| (field.next_field >= 0 && field.next_field as u32 >= header.field_count)
-			{
-				return Err(Error::BAD_VALUE);
-			}
-			let (name_length, data_size, offset) =
-				(field.name_length as u32, field.data_size, field.offset);
-			if name_length == 0
-				|| name_length > header.data_size
-				|| offset > header.data_size
-				|| name_length > header.data_size - offset
-				|| data_size > header.data_size - offset - name_length
-			{
-				return Err(Error::BAD_VALUE);
-			}
-		}
-		Ok(())
+	// #pragma mark - delivery
+
+	/// The header as libbe holds it.
+	pub fn header(&self) -> MessageHeader {
+		let mut header = MessageHeader::default();
+		unsafe { be_message_header(self.0, &mut header) };
+		header
 	}
 
-	// #pragma mark - sending
+	pub fn target(&self) -> i32 {
+		self.header().target
+	}
 
-	/// `_SendMessage()` to a port of another team: the message flattened
-	/// (or, with more than ten pages of data, its header and an area handed
-	/// to `port_owner`), written with code `kPortMessageCode`.
-	///
-	/// `reply_to` is where replies go; when it has no port, the message's
-	/// own reply address is used, and when that has none either,
-	/// `default_reply` (the C++ code uses `be_app_messenger`). `timeout` is
-	/// relative; `None` waits.
-	#[allow(clippy::too_many_arguments)]
-	pub fn send<K: Kernel>(
+	pub fn set_target(&mut self, token: i32) {
+		unsafe { be_message_set_target(self.0, token) }
+	}
+
+	/// Where replies go (`ReturnAddress()`).
+	pub fn reply_to(&self) -> Messenger {
+		let h = self.header();
+		Messenger::new(h.reply_team, h.reply_port, h.reply_target)
+	}
+
+	pub fn set_reply(&mut self, reply: Messenger) {
+		unsafe { be_message_set_reply(self.0, reply) }
+	}
+
+	pub fn was_delivered(&self) -> bool {
+		unsafe { be_message_was_delivered(self.0) }
+	}
+
+	pub fn is_source_waiting(&self) -> bool {
+		unsafe { be_message_is_source_waiting(self.0) }
+	}
+
+	pub fn is_reply(&self) -> bool {
+		unsafe { be_message_is_reply(self.0) }
+	}
+
+	pub fn was_dropped(&self) -> bool {
+		unsafe { be_message_was_dropped(self.0) }
+	}
+
+	/// Sends the message to `port` of team `port_owner` (-1 if unknown),
+	/// for handler `token` (`BMessage::Private::SendMessage()`). Replies go
+	/// to `reply_to`; when its port is not valid, to the message's own reply
+	/// address, then to `be_app_messenger`. `timeout` is relative; `None`
+	/// waits.
+	pub fn send(
 		&mut self,
-		kernel: &K,
 		port: port_id,
 		port_owner: team_id,
 		token: i32,
 		timeout: Option<bigtime_t>,
 		reply_required: bool,
 		reply_to: Messenger,
-		default_reply: Messenger,
 	) -> Result<()> {
-		if self.header.flags & flags::OWNS_VREFS != 0 {
-			// Its vref caps would not travel.
-			return Err(Error::BAD_VALUE);
-		}
+		let timeout = timeout.unwrap_or(INFINITE_TIMEOUT);
+		check(unsafe {
+			be_message_send(
+				self.0,
+				port,
+				port_owner,
+				token,
+				timeout,
+				reply_required,
+				reply_to,
+			)
+		})
+	}
 
-		let mut header = self.flat_header();
-		let mut buffer;
-		let pass_by_area = self.header.data_size > PASS_BY_AREA_THRESHOLD;
-		if pass_by_area {
-			// _FlattenToArea()
-			header.message_area = -1;
-			if header.field_count != 0 || header.data_size != 0 {
-				let fields_size = self.field_count() * FIELD_HEADER_SIZE;
-				let mut body = vec![0u8; fields_size + self.data.len()];
-				for (field, out) in self
-					.fields
-					.iter()
-					.zip(body.chunks_exact_mut(FIELD_HEADER_SIZE))
-				{
-					field.write_wire(out);
-				}
-				body[fields_size..].copy_from_slice(&self.data);
-				let size = (body.len() + PAGE_SIZE) & !(PAGE_SIZE - 1);
-				let team = if port_owner < 0 {
-					kernel.port_team(port)?
-				} else {
-					port_owner
-				};
-				header.message_area = kernel.send_area(&body, size, team)?;
-				header.flags |= flags::PASS_BY_AREA;
-			}
-			buffer = vec![0u8; MESSAGE_HEADER_SIZE];
-		} else {
-			buffer = vec![0u8; self.flattened_size()];
-		}
-
-		let mut reply = reply_to;
-		if reply.port < 0 || kernel.port_team(reply.port).is_err() {
-			reply = self.reply_to();
-			if reply.port < 0 || kernel.port_team(reply.port).is_err() {
-				reply = default_reply;
-			}
-		}
-
-		if reply_required {
-			header.flags |= flags::REPLY_REQUIRED;
-			header.flags &= !flags::REPLY_DONE;
-		}
-		header.target = token;
-		header.reply_team = reply.team;
-		header.reply_port = reply.port;
-		header.reply_target = reply.token;
-		header.flags |= flags::WAS_DELIVERED;
-
-		if pass_by_area {
-			header.write_wire(&mut buffer);
-		} else {
-			self.flatten_into(&mut buffer, header);
-		}
-
-		let timeout = timeout.filter(|&t| t != INFINITE_TIMEOUT);
-		let result =
-			be_kernel::status(kernel.write_port(port, PORT_MESSAGE_CODE, &buffer, &[], timeout));
-		if result.is_ok() && self.is_source_waiting() {
-			// the forwarded message will handle the reply
-			self.header.flags |= flags::REPLY_DONE;
-		}
-		result
+	/// `SendReply()` to this message's sender, replies to the reply going
+	/// to `reply_to`.
+	pub fn send_reply(
+		&mut self,
+		reply: &mut Message,
+		reply_to: Messenger,
+		timeout: Option<bigtime_t>,
+	) -> Result<()> {
+		let timeout = timeout.unwrap_or(INFINITE_TIMEOUT);
+		check(unsafe { be_message_send_reply(self.0, reply.0, reply_to, timeout) })
 	}
 }
 
-/// `strncmp(stored, name, stored.len()) == 0` where `stored` ends in the
-/// NUL the C++ code stored and `name` is a C string.
-fn strncmp_eq(stored: &[u8], name: &[u8]) -> bool {
-	for (i, &s) in stored.iter().enumerate() {
-		let n = name.get(i).copied().unwrap_or(0);
-		if s != n {
-			return false;
-		}
-		if s == 0 {
-			return true;
-		}
+/// Size of the C++ `message_header`, to check [`MessageHeader`] against.
+pub fn header_size() -> usize {
+	unsafe { be_message_header_size() }
+}
+
+impl Default for Message {
+	fn default() -> Self {
+		Message::new(0)
 	}
-	true
+}
+
+impl Clone for Message {
+	fn clone(&self) -> Self {
+		let raw = unsafe { be_message_clone(self.0) };
+		assert!(!raw.is_null(), "out of memory");
+		Message(raw)
+	}
+
+	fn clone_from(&mut self, source: &Self) {
+		unsafe { be_message_assign(self.0, source.0) }
+	}
+}
+
+impl core::fmt::Debug for Message {
+	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+		f.debug_struct("Message")
+			.field("what", &self.what())
+			.field("fields", &self.fields())
+			.finish()
+	}
+}
+
+impl Drop for Message {
+	fn drop(&mut self) {
+		unsafe { be_message_delete(self.0) }
+	}
 }
 
 macro_rules! typed {
@@ -1079,110 +713,4 @@ typed! {
 	add_rect, find_rect, replace_rect, set_rect: proto::BRect = B_RECT_TYPE;
 	add_size, find_size, replace_size, set_size: Size = B_SIZE_TYPE;
 	add_color, find_color, replace_color, set_color: proto::rgb_color = B_RGB_32_BIT_TYPE;
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn constants() {
-		assert_eq!(MESSAGE_FORMAT, 0x31464d48);
-		assert_eq!(B_STRING_TYPE, u32::from_be_bytes(*b"CSTR"));
-	}
-
-	#[test]
-	fn add_find_remove() {
-		let mut m = Message::new(0x1234);
-		m.add_int32("a", 1).unwrap();
-		m.add_int32("a", 2).unwrap();
-		m.add_string("s", "hello").unwrap();
-		m.add_string("s", "").unwrap();
-		assert_eq!(m.find_int32("a", 1).unwrap(), 2);
-		assert_eq!(m.find_string("s", 0).unwrap(), b"hello");
-		assert_eq!(m.find_string("s", 1).unwrap(), b"");
-		assert_eq!(m.find_int32("s", 0), Err(Error::BAD_TYPE));
-		assert_eq!(m.find_int32("x", 0), Err(Error::NAME_NOT_FOUND));
-		assert_eq!(m.add_int64("a", 5), Err(Error::BAD_TYPE));
-		m.replace_string("s", 0, "a longer string").unwrap();
-		assert_eq!(m.find_string("s", 0).unwrap(), b"a longer string");
-		assert_eq!(m.find_string("s", 1).unwrap(), b"");
-		m.remove_data("a", 0).unwrap();
-		assert_eq!(m.find_int32("a", 0).unwrap(), 2);
-		m.remove_name("a").unwrap();
-		assert!(!m.has_data("a", B_ANY_TYPE, 0));
-		assert_eq!(m.find_string("s", 0).unwrap(), b"a longer string");
-
-		let flat = m.flatten();
-		let back = Message::unflatten(&flat).unwrap();
-		assert_eq!(back.flatten(), flat);
-		assert_eq!(back.what, 0x1234);
-	}
-
-	#[test]
-	fn nested_messages() {
-		let mut inner = Message::new(7);
-		inner.add_float("f", 1.5).unwrap();
-		let mut outer = Message::new(8);
-		outer.add_message("m", &inner).unwrap();
-		assert_eq!(
-			outer
-				.find_message("m", 0)
-				.unwrap()
-				.find_float("f", 0)
-				.unwrap(),
-			1.5
-		);
-	}
-
-	#[test]
-	fn send_and_receive() {
-		let kernel = be_kernel::MemKernel::new();
-		let port = kernel.create_port(5);
-		let reply_port = kernel.create_port(9);
-		let mut m = Message::new(42);
-		m.add_int32("x", 3).unwrap();
-		m.send(
-			&kernel,
-			port,
-			5,
-			77,
-			None,
-			true,
-			Messenger::new(9, reply_port, 3),
-			Messenger::default(),
-		)
-		.unwrap();
-		let (code, bytes, _) = kernel.take(port).unwrap();
-		assert_eq!(code, PORT_MESSAGE_CODE);
-		let got = Message::unflatten(&bytes).unwrap();
-		assert_eq!(got.target(), 77);
-		assert!(got.was_delivered() && got.is_source_waiting());
-		assert_eq!(got.reply_to(), Messenger::new(9, reply_port, 3));
-		assert_eq!(got.find_int32("x", 0).unwrap(), 3);
-
-		// more than ten pages of data: through an area
-		let mut big = Message::new(1);
-		big.add_data("blob", B_RAW_TYPE, &vec![5u8; 50_000], false)
-			.unwrap();
-		big.send(
-			&kernel,
-			port,
-			5,
-			1,
-			None,
-			false,
-			Messenger::default(),
-			Messenger::default(),
-		)
-		.unwrap();
-		let (_, bytes, _) = kernel.take(port).unwrap();
-		assert_eq!(bytes.len(), MESSAGE_HEADER_SIZE);
-		let got = Message::unflatten_with(&bytes, &kernel).unwrap();
-		assert_eq!(
-			got.find_data("blob", B_RAW_TYPE, 0).unwrap(),
-			&vec![5u8; 50_000][..]
-		);
-		assert_eq!(kernel.area_count(), 0);
-	}
 }

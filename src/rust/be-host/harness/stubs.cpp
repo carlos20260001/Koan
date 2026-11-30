@@ -11,7 +11,7 @@
 
 #define STUB() \
 	do { \
-		fprintf(stderr, "be-link-compat: %s is a stub\n", __PRETTY_FUNCTION__); \
+		fprintf(stderr, "be-host: %s is a stub\n", __PRETTY_FUNCTION__); \
 		abort(); \
 	} while (false)
 
@@ -45,7 +45,7 @@ bool BStringList::Add(const BString&) { STUB(); }
 
 extern "C" void debugger(const char* message)
 {
-	fprintf(stderr, "be-link-compat: debugger(\"%s\")\n", message);
+	fprintf(stderr, "be-host: debugger(\"%s\")\n", message);
 	abort();
 }
 
@@ -63,6 +63,7 @@ extern "C" void debugger(const char* message)
 #include <AppMisc.h>
 #include <DirectMessageTarget.h>
 #include <MessageAdapter.h>
+#include <MessagePrivate.h>
 #include <MessengerPrivate.h>
 #include <TokenSpace.h>
 #include <VRefCache.h>
@@ -98,7 +99,7 @@ bool BMessageQueue::IsNextMessage(const BMessage*) const { STUB(); }
 team_id BLooper::Team() const { STUB(); }
 
 
-// BMessenger: the trivial members, as Messenger.cpp has them.
+// BMessenger: the members Message.cpp uses, as Messenger.cpp has them.
 
 BApplication* be_app = NULL;
 BMessenger be_app_messenger;
@@ -139,7 +140,16 @@ BMessenger::_SetTo(team_id team, port_id port, int32 token)
 	fHandlerToken = token;
 }
 
-status_t BMessenger::SendMessage(BMessage*, BMessenger, bigtime_t) const { STUB(); }
+status_t
+BMessenger::SendMessage(BMessage* message, BMessenger replyTo,
+	bigtime_t timeout) const
+{
+	if (message == NULL)
+		return B_BAD_VALUE;
+
+	return BMessage::Private(message).SendMessage(fPort, fTeam, fHandlerToken,
+		timeout, false, replyTo);
+}
 
 status_t
 BMessenger::SendMessage(BMessage*, BMessage*, bigtime_t, bigtime_t) const

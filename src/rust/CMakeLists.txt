@@ -1,9 +1,11 @@
-# The Rust crates of the app_server port (see Cargo.toml in this directory).
+# The Rust bindings to libroot and libbe for an app_server in Rust (see
+# Cargo.toml and README.md in this directory).
 #
 # Cargo builds them; CMake only drives it: the `rust_crates` target builds
-# the workspace and the `rust_link` test runs its tests, among them the
-# byte-for-byte checks of be-link against libbe's C++ link classes. The
-# build needs cargo and libclang (bindgen reads the tree's headers).
+# the workspace and the `rust_link` test runs its tests, which call libbe's
+# own messaging code through the bindings on the build host. The build
+# needs cargo, a C++ compiler and libclang (bindgen reads the tree's
+# headers).
 #
 # Also works on its own: cmake -S src/rust -B <dir> && ctest --test-dir <dir>
 

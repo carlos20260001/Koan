@@ -1,22 +1,10 @@
-//! Ports and areas the way libbe's messaging code reaches them, behind a
-//! [`Kernel`] trait: [`OsKernel`] (feature `os`) calls libroot,
-//! [`MemKernel`] keeps them in memory for tests. Also the `status_t`
-//! error type the messaging crates share.
+//! `status_t` as a Rust error, shared by the binding crates.
 //!
-//! No C++ source corresponds to this crate: it is the libroot side of
-//! LinkSender.cpp, LinkReceiver.cpp and Message.cpp.
+//! No C++ source corresponds to this crate.
 
-mod kernel;
+pub use libroot_sys::status_t;
 
-#[cfg(feature = "os")]
-pub use kernel::OsKernel;
-pub use kernel::{Kernel, MemKernel, PortMessage};
-
-pub use libroot_sys::{
-	area_id, bigtime_t, port_cap_in, port_cap_out, port_id, port_message_info, status_t, team_id,
-};
-
-/// A Haiku error code (`status_t` below `B_OK`).
+/// An error code (`status_t` below `B_OK`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(pub status_t);
 
@@ -47,7 +35,7 @@ impl core::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// `Err` for a `status_t` below `B_OK`.
-pub fn status(code: status_t) -> Result<()> {
+pub fn check(code: status_t) -> Result<()> {
 	if code < libroot_sys::B_OK {
 		Err(Error(code))
 	} else {
@@ -55,16 +43,5 @@ pub fn status(code: status_t) -> Result<()> {
 	}
 }
 
-/// The `status_t` of a result: `B_OK` or the error.
-pub fn code_of(result: Result<()>) -> status_t {
-	match result {
-		Ok(()) => libroot_sys::B_OK,
-		Err(Error(code)) => code,
-	}
-}
-
 /// `B_INFINITE_TIMEOUT`.
-pub const INFINITE_TIMEOUT: bigtime_t = libroot_sys::B_INFINITE_TIMEOUT;
-
-/// `B_PAGE_SIZE`.
-pub const PAGE_SIZE: usize = libroot_sys::B_PAGE_SIZE as usize;
+pub const INFINITE_TIMEOUT: libroot_sys::bigtime_t = libroot_sys::B_INFINITE_TIMEOUT;

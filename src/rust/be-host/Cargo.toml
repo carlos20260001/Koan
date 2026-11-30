@@ -1,0 +1,24 @@
+[package]
+name = "be-host"
+version = "0.1.0"
+description = "libbe's messaging code over a fake kernel, for testing the bindings on the build host"
+publish = false
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+libroot-sys.workspace = true
+
+[dev-dependencies]
+be-link-receiver.workspace = true
+be-link-sender.workspace = true
+be-message.workspace = true
+be-proto.workspace = true
+be-region.workspace = true
+be-status.workspace = true
+be-wire.workspace = true
+
+[build-dependencies]
+be-build.workspace = true
+cc.workspace = true

@@ -100,8 +100,8 @@ macro_rules! with_bools {
 				// padding, sent as zeroes.
 				let end = core::mem::offset_of!($t, $($field).+) + 1;
 				// SAFETY: bytes before the bool's end are members, all
-				// initialised; there is no interior padding (checked
-				// against the C++ layout in be-link-compat).
+				// initialised; there is no interior padding (the
+				// structs end in their only bool).
 				unsafe {
 					core::ptr::copy_nonoverlapping(
 						self as *const Self as *const u8,
