@@ -921,10 +921,12 @@ SSHEOF
     if [ "$_enable_mcp" = 1 ]; then
         local _repo_root
         _repo_root="$(cd "$SCRIPT_DIR/../.." && pwd)"
-        [ -f "$_repo_root/data/libexec/vos-debug-mcp" ] \
-            || die "missing MCP server source: $_repo_root/data/libexec/vos-debug-mcp"
-        [ -f "$_repo_root/data/systemd/vos-debug-mcp.service" ] \
-            || die "missing MCP service unit: $_repo_root/data/systemd/vos-debug-mcp.service"
+        # The MCP server is not ported to this tree yet: SSH alone then.
+        if [ ! -f "$_repo_root/data/libexec/vos-debug-mcp" ] \
+                || [ ! -f "$_repo_root/data/systemd/vos-debug-mcp.service" ]; then
+            log_warn "SSH debug: no MCP server in this tree (data/libexec/vos-debug-mcp), SSH only"
+            return 0
+        fi
         [ -x "$_chroot/usr/bin/python3" ] \
             || die "SSH-debug MCP requires python3 in the image; include the python3 package"
 
