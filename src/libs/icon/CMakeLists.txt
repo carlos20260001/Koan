@@ -10,6 +10,7 @@ AddOn(
 	flat_icon/FlatIconImporter.cpp
 	flat_icon/LittleEndianBuffer.cpp
 	flat_icon/PathCommandQueue.cpp
+	svg/SVGIconRenderer.cpp
 
 	message/Defines.cpp
 	message/MessageImporter.cpp
@@ -32,6 +33,9 @@ AddOn(
 
 	LIBS
 	agg
+	# .svgz icons (svg/SVGIconRenderer.cpp); programs that link this
+	# static library directly get it too
+	${ZLIB_LIBRARIES}
 
 	INCLUDES
 	"shape/"
@@ -39,6 +43,7 @@ AddOn(
 	"generic"
 	"message/"
 	"style/"
+	"svg/"
 	"transformable/"
 	"transformer/"
 )

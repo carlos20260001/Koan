@@ -1,0 +1,381 @@
+/*
+ * Copyright 2026, Koan contributors. All rights reserved.
+ * Distributed under the terms of the MIT License.
+ */
+
+// SVG icon data through BIconUtils::GetVectorIcon(): inline documents and
+// file:// references are rendered as SVG, HVIF keeps working, and data that
+// is neither fails so callers fall back to other icons.
+
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <Bitmap.h>
+#include <IconUtils.h>
+#include <String.h>
+
+
+static int sFailures = 0;
+
+#define CHECK(condition) \
+	do { \
+		if (!(condition)) { \
+			fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, \
+				__LINE__, #condition); \
+			sFailures++; \
+		} \
+	} while (false)
+
+
+struct Pixel {
+	uint8 b, g, r, a;
+};
+
+
+static Pixel
+pixel_at(const BBitmap& bitmap, int32 x, int32 y)
+{
+	const uint8* row = (const uint8*)bitmap.Bits() + y * bitmap.BytesPerRow();
+	Pixel pixel;
+	memcpy(&pixel, row + x * 4, 4);
+	return pixel;
+}
+
+
+static status_t
+render(const char* data, size_t size, BBitmap& bitmap)
+{
+	return BIconUtils::GetVectorIcon((const uint8*)data, size, &bitmap);
+}
+
+
+static status_t
+render(const BString& data, BBitmap& bitmap)
+{
+	return render(data.String(), data.Length(), bitmap);
+}
+
+
+static bool
+write_file(const char* path, const char* text)
+{
+	FILE* file = fopen(path, "w");
+	if (file == NULL)
+		return false;
+	bool ok = fputs(text, file) >= 0;
+	return fclose(file) == 0 && ok;
+}
+
+
+// Left half red, right half empty.
+static const char* kHalfRed =
+	"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\""
+	" viewBox=\"0 0 16 16\">"
+	"<rect x=\"0\" y=\"0\" width=\"8\" height=\"16\" fill=\"#ff0000\"/>"
+	"</svg>";
+
+// kHalfRed, gzip compressed (an .svgz icon)
+static const uint8 kHalfRedGzip[] = {
+	0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xFF, 0x55, 0x8D,
+	0xCD, 0x0A, 0x83, 0x40, 0x0C, 0x84, 0x5F, 0x25, 0xC4, 0xBB, 0x89, 0x2D,
+	0x48, 0x29, 0xBB, 0x7B, 0xF0, 0x55, 0xEC, 0xFE, 0xC1, 0xB6, 0x8A, 0x06,
+	0xA3, 0x6F, 0xDF, 0xB5, 0xED, 0xA5, 0x30, 0x0C, 0xC3, 0x30, 0x1F, 0x63,
+	0xD6, 0x2D, 0xC2, 0xFE, 0x2C, 0xAF, 0xD5, 0x62, 0x12, 0x99, 0xEF, 0x44,
+	0xAA, 0xDA, 0xEA, 0xB5, 0x9D, 0x96, 0x48, 0x17, 0x66, 0xA6, 0xBA, 0x40,
+	0xD0, 0xFC, 0x90, 0x64, 0xB1, 0xEB, 0x11, 0x92, 0xCF, 0x31, 0xC9, 0x37,
+	0x6F, 0xD9, 0xEB, 0x30, 0xED, 0x16, 0x19, 0x18, 0xBA, 0xBE, 0x0A, 0x9D,
+	0x59, 0xFC, 0x28, 0x70, 0x76, 0x08, 0xC7, 0xC7, 0x7F, 0xF0, 0xED, 0x9F,
+	0x0D, 0xB9, 0x14, 0x8B, 0x4D, 0x08, 0xF5, 0x84, 0x91, 0x9C, 0x39, 0x9F,
+	0xDC, 0x1B, 0x4C, 0xC4, 0xF0, 0x32, 0x91, 0x00, 0x00, 0x00
+};
+
+
+static void
+test_inline_document()
+{
+	BBitmap bitmap(BRect(0, 0, 31, 31), B_BITMAP_NO_SERVER_LINK, B_RGBA32);
+	CHECK(bitmap.InitCheck() == B_OK);
+	CHECK(render(kHalfRed, strlen(kHalfRed), bitmap) == B_OK);
+
+	Pixel red = pixel_at(bitmap, 4, 16);
+	CHECK(red.r == 255 && red.g == 0 && red.b == 0 && red.a == 255);
+	Pixel empty = pixel_at(bitmap, 28, 16);
+	CHECK(empty.a == 0);
+
+	// any size: the document is scaled, not cropped
+	BBitmap large(BRect(0, 0, 127, 127), B_BITMAP_NO_SERVER_LINK, B_RGBA32);
+	CHECK(render(kHalfRed, strlen(kHalfRed), large) == B_OK);
+	CHECK(pixel_at(large, 60, 120).r == 255);
+	CHECK(pixel_at(large, 70, 120).a == 0);
+}
+
+
+static void
+test_prolog()
+{
+	// BOM, XML declaration, comment and doctype before the root element
+	BString data("\xef\xbb\xbf\n<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+		"<!-- generated -->\n<!DOCTYPE svg>\n");
+	data << kHalfRed;
+
+	BBitmap bitmap(BRect(0, 0, 31, 31), B_BITMAP_NO_SERVER_LINK, B_RGBA32);
+	CHECK(render(data, bitmap) == B_OK);
+	CHECK(pixel_at(bitmap, 4, 16).r == 255);
+}
+
+
+static void
+test_gradient_and_fill_rule()
+{
+	// vertical black-to-white gradient; an even-odd ring with a hole
+	const char* gradient =
+		"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"32\" height=\"32\">"
+		"<defs><linearGradient id=\"g\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\">"
+		"<stop offset=\"0\" stop-color=\"#000000\"/>"
+		"<stop offset=\"1\" stop-color=\"#ffffff\"/>"
+		"</linearGradient></defs>"
+		"<rect width=\"32\" height=\"32\" fill=\"url(#g)\"/></svg>";
+	BBitmap bitmap(BRect(0, 0, 31, 31), B_BITMAP_NO_SERVER_LINK, B_RGBA32);
+	CHECK(render(gradient, strlen(gradient), bitmap) == B_OK);
+	Pixel top = pixel_at(bitmap, 16, 1);
+	Pixel middle = pixel_at(bitmap, 16, 16);
+	Pixel bottom = pixel_at(bitmap, 16, 30);
+	if (!(top.r < middle.r && middle.r < bottom.r)) {
+		printf("gradient: top %u/%u/%u/%u middle %u/%u/%u/%u bottom "
+			"%u/%u/%u/%u\n", top.r, top.g, top.b, top.a, middle.r, middle.g,
+			middle.b, middle.a, bottom.r, bottom.g, bottom.b, bottom.a);
+	}
+	CHECK(top.a == 255 && bottom.a == 255);
+	CHECK(top.r < middle.r && middle.r < bottom.r);
+	CHECK(top.r < 40 && bottom.r > 215);
+
+	const char* ring =
+		"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"32\" height=\"32\">"
+		"<path fill-rule=\"evenodd\" fill=\"#0000ff\""
+		" d=\"M0 0H32V32H0Z M8 8H24V24H8Z\"/></svg>";
+	CHECK(render(ring, strlen(ring), bitmap) == B_OK);
+	CHECK(pixel_at(bitmap, 2, 2).b == 255);
+	CHECK(pixel_at(bitmap, 16, 16).a == 0);
+
+	const char* stroke =
+		"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"32\" height=\"32\">"
+		"<line x1=\"0\" y1=\"16\" x2=\"32\" y2=\"16\" stroke=\"#00ff00\""
+		" stroke-width=\"4\"/></svg>";
+	CHECK(render(stroke, strlen(stroke), bitmap) == B_OK);
+	CHECK(pixel_at(bitmap, 16, 16).g == 255);
+	CHECK(pixel_at(bitmap, 16, 4).a == 0);
+}
+
+
+static void
+test_reference(const char* directory)
+{
+	BString path(directory);
+	path << "/svg icon.svg";
+	CHECK(write_file(path.String(), kHalfRed));
+
+	// the space percent-escaped, the way a URL carries it
+	BString reference("file://");
+	reference << directory << "/svg%20icon.svg";
+
+	BBitmap bitmap(BRect(0, 0, 31, 31), B_BITMAP_NO_SERVER_LINK, B_RGBA32);
+	CHECK(render(reference, bitmap) == B_OK);
+	CHECK(pixel_at(bitmap, 4, 16).r == 255);
+	CHECK(pixel_at(bitmap, 28, 16).a == 0);
+
+	// a C string written with its NUL
+	CHECK(render(reference.String(), reference.Length() + 1, bitmap) == B_OK);
+
+	// a missing file, a directory, a file that is not SVG, and a reference
+	// to a reference all fail
+	BString missing("file://");
+	missing << directory << "/missing.svg";
+	CHECK(render(missing, bitmap) != B_OK);
+
+	BString folder("file://");
+	folder << directory;
+	CHECK(render(folder, bitmap) != B_OK);
+
+	BString textPath(directory);
+	textPath << "/text.svg";
+	CHECK(write_file(textPath.String(), "not an image\n"));
+	BString text("file://");
+	text << textPath;
+	CHECK(render(text, bitmap) != B_OK);
+
+	BString chainPath(directory);
+	chainPath << "/chain.svg";
+	CHECK(write_file(chainPath.String(), reference.String()));
+	BString chain("file://");
+	chain << chainPath;
+	CHECK(render(chain, bitmap) != B_OK);
+
+	// only absolute paths
+	CHECK(render(BString("file://relative.svg"), bitmap) != B_OK);
+
+	unlink(path.String());
+	unlink(textPath.String());
+	unlink(chainPath.String());
+}
+
+
+static void
+test_svgz(const char* directory)
+{
+	BBitmap bitmap(BRect(0, 0, 31, 31), B_BITMAP_NO_SERVER_LINK, B_RGBA32);
+	CHECK(BIconUtils::GetVectorIcon(kHalfRedGzip, sizeof(kHalfRedGzip),
+		&bitmap) == B_OK);
+	CHECK(pixel_at(bitmap, 4, 16).r == 255);
+	CHECK(pixel_at(bitmap, 28, 16).a == 0);
+
+	BString path(directory);
+	path << "/icon.svgz";
+	FILE* file = fopen(path.String(), "wb");
+	CHECK(file != NULL);
+	if (file != NULL) {
+		CHECK(fwrite(kHalfRedGzip, 1, sizeof(kHalfRedGzip), file)
+			== sizeof(kHalfRedGzip));
+		fclose(file);
+	}
+	BString reference("file://");
+	reference << path;
+	memset(bitmap.Bits(), 0, bitmap.BitsLength());
+	CHECK(render(reference, bitmap) == B_OK);
+	CHECK(pixel_at(bitmap, 4, 16).r == 255);
+
+	// a truncated stream fails
+	CHECK(BIconUtils::GetVectorIcon(kHalfRedGzip, sizeof(kHalfRedGzip) / 2,
+		&bitmap) != B_OK);
+	unlink(path.String());
+}
+
+
+static void
+test_cmap8_target()
+{
+	BBitmap bitmap(BRect(0, 0, 31, 31), B_BITMAP_NO_SERVER_LINK, B_CMAP8);
+	CHECK(bitmap.InitCheck() == B_OK);
+	status_t status = render(kHalfRed, strlen(kHalfRed), bitmap);
+	if (status == B_NO_INIT) {
+		// the B_CMAP8 palette is app_server's (system_colors())
+		printf("svg_icon_test: B_CMAP8 skipped, no app_server\n");
+		return;
+	}
+	CHECK(status == B_OK);
+	const uint8* bits = (const uint8*)bitmap.Bits();
+	// B_TRANSPARENT_MAGIC_CMAP8 on the empty side, a colour on the other
+	CHECK(bits[16 * bitmap.BytesPerRow() + 28] == B_TRANSPARENT_MAGIC_CMAP8);
+	CHECK(bits[16 * bitmap.BytesPerRow() + 4] != B_TRANSPARENT_MAGIC_CMAP8);
+}
+
+
+static void
+test_hvif_still_works()
+{
+	// application/x-vnd.Be-bookmark's icon from the MIME database sources
+	static const uint8 kBookmarkIcon[] = {
+		0x6E, 0x63, 0x69, 0x66, 0x08, 0x01, 0x01, 0x00, 0x00, 0x6B, 0x02,
+		0x00, 0x16, 0x02, 0xBA, 0x66, 0x66, 0xBB, 0x33, 0x32, 0x3B, 0x33,
+		0x32, 0xBA, 0x66, 0x66, 0x48, 0x0C, 0xCD, 0x4B, 0xD3, 0x33, 0x00,
+		0xD8, 0xFF, 0xEC, 0x02, 0x00, 0x16, 0x04, 0x39, 0xD7, 0x55, 0xBC,
+		0x0F, 0x31, 0x3C, 0x0F, 0x31, 0x39, 0xD7, 0x55, 0x4A, 0xE7, 0x97,
+		0x4A, 0xBA, 0xE9, 0x01, 0xFA, 0x1C, 0x8C, 0x79, 0x34, 0xFF, 0xC2,
+		0x02, 0x00, 0x16, 0x03, 0x37, 0x8C, 0xED, 0xB9, 0xCE, 0x97, 0x39,
+		0xCE, 0x97, 0x37, 0x8C, 0xED, 0x4A, 0xAD, 0xF1, 0x49, 0x86, 0x88,
+		0x00, 0xB6, 0x84, 0xFA, 0xFF, 0xD2, 0x02, 0x00, 0x16, 0x03, 0x37,
+		0x72, 0xA3, 0xB9, 0x72, 0x9F, 0x39, 0x72, 0x9F, 0x37, 0x72, 0xA3,
+		0x49, 0xC4, 0x73, 0x4A, 0xAF, 0x6E, 0x01, 0xCC, 0xD9, 0xFA, 0xFF,
+		0xC8, 0x02, 0x00, 0x16, 0x02, 0x3B, 0x64, 0x5A, 0xBD, 0xAC, 0x37,
+		0x3C, 0x45, 0x0A, 0x3A, 0x18, 0xA0, 0x49, 0x57, 0x52, 0x4B, 0x6E,
+		0x2E, 0x00, 0x7D, 0xFF, 0xBB, 0x03, 0x01, 0x00, 0x00, 0x02, 0x00,
+		0x06, 0x03, 0x3A, 0xE5, 0x82, 0x3A, 0xE5, 0x82, 0xBA, 0xE5, 0x82,
+		0x3A, 0xE5, 0x82, 0x4A, 0x7B, 0x44, 0x4A, 0xA8, 0x05, 0x00, 0xFF,
+		0x06, 0x06, 0x7F, 0xFF, 0x75, 0x75, 0xFF, 0x7E, 0x03, 0x03, 0x0E,
+		0x0A, 0x06, 0x22, 0x4B, 0x22, 0x50, 0x3E, 0x5E, 0x5A, 0x42, 0x5A,
+		0x3D, 0x3E, 0x34, 0x06, 0x05, 0xE7, 0x03, 0x5A, 0x3D, 0x57, 0x40,
+		0x5A, 0x3D, 0x42, 0x3E, 0x5E, 0x3E, 0x58, 0x3E, 0x58, 0x43, 0x53,
+		0x4C, 0xC3, 0xEF, 0x47, 0x4B, 0x4E, 0x46, 0x0A, 0x04, 0x3E, 0x5E,
+		0x22, 0x50, 0x22, 0x4B, 0x3E, 0x58, 0x06, 0x05, 0xFE, 0x02, 0x22,
+		0x4B, 0x3E, 0x58, 0x3E, 0x58, 0x43, 0x53, 0x4C, 0xC3, 0xEF, 0x47,
+		0x4B, 0x4E, 0x46, 0x5A, 0x3D, 0x57, 0x40, 0x5A, 0x3D, 0x3E, 0x34,
+		0x06, 0x04, 0xEB, 0x32, 0x3C, 0x32, 0x3C, 0x32, 0x32, 0x3B, 0x2E,
+		0x57, 0x35, 0x4C, 0x4A, 0x4C, 0x3C, 0x4C, 0x4A, 0x02, 0x04, 0x3E,
+		0x53, 0x3E, 0x53, 0x42, 0x51, 0x4C, 0x4A, 0x44, 0x4A, 0x4C, 0x4A,
+		0x30, 0x3E, 0x30, 0x3E, 0x2A, 0x3E, 0x22, 0x46, 0x26, 0x44, 0x22,
+		0x46, 0x0A, 0x04, 0x34, 0xC9, 0x1D, 0x3E, 0x5D, 0x44, 0xC8, 0xB7,
+		0x3E, 0x5C, 0x0A, 0x04, 0x39, 0xC9, 0x1D, 0x3E, 0x5B, 0xC0, 0x59,
+		0xC8, 0xB7, 0x3E, 0xC9, 0xE9, 0x0A, 0x03, 0x22, 0x4F, 0x26, 0xC6,
+		0x53, 0x22, 0x4E, 0x0A, 0x03, 0x22, 0x4D, 0x29, 0x50, 0x22, 0x4C,
+		0x0A, 0x03, 0x5A, 0x42, 0xC7, 0xEB, 0xC2, 0x57, 0x5A, 0xBF, 0xF3,
+		0x0A, 0x03, 0x5A, 0x40, 0xC8, 0xB7, 0x43, 0x5A, 0x3F, 0x06, 0x09,
+		0xFE, 0xF3, 0x03, 0x30, 0x3D, 0x30, 0x3A, 0x30, 0x3A, 0x34, 0xBE,
+		0x2C, 0x4B, 0x45, 0xC2, 0x69, 0xC0, 0xE0, 0x4F, 0x47, 0x50, 0x4C,
+		0x4F, 0x49, 0x51, 0x4F, 0x55, 0x53, 0xC7, 0x17, 0xC6, 0xE3, 0x55,
+		0x53, 0x52, 0x52, 0x57, 0x52, 0x57, 0x50, 0x56, 0x4D, 0x50, 0x4E,
+		0x52, 0x4C, 0x4E, 0xC4, 0x18, 0xC3, 0x79, 0xC4, 0xD9, 0xC4, 0x04,
+		0xC4, 0x18, 0xC3, 0x79, 0x06, 0x0B, 0xA2, 0x68, 0x0B, 0x3E, 0x60,
+		0x43, 0x4E, 0x54, 0x52, 0x58, 0x54, 0x58, 0x54, 0x54, 0x50, 0x4E,
+		0x60, 0x42, 0x60, 0x4A, 0x60, 0x42, 0x5C, 0x40, 0x3E, 0x0A, 0x0A,
+		0x00, 0x01, 0x0D, 0x00, 0x0A, 0x06, 0x03, 0x00, 0x05, 0x04, 0x10,
+		0x01, 0x17, 0x84, 0x00, 0x04, 0x0A, 0x05, 0x01, 0x01, 0x00, 0x0A,
+		0x01, 0x01, 0x02, 0x00, 0x0A, 0x02, 0x01, 0x03, 0x00, 0x0A, 0x03,
+		0x01, 0x04, 0x00, 0x0A, 0x04, 0x01, 0x05, 0x00, 0x0A, 0x06, 0x06,
+		0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x00, 0x0A, 0x06, 0x01, 0x0C,
+		0x10, 0x01, 0x17, 0x84, 0x22, 0x04, 0x0A, 0x07, 0x01, 0x0C, 0x00
+	};
+
+	BBitmap bitmap(BRect(0, 0, 31, 31), B_BITMAP_NO_SERVER_LINK, B_RGBA32);
+	CHECK(BIconUtils::GetVectorIcon(kBookmarkIcon, sizeof(kBookmarkIcon),
+		&bitmap) == B_OK);
+	bool drawn = false;
+	for (int32 y = 0; y < 32 && !drawn; y++) {
+		for (int32 x = 0; x < 32 && !drawn; x++)
+			drawn = pixel_at(bitmap, x, y).a != 0;
+	}
+	CHECK(drawn);
+}
+
+
+static void
+test_not_an_icon()
+{
+	BBitmap bitmap(BRect(0, 0, 31, 31), B_BITMAP_NO_SERVER_LINK, B_RGBA32);
+	CHECK(render(BString("plain text"), bitmap) != B_OK);
+	CHECK(render(BString("<html><body></body></html>"), bitmap) != B_OK);
+	// an SVG with nothing to draw
+	CHECK(render(BString("<svg xmlns=\"http://www.w3.org/2000/svg\""
+		" width=\"16\" height=\"16\"></svg>"), bitmap) != B_OK);
+}
+
+
+int
+main()
+{
+	char directory[] = "/tmp/svg_icon_test.XXXXXX";
+	if (mkdtemp(directory) == NULL) {
+		perror("mkdtemp");
+		return 1;
+	}
+
+	test_inline_document();
+	test_prolog();
+	test_gradient_and_fill_rule();
+	test_reference(directory);
+	test_svgz(directory);
+	test_cmap8_target();
+	test_hvif_still_works();
+	test_not_an_icon();
+
+	rmdir(directory);
+
+	if (sFailures != 0) {
+		fprintf(stderr, "svg_icon_test: %d failure(s)\n", sFailures);
+		return 1;
+	}
+	printf("svg_icon_test: all passed\n");
+	return 0;
+}

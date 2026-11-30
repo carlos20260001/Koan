@@ -187,6 +187,7 @@ foreach(_dir
 		${PROJECT_SOURCE_DIR}/src/libs/icon/message
 		${PROJECT_SOURCE_DIR}/src/libs/icon/shape
 		${PROJECT_SOURCE_DIR}/src/libs/icon/style
+		${PROJECT_SOURCE_DIR}/src/libs/icon/svg
 		${PROJECT_SOURCE_DIR}/src/libs/icon/transformable
 		${PROJECT_SOURCE_DIR}/src/libs/icon/transformer
 		${CMAKE_CURRENT_SOURCE_DIR}/document

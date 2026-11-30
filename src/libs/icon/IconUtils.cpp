@@ -34,6 +34,7 @@
 #include "IconRenderer.h"
 #include "FlatIconImporter.h"
 #include "MessageImporter.h"
+#include "SVGIconRenderer.h"
 
 
 #define B_MINI_ICON_TYPE	'MICN'
@@ -465,26 +466,34 @@ BIconUtils::GetVectorIcon(const uint8* buffer, size_t size, BBitmap* icon)
 			return B_NO_MEMORY;
 	}
 
-	Icon vector;
-	result = vector.InitCheck();
-	if (result != B_OK)
-		return result;
-
-	FlatIconImporter importer;
-	result = importer.Import(&vector, const_cast<uint8*>(buffer), size);
-	if (result != B_OK) {
-		// try the message based format used by Icon-O-Matic
-		MessageImporter messageImporter;
-		BMemoryIO memoryIO(const_cast<uint8*>(buffer), size);
-		result = messageImporter.Import(&vector, &memoryIO);
+	if (IsSVGIconData(buffer, size)) {
+		// SVG, inline or a file:// reference: rendered as it is, at the
+		// bitmap's size
+		result = RenderSVGIcon(buffer, size, temp);
 		if (result != B_OK)
 			return result;
-	}
+	} else {
+		Icon vector;
+		result = vector.InitCheck();
+		if (result != B_OK)
+			return result;
 
-	IconRenderer renderer(temp);
-	renderer.SetIcon(&vector);
-	renderer.SetScale((temp->Bounds().Width() + 1.0) / 64.0);
-	renderer.Render();
+		FlatIconImporter importer;
+		result = importer.Import(&vector, const_cast<uint8*>(buffer), size);
+		if (result != B_OK) {
+			// try the message based format used by Icon-O-Matic
+			MessageImporter messageImporter;
+			BMemoryIO memoryIO(const_cast<uint8*>(buffer), size);
+			result = messageImporter.Import(&vector, &memoryIO);
+			if (result != B_OK)
+				return result;
+		}
+
+		IconRenderer renderer(temp);
+		renderer.SetIcon(&vector);
+		renderer.SetScale((temp->Bounds().Width() + 1.0) / 64.0);
+		renderer.Render();
+	}
 
 	if (temp != icon) {
 		uint8* src = (uint8*)temp->Bits();
