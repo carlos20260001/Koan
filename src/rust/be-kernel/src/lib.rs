@@ -31,6 +31,11 @@ impl Error {
 	pub const INTERRUPTED: Error = Error(libroot_sys::B_INTERRUPTED);
 	pub const WOULD_BLOCK: Error = Error(libroot_sys::B_WOULD_BLOCK);
 	pub const TIMED_OUT: Error = Error(libroot_sys::B_TIMED_OUT);
+	pub const BAD_INDEX: Error = Error(libroot_sys::B_BAD_INDEX);
+	pub const BAD_TYPE: Error = Error(libroot_sys::B_BAD_TYPE);
+	pub const NAME_NOT_FOUND: Error = Error(libroot_sys::B_NAME_NOT_FOUND);
+	pub const BAD_PORT_ID: Error = Error(libroot_sys::B_BAD_PORT_ID);
+	pub const NOT_A_MESSAGE: Error = Error(libroot_sys::B_NOT_A_MESSAGE);
 }
 
 impl core::fmt::Display for Error {

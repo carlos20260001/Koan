@@ -1,5 +1,5 @@
-//! Builds libbe's LinkSender.cpp and LinkReceiver.cpp, with the BRegion,
-//! BShape and BGradient sources they need, over the fake kernel in
+//! Builds libbe's LinkSender.cpp, LinkReceiver.cpp and Message.cpp, with
+//! the sources they need (BRegion, BShape, BGradient, BMemoryIO, ...), over the fake kernel in
 //! harness/harness.cpp. Nothing here links libbe or libroot: the tests run
 //! on the build host.
 
@@ -24,6 +24,9 @@ const SOURCES: &[&str] = &[
 	"src/kits/support/List.cpp",
 	"src/kits/support/String.cpp",
 	"src/kits/support/Referenceable.cpp",
+	"src/kits/app/Message.cpp",
+	"src/kits/support/DataIO.cpp",
+	"src/kits/support/BlockCache.cpp",
 ];
 
 /// Include directories of libbe's own compile line (compile_commands.json)
@@ -42,6 +45,7 @@ const INCLUDES: &[&str] = &[
 	"headers/private/support",
 	"headers/private/system",
 	"headers/private/system/arch/x86",
+	"headers/private/storage",
 	"headers/os",
 	"headers/os/app",
 	"headers/os/interface",
@@ -83,7 +87,11 @@ fn main() {
 		println!("cargo:rerun-if-changed={}", path.display());
 		build.file(path);
 	}
-	for file in ["harness/harness.cpp", "harness/stubs.cpp"] {
+	for file in [
+		"harness/harness.cpp",
+		"harness/stubs.cpp",
+		"harness/message.cpp",
+	] {
 		println!("cargo:rerun-if-changed={file}");
 		build.file(manifest.join(file));
 	}

@@ -11,6 +11,7 @@
 #                   gradient and transform data
 # be-link-sender    LinkSender.cpp
 # be-link-receiver  LinkReceiver.cpp
+# be-message        Message.cpp
 # be-link-compat    tests only: libbe's C++ sources built over an in-memory
 #                   fake kernel, so the Rust crates are checked byte for byte
 #                   against what libbe sends and expects
@@ -23,6 +24,7 @@ members = [
 	"be-wire",
 	"be-link-sender",
 	"be-link-receiver",
+	"be-message",
 	"be-link-compat",
 ]
 
@@ -40,6 +42,7 @@ be-kernel = { path = "be-kernel" }
 be-wire = { path = "be-wire" }
 be-link-sender = { path = "be-link-sender" }
 be-link-receiver = { path = "be-link-receiver" }
+be-message = { path = "be-message" }
 
 [profile.release]
 debug = 1

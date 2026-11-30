@@ -1,0 +1,12 @@
+[package]
+name = "be-message"
+version = "0.1.0"
+description = "BMessage (src/kits/app/Message.cpp) in Rust: fields, flattening, sending"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+be-kernel.workspace = true
+be-proto.workspace = true
+be-wire.workspace = true

@@ -15,7 +15,8 @@ hold what those share.
 | `be-wire` | (none) | `ToWire`/`FromWire` for values sent as their bytes, and the data of regions, shapes, gradients and affine transforms. |
 | `be-link-sender` | `LinkSender.cpp` | Same batching, watermark, buffer sizes, area hand-off for attachments of 64 KiB or more, vref caps, and encodings of strings, regions, shapes, gradients and transforms. |
 | `be-link-receiver` | `LinkReceiver.cpp` | The other side, with the same error rules. |
-| `be-link-compat` | (tests only) | Builds libbe's own `LinkSender.cpp`, `LinkReceiver.cpp` and the region, shape and gradient sources over an in-memory fake kernel, then runs the same calls through C++ and Rust: same statuses, same port bytes and caps, and each receiver decodes the other sender's messages. Includes 300 random scripts. |
+| `be-message` | `Message.cpp` | `BMessage`: fields kept as the C++ class keeps them (header, hash-chained field headers, one data buffer), the typed `Add`/`Find`/`Replace`/`Set` calls, `GetInfo`/`CountNames`, flatten/unflatten with the same validation, and sending to a port (`kPortMessageCode`, reply address, pass-by-area for more than ten pages of data). |
+| `be-link-compat` | (tests only) | Builds libbe's own `LinkSender.cpp`, `LinkReceiver.cpp`, `Message.cpp` and what they need over an in-memory fake kernel, then runs the same calls through C++ and Rust. Link: same statuses, same port bytes and caps, each receiver decodes the other sender's messages, 300 random scripts. Message: same status for every call and same flattened bytes after every call, same answers to every query, each side unflattens the other's bytes, both judge 3000 corrupted buffers alike, sent messages are the same port messages, 200 random scripts. |
 
 ## Building and testing
 
@@ -41,21 +42,35 @@ container has neither yet, so `VOS_BUILD_RUST` is off by default.
   sent empty.
 - `ReadGradient()` reports `B_ERROR` for `TYPE_NONE`, though the sender
   sends it.
+- A field name hashes as signed `char`s: bytes from 0x80 up are
+  sign-extended (`_HashName()`), which decides the hash chains of
+  non-ASCII names.
+- `AddMessenger()` puts 12 bytes of uninitialized stack on the wire: it
+  takes the `BMessenger` by value and the copy constructor leaves the
+  reserved bytes unset. be-message sends zeroes; receivers ignore them.
 
-## Where the Rust receiver is stricter than the C++ one
+## Where the Rust side differs from the C++ one
 
 - `read_region()` fails on a negative count (C++ returns a region with
   that count).
 - `read_shape()` returns the read error (C++ always reports `B_OK`).
 - Structs with a `bool` member read any non-zero byte as `true` instead of
   making an invalid `bool`.
+- A message passed by area is copied out of the area, which is then
+  deleted; the C++ one maps it and keeps its id in the header until it
+  is written to, so flattening it again gives a different `message_area`.
 
 ## Not done yet
 
-- `BMessage` flattening: the client's first `AS_GET_DESKTOP` arrives as a
-  `BMessage` through a `BMessenger`, and the server has to be a registered
-  application to get it.
-- The server itself: `ServerApp`/`ServerWindow` dispatch on top of
-  `be-link`, with AGG and FreeType kept as C/C++ dependencies.
+- In `be-message`: the other flattened formats (R5, Dano, byte-swapped;
+  `MessageAdapter.cpp`), `KMessage` replies, specifiers, local delivery
+  into a looper of the same team, and vref caps for `B_REF_TYPE`/
+  `B_NODE_REF_TYPE` fields (tested only as on a system without a vref
+  device; a message that owns vrefs is refused by `send()`).
+- Registration with the registrar, so that a client's first
+  `AS_GET_DESKTOP` (a `BMessage` through a `BMessenger`) reaches the
+  server.
+- `BRegion` arithmetic, the drawing and font facade over AGG and
+  FreeType, and the server itself.
 - Running against Nexus ports on a target: everything here is tested on the
   build host with the fake kernel.

@@ -25,6 +25,7 @@ dependencies = [
  "be-kernel",
  "be-link-receiver",
  "be-link-sender",
+ "be-message",
  "be-proto",
  "be-wire",
  "cc",
@@ -49,6 +50,15 @@ dependencies = [
  "be-proto",
  "be-wire",
  "libroot-sys",
+]
+
+[[package]]
+name = "be-message"
+version = "0.1.0"
+dependencies = [
+ "be-kernel",
+ "be-proto",
+ "be-wire",
 ]
 
 [[package]]

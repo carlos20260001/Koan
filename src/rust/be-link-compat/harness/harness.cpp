@@ -286,6 +286,40 @@ _get_port_info(port_id port, port_info* info, size_t size)
 }
 
 
+port_id
+create_port(int32 capacity, const char* name)
+{
+	return compat_create_port(kOwnTeam);
+}
+
+
+status_t
+delete_port(port_id port)
+{
+	return compat_delete_port(port);
+}
+
+
+status_t
+set_port_owner(port_id port, team_id team)
+{
+	std::lock_guard<std::mutex> lock(sLock);
+	auto it = sPorts.find(port);
+	if (it == sPorts.end())
+		return B_BAD_PORT_ID;
+	it->second.team = team;
+	return B_OK;
+}
+
+
+status_t
+set_area_protection(area_id area, uint32 protection)
+{
+	std::lock_guard<std::mutex> lock(sLock);
+	return sAreas.count(area) == 1 ? B_OK : B_BAD_VALUE;
+}
+
+
 area_id
 create_area(const char* name, void** address, uint32 spec, size_t size,
 	uint32 lock, uint32 protection)

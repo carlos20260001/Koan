@@ -65,6 +65,7 @@ fn main() {
 		.allowlist_var("kFrameLines.*")
 		.allowlist_var("AS_PROTOCOL_VERSION|AS_REQUEST_COLOR_KEY")
 		.allowlist_var("k(Allocator|Framebuffer|Heap)")
+		.allowlist_var("B_[A-Z0-9_]+_TYPE")
 		.opaque_type("BAffineTransform")
 		.use_core()
 		.derive_default(true)

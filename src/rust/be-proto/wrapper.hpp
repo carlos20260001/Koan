@@ -1,4 +1,5 @@
 // ServerProtocolStructs.h relies on its includers for these.
+#include <TypeConstants.h>
 #include <GraphicsDefs.h>
 #include <InterfaceDefs.h>
 #include <Font.h>

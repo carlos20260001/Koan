@@ -38,33 +38,6 @@ void BArchivable::_ReservedArchivable3() { STUB(); }
 bool validate_instantiation(BMessage*, const char*) { STUB(); }
 
 
-// #pragma mark - BMessage
-
-
-status_t
-BMessage::AddData(const char*, type_code, const void*, ssize_t, bool, int32)
-{
-	STUB();
-}
-
-status_t BMessage::AddFloat(const char*, float) { STUB(); }
-status_t BMessage::AddInt32(const char*, int32) { STUB(); }
-status_t BMessage::AddPoint(const char*, BPoint) { STUB(); }
-status_t BMessage::AddString(const char*, const char*) { STUB(); }
-
-status_t
-BMessage::FindData(const char*, type_code, int32, const void**, ssize_t*) const
-{
-	STUB();
-}
-
-status_t BMessage::FindFloat(const char*, float*) const { STUB(); }
-status_t BMessage::FindFloat(const char*, int32, float*) const { STUB(); }
-status_t BMessage::FindInt32(const char*, int32*) const { STUB(); }
-status_t BMessage::FindInt32(const char*, int32, int32*) const { STUB(); }
-status_t BMessage::GetInfo(const char*, type_code*, int32*) const { STUB(); }
-
-
 // #pragma mark - others
 
 
@@ -74,4 +47,155 @@ extern "C" void debugger(const char* message)
 {
 	fprintf(stderr, "be-link-compat: debugger(\"%s\")\n", message);
 	abort();
+}
+
+
+// #pragma mark - what Message.cpp reaches outside the paths tested
+
+
+#include <Application.h>
+#include <Looper.h>
+#include <MessageQueue.h>
+#include <Path.h>
+#include <Entry.h>
+#include <Node.h>
+
+#include <AppMisc.h>
+#include <DirectMessageTarget.h>
+#include <MessageAdapter.h>
+#include <MessengerPrivate.h>
+#include <TokenSpace.h>
+#include <VRefCache.h>
+#include <util/KMessage.h>
+#include <util/KMessage.h>
+
+
+namespace BPrivate {
+
+// Every port the tests send to belongs to another team than this one,
+// so Message.cpp never looks for a local target.
+team_id current_team() { return 1; }
+
+BTokenSpace gDefaultTokens;
+
+}	// namespace BPrivate
+
+
+BPrivate::BTokenSpace::BTokenSpace() {}
+BPrivate::BTokenSpace::~BTokenSpace() {}
+
+status_t
+BPrivate::BTokenSpace::AcquireHandlerTarget(int32 token,
+	BPrivate::BDirectMessageTarget** _target)
+{
+	*_target = NULL;
+	return B_BAD_VALUE;
+}
+
+void BPrivate::BDirectMessageTarget::Release() { STUB(); }
+bool BPrivate::BDirectMessageTarget::AddMessage(BMessage*) { STUB(); }
+bool BMessageQueue::IsNextMessage(const BMessage*) const { STUB(); }
+team_id BLooper::Team() const { STUB(); }
+
+
+// BMessenger: the trivial members, as Messenger.cpp has them.
+
+BApplication* be_app = NULL;
+BMessenger be_app_messenger;
+
+BMessenger::BMessenger() : fPort(-1), fHandlerToken(B_NULL_TOKEN), fTeam(-1) {}
+
+BMessenger::BMessenger(const BMessenger& other)
+	: fPort(other.fPort), fHandlerToken(other.fHandlerToken), fTeam(other.fTeam)
+{
+}
+
+BMessenger::BMessenger(const BHandler*, const BLooper*, status_t*) { STUB(); }
+BMessenger::~BMessenger() {}
+
+BMessenger&
+BMessenger::operator=(const BMessenger& other)
+{
+	if (this != &other) {
+		fPort = other.fPort;
+		fHandlerToken = other.fHandlerToken;
+		fTeam = other.fTeam;
+	}
+	return *this;
+}
+
+bool
+BMessenger::IsValid() const
+{
+	port_info info;
+	return fPort >= 0 && get_port_info(fPort, &info) == B_OK;
+}
+
+void
+BMessenger::_SetTo(team_id team, port_id port, int32 token)
+{
+	fTeam = team;
+	fPort = port;
+	fHandlerToken = token;
+}
+
+status_t BMessenger::SendMessage(BMessage*, BMessenger, bigtime_t) const { STUB(); }
+
+status_t
+BMessenger::SendMessage(BMessage*, BMessage*, bigtime_t, bigtime_t) const
+{
+	STUB();
+}
+
+
+// Formats and features not ported to be-message.
+
+status_t
+BPrivate::MessageAdapter::Unflatten(uint32, BMessage*, const char*)
+{
+	return B_NOT_A_MESSAGE;
+}
+
+status_t
+BPrivate::MessageAdapter::Unflatten(uint32, BMessage*, BDataIO*)
+{
+	return B_NOT_A_MESSAGE;
+}
+
+status_t
+BPrivate::MessageAdapter::ConvertToKMessage(const BMessage*, KMessage&)
+{
+	STUB();
+}
+
+BPrivate::KMessage::KMessage() { STUB(); }
+BPrivate::KMessage::~KMessage() { STUB(); }
+
+
+// vrefs: messages with B_REF_TYPE/B_NODE_REF_TYPE fields are not tested.
+
+BPrivate::vref_ticket BPrivate::VRefCache::Acquire(vref_id) { STUB(); }
+
+status_t
+BPrivate::VRefCache::Release(vref_id, BPrivate::vref_ticket)
+{
+	STUB();
+}
+
+void
+BPrivate::VRefCache::AdoptCaps(const port_cap_out*, size_t,
+	BPrivate::vref_ticket*)
+{
+	STUB();
+}
+
+// No vref device: Message.cpp then attaches no caps and acquires nothing,
+// which is the case be-message covers.
+extern "C" dev_t get_vref_dev() { return B_INVALID_DEV; }
+
+status_t
+BPrivate::KMessage::SendTo(port_id, int32, port_id, int32, bigtime_t,
+	team_id)
+{
+	STUB();
 }
