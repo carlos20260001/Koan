@@ -1174,7 +1174,8 @@ until M13.
       (one attempt changed the height the wrong way, others did not hit the
       corner: to look at with a real pointer), scaling at 1.25/1.5/1.75, real
       hardware.
-- Not wanted: Xorg, Xwayland, or a Wayland server in app_server.
+- Not wanted: Xorg or Xwayland. (A Wayland server in app_server was also on this
+  list; reversed 2026-11-30 for smithay-koan, M14.)
 
 ### M13 - Native freedesktop `.desktop` support (user, 2026-11-28)
 
@@ -1293,10 +1294,25 @@ converting to hvif"; storage chosen: inline + file reference).
       entry installed after the program started shows a generic icon until
       then; xterm's `mini.xterm` icon is XPM (not read).
 
+### M14 - smithay-koan: Wayland server on Smithay, inside app_server (user, 2026-11-30)
+
+Koan's wlroots-koan architecture with Smithay as the protocol library and the
+Koan layer in Rust, written to yserver's coding rules. Design:
+`src/add-ons/smithay-koan/ARCHITECTURE.md`. Smithay pinned at `840be4e6`
+(2026-11-29).
+- [x] Architecture written; D1 decided: the native side is app_server's
+      Wayland bridge, as in wlroots-koan (user, 2026-11-30)
+- [ ] Crate workspace, vendored Smithay, C headers (`koan_*.h`), queue and frame
+      pool with a C layout test
+- [ ] Server, adapter, compose, output; wayland-client tests
+- [ ] `VOS_WITH_SMITHAY_KOAN` (default `OFF`) and app_server's
+      `WaylandWindowBridge` ported from Koan
+- [ ] QEMU: a GTK and a Qt client map, draw, resize, get input, open menus
+
 ### Not started (later milestones)
 - Kits (`libbe`) and `input_server` on CMake, needed before M5 can link
 - app_server on DRM, registrar, the rest of the VitruvianOS userland
-- Koan's decorators, Wayland server (`VOS_WITH_WLROOTS`), WebKit bits
+- Koan's decorators, WebKit bits (the Wayland server is M14, on Smithay)
 
 ## Log
 
