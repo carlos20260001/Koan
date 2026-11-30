@@ -58,6 +58,7 @@ Copyright 2026, Dario Casalinuovo. All rights reserved.
 
 #include <OS.h>
 #include <VRefCache.h>
+#include <DesktopEntry.h>
 
 #include <AppDefs.h>
 #include <Bitmap.h>
@@ -115,7 +116,8 @@ Model::Model()
 	fNode(NULL),
 	fStatus(B_NO_INIT),
 	fHasLocalizedName(false),
-	fLocalizedNameIsCached(false)
+	fLocalizedNameIsCached(false),
+	fIsDesktopEntry(false)
 {
 }
 
@@ -131,7 +133,8 @@ Model::Model(const Model& other)
 	fNode(NULL),
 	fLocalizedName(other.fLocalizedName),
 	fHasLocalizedName(other.fHasLocalizedName),
-	fLocalizedNameIsCached(other.fLocalizedNameIsCached)
+	fLocalizedNameIsCached(other.fLocalizedNameIsCached),
+	fIsDesktopEntry(other.fIsDesktopEntry)
 {
 	fStatBuf = other.fStatBuf;
 	fCreationTime = other.fCreationTime;
@@ -158,7 +161,8 @@ Model::Model(const node_ref* dirNode, const node_ref* node, const char* name,
 	fWritable(false),
 	fNode(NULL),
 	fHasLocalizedName(false),
-	fLocalizedNameIsCached(false)
+	fLocalizedNameIsCached(false),
+	fIsDesktopEntry(false)
 {
 	SetTo(dirNode, node, name, open, writable);
 }
@@ -170,7 +174,8 @@ Model::Model(const BEntry* entry, bool open, bool writable)
 	fWritable(false),
 	fNode(NULL),
 	fHasLocalizedName(false),
-	fLocalizedNameIsCached(false)
+	fLocalizedNameIsCached(false),
+	fIsDesktopEntry(false)
 {
 	SetTo(entry, open, writable);
 }
@@ -184,7 +189,8 @@ Model::Model(const entry_ref* ref, bool traverse, bool open, bool writable)
 	fWritable(false),
 	fNode(NULL),
 	fHasLocalizedName(false),
-	fLocalizedNameIsCached(false)
+	fLocalizedNameIsCached(false),
+	fIsDesktopEntry(false)
 {
 	BEntry entry(ref, traverse);
 	fStatus = entry.InitCheck();
@@ -478,7 +484,7 @@ Model::Name() const
 	if (WellKnowEntryList::Match(NodeRef()) == B_USER_DIRECTORY)
 		return B_TRANSLATE_NOCOLLECT_ALL(kHomeNodeName, "B_USER_DIRECTORY", "");
 
-	if (fHasLocalizedName && gLocalizedNamePreferred)
+	if (fHasLocalizedName && (gLocalizedNamePreferred || fIsDesktopEntry))
 		return fLocalizedName.String();
 	else
 		return fEntryRef.name;
@@ -619,7 +625,7 @@ Model::OpenNodeCommon(bool writable)
 	}
 #endif
 
-	if (gLocalizedNamePreferred)
+	if (gLocalizedNamePreferred || DesktopEntry::IsDesktopEntryFile(fEntryRef))
 		CacheLocalizedName();
 
 	return fStatus;
@@ -698,6 +704,20 @@ Model::CacheLocalizedName()
 {
 	if (!fLocalizedNameIsCached) {
 		fLocalizedNameIsCached = true;
+		if (fBaseType == kPlainNode
+			&& DesktopEntry::IsDesktopEntryFile(fEntryRef)) {
+			// the entry's Name=, in the current locale
+			DesktopEntry entry;
+			if (entry.SetTo(fEntryRef) == B_OK && entry.IsApplication()) {
+				BString name = entry.Name();
+				if (!name.IsEmpty()) {
+					fLocalizedName = name;
+					fHasLocalizedName = true;
+					fIsDesktopEntry = true;
+					return;
+				}
+			}
+		}
 		if (BLocaleRoster::Default()->GetLocalizedFileName(
 				fLocalizedName, fEntryRef, true) == B_OK)
 			fHasLocalizedName = true;
@@ -751,6 +771,13 @@ Model::FinishSettingUpType()
 					fPreferredAppName = strdup(type);
 			}
 		}
+	}
+
+	// A freedesktop.org desktop entry without a type attribute: packages'
+	// entries are root's files, which a session cannot set one on.
+	if (fMimeType.Length() == 0 && fBaseType == kPlainNode
+		&& DesktopEntry::IsDesktopEntryFile(fEntryRef)) {
+		fMimeType = DesktopEntry::kMimeType;
 	}
 
 	switch (fBaseType) {

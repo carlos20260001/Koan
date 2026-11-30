@@ -44,6 +44,7 @@
 #include <locks.h>
 
 #include <AppMisc.h>
+#include <DesktopEntry.h>
 #include <DesktopLink.h>
 #include <LaunchRoster.h>
 #include <MessengerPrivate.h>
@@ -159,6 +160,27 @@ can_app_be_used(const entry_ref* ref)
 	}
 
 	return error;
+}
+
+
+/*!	The launch flags of a freedesktop.org desktop entry's application:
+	files are passed on the command line, and the program decides itself
+	whether a second launch opens a new instance, unless the entry says it
+	has a single main window.
+*/
+static uint32
+desktop_entry_app_flags(const DesktopEntry& entry)
+{
+	return B_ARGV_ONLY
+		| (entry.SingleMainWindow() ? B_SINGLE_LAUNCH : B_MULTIPLE_LAUNCH);
+}
+
+
+static bool
+is_desktop_entry_app(const entry_ref& ref, DesktopEntry& entry)
+{
+	return DesktopEntry::IsDesktopEntryFile(ref) && entry.SetTo(ref) == B_OK
+		&& entry.IsApplication() && !entry.IsHidden();
 }
 
 
@@ -2095,11 +2117,108 @@ BRoster::_LaunchApp(const char* mimeType, const entry_ref* ref,
 		if (error != B_OK)
 			return error;
 
+		// A freedesktop.org desktop entry: its Exec line is the command,
+		// with the files filled into its field codes.
+		DesktopEntry desktopEntry;
+		bool isDesktopEntry = is_desktop_entry_app(appRef, desktopEntry);
+		entry_ref execRef;
+		std::vector<BString> desktopArgs;
+		if (isDesktopEntry) {
+			BStringList files;
+			entry_ref fileRef;
+			BPath filePath;
+			for (int32 i = 0; messageList != NULL
+					&& i < messageList->CountItems(); i++) {
+				BMessage* message = (BMessage*)messageList->ItemAt(i);
+				for (int32 j = 0; message != NULL
+						&& message->what == B_REFS_RECEIVED
+						&& message->FindRef("refs", j, &fileRef) == B_OK; j++) {
+					if (filePath.SetTo(&fileRef) == B_OK)
+						files.Add(filePath.Path());
+				}
+			}
+			if (docRef != NULL && wasDocument && !(appRef == *docRef)
+				&& filePath.SetTo(docRef) == B_OK) {
+				files.Add(filePath.Path());
+			}
+			if (files.IsEmpty()) {
+				// Launch(signature, argc, args): documents or URLs
+				for (int i = 0; i < argc && args != NULL; i++)
+					files.Add(args[i]);
+			}
+
+			std::vector<BStringList> commandLines;
+			if (desktopEntry.BuildCommandLines(files, commandLines) != B_OK
+				|| commandLines.empty()) {
+				return B_LAUNCH_FAILED_EXECUTABLE;
+			}
+
+			// An Exec line that takes one file: one launch per further file.
+			for (size_t i = 1; i < commandLines.size()
+					&& (int32)i < files.CountStrings(); i++) {
+				const char* file = files.StringAt(i).String();
+				_LaunchApp(NULL, &appRef, NULL, 1, &file, environment, NULL,
+					NULL, NULL, NULL, false);
+			}
+
+			const BStringList& commandLine = commandLines[0];
+			BString program;
+			const BString& command = commandLine.StringAt(0);
+			if (command.FindFirst('/') >= 0)
+				program = command;
+			else if (DesktopEntry::FindInPath(command.String(), program)
+					!= B_OK) {
+				return B_LAUNCH_FAILED_APP_NOT_FOUND;
+			}
+
+			BString directory = desktopEntry.WorkingDirectory();
+			if (desktopEntry.Terminal()) {
+				// Terminal registers as itself and runs the command
+				BString name = desktopEntry.Name();
+				std::vector<const char*> terminalArgs;
+				terminalArgs.push_back("-t");
+				terminalArgs.push_back(name.String());
+				if (!directory.IsEmpty()) {
+					terminalArgs.push_back("-w");
+					terminalArgs.push_back(directory.String());
+				}
+				terminalArgs.push_back(program.String());
+				for (int32 i = 1; i < commandLine.CountStrings(); i++)
+					terminalArgs.push_back(commandLine.StringAt(i).String());
+				return _LaunchApp("application/x-vnd.vos-Terminal", NULL, NULL,
+					(int)terminalArgs.size(), &terminalArgs[0], environment,
+					_appTeam, _appThread, _appPort, _appToken,
+					launchSuspended);
+			}
+
+			BString executable(program);
+			if (!directory.IsEmpty()) {
+				// Path=: the command starts there; exec keeps the team
+				executable = "/bin/sh";
+				desktopArgs.push_back("-c");
+				desktopArgs.push_back("cd -- \"$1\" && shift && exec \"$@\"");
+				desktopArgs.push_back("sh");
+				desktopArgs.push_back(directory);
+				desktopArgs.push_back(program);
+			}
+			for (int32 i = 1; i < commandLine.CountStrings(); i++)
+				desktopArgs.push_back(commandLine.StringAt(i));
+
+			if (get_ref_for_path(executable.String(), &execRef) != B_OK)
+				return B_LAUNCH_FAILED_APP_NOT_FOUND;
+			appFlags = desktop_entry_app_flags(desktopEntry);
+		}
+
 		// B_ARGV_ONLY apps get no refs messages: pass the files as arguments
 		std::vector<BString> fileArgs;
 		std::vector<const char*> launchArgs(args, args + (argc > 0 ? argc : 0));
 		const entry_ref* argvDoc = wasDocument ? docRef : NULL;
-		if ((appFlags & B_ARGV_ONLY) != 0) {
+		if (isDesktopEntry) {
+			launchArgs.clear();
+			for (size_t i = 0; i < desktopArgs.size(); i++)
+				launchArgs.push_back(desktopArgs[i].String());
+			argvDoc = NULL;
+		} else if ((appFlags & B_ARGV_ONLY) != 0) {
 			entry_ref fileRef;
 			BPath filePath;
 			for (int32 i = 0; messageList != NULL
@@ -2124,7 +2243,7 @@ BRoster::_LaunchApp(const char* mimeType, const entry_ref* ref,
 		}
 		int launchArgc = (int)launchArgs.size();
 		error = argVector.Init(launchArgc, launchArgc > 0 ? &launchArgs[0] : NULL,
-			&appRef, argvDoc);
+			isDesktopEntry ? &execRef : &appRef, argvDoc);
 		DBG(OUT("  build argv: %s (%" B_PRIx32 ")\n", strerror(error), error));
 		if (error != B_OK)
 			return error;
@@ -2222,7 +2341,8 @@ BRoster::_LaunchApp(const char* mimeType, const entry_ref* ref,
 					if (!fNoRegistrar)
 						_RemovePreRegApp(appToken);
 
-					if (!wasDocument) {
+					// a desktop entry's app hint is the registrar's to keep
+					if (!wasDocument && !isDesktopEntry) {
 						// Did we already try this?
 						if (appRef == hintRef)
 							break;
@@ -2382,8 +2502,16 @@ BRoster::_ResolveApp(const char* inType, entry_ref* ref,
 			_wasDocument);
 	}
 
+	// A desktop entry is no executable: its signature and app hint are the
+	// registrar's (DesktopEntryManager), its flags its own.
+	DesktopEntry desktopEntry;
+	bool isDesktopEntry = error == B_OK
+		&& is_desktop_entry_app(appRef, desktopEntry);
+	if (isDesktopEntry && !appMeta.IsValid())
+		appMeta.SetTo(desktopEntry.Signature().String());
+
 	// create meta mime
-	if (!fNoRegistrar && error == B_OK) {
+	if (!fNoRegistrar && error == B_OK && !isDesktopEntry) {
 		BPath path;
 		if (path.SetTo(&appRef) == B_OK)
 			create_app_meta_mime(path.Path(), false, true, false);
@@ -2392,7 +2520,7 @@ BRoster::_ResolveApp(const char* inType, entry_ref* ref,
 	// set the app hint on the type -- but only if the file has the
 	// respective signature, otherwise unset the app hint
 	BAppFileInfo appFileInfo;
-	if (!fNoRegistrar && error == B_OK) {
+	if (!fNoRegistrar && error == B_OK && !isDesktopEntry) {
 		char signature[B_MIME_TYPE_LENGTH];
 		if (appFileInfo.SetTo(&appFile) == B_OK
 			&& appFileInfo.GetSignature(signature) == B_OK) {
@@ -2423,7 +2551,9 @@ BRoster::_ResolveApp(const char* inType, entry_ref* ref,
 				_signature[0] = '\0';
 		}
 
-		if (_appFlags != NULL) {
+		if (_appFlags != NULL && isDesktopEntry)
+			*_appFlags = desktop_entry_app_flags(desktopEntry);
+		else if (_appFlags != NULL) {
 			// if an error occurs here, we don't care and just set a default
 			// value
 			if (appFileInfo.InitCheck() != B_OK
@@ -2487,6 +2617,21 @@ BRoster::_TranslateRef(entry_ref* ref, BMimeType* appMeta,
 		// ref refers to a link
 		if (entry.SetTo(ref, true) != B_OK || entry.GetRef(ref) != B_OK)
 			return B_LAUNCH_FAILED_NO_RESOLVE_LINK;
+	}
+
+	// a freedesktop.org desktop entry is the application itself
+	DesktopEntry desktopEntry;
+	if (is_desktop_entry_app(*ref, desktopEntry)) {
+		BString signature = desktopEntry.Signature();
+		if (signature.IsEmpty() || appMeta->SetTo(signature.String()) != B_OK)
+			return B_LAUNCH_FAILED_APP_NOT_FOUND;
+		error = appFile->SetTo(ref, B_READ_ONLY);
+		if (error != B_OK)
+			return error;
+		*appRef = *ref;
+		if (_wasDocument != NULL)
+			*_wasDocument = false;
+		return B_OK;
 	}
 
 	// init node

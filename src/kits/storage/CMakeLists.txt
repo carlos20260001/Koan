@@ -11,6 +11,7 @@ target_sources(be PRIVATE
 	AddOnMonitorHandler.cpp
 	AppFileInfo.cpp
 	CopyEngine.cpp
+	DesktopEntry.cpp
 	Directory.cpp
 	DriverSettings.cpp
 	Entry.cpp

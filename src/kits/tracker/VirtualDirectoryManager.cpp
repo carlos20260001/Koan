@@ -12,6 +12,8 @@
 
 #include <errno.h>
 
+#include <vector>
+
 #include <new>
 
 #include <Directory.h>
@@ -211,6 +213,20 @@ public:
 		return fDirectoryPaths;
 	}
 
+	// The directories mounted on a subdirectory (a direct child only).
+	void AddMountedPaths(const BString& subDirectory, BStringList& paths)
+		const
+	{
+		int32 index = fMountNames.IndexOf(subDirectory);
+		if (index < 0)
+			return;
+		const BStringList& mounted = fMountPaths[index];
+		for (int32 i = 0; i < mounted.CountStrings(); i++) {
+			if (!paths.HasString(mounted.StringAt(i)))
+				paths.Add(mounted.StringAt(i));
+		}
+	}
+
 	status_t ReadDefinition(bool* _changed = NULL)
 	{
 		// open the definition file
@@ -271,10 +287,36 @@ public:
 				fDirectoryPaths.Add(parameter.ValueAt(i));
 		}
 
+		// mount <subdirectory> <path>...: directories merged into a
+		// subdirectory of the virtual directory (Deskbar's Applications
+		// gets the freedesktop.org applications directories this way)
+		BStringList oldMountNames(fMountNames);
+		std::vector<BStringList> oldMountPaths(fMountPaths);
+		fMountNames.MakeEmpty();
+		fMountPaths.clear();
+		BDriverParameterIterator mountIt
+			= driverSettings.ParameterIterator("mount");
+		while (mountIt.HasNext()) {
+			BDriverParameter parameter = mountIt.Next();
+			if (parameter.CountValues() < 2)
+				continue;
+			BString name(parameter.ValueAt(0));
+			if (name.IsEmpty() || name.FindFirst('/') >= 0
+				|| fMountNames.HasString(name)) {
+				continue;
+			}
+			BStringList paths;
+			for (int32 i = 1; i < parameter.CountValues(); i++)
+				paths.Add(parameter.ValueAt(i));
+			fMountNames.Add(name);
+			fMountPaths.push_back(paths);
+		}
+
 		// update file time and check whether something has changed
 		fFileTime = fileTime;
 
-		bool changed = fDirectoryPaths != oldDirectoryPaths;
+		bool changed = fDirectoryPaths != oldDirectoryPaths
+			|| fMountNames != oldMountNames || fMountPaths != oldMountPaths;
 		if (changed || fLastChangeTime < 0)
 			fLastChangeTime = fFileTime;
 
@@ -294,6 +336,8 @@ private:
 
 private:
 	BStringList						fDirectoryPaths;
+	BStringList						fMountNames;
+	std::vector<BStringList>		fMountPaths;
 	VirtualDirectoryManager::Info*	fInfo;
 	bigtime_t						fFileTime;
 										// actual file modified time
@@ -347,6 +391,7 @@ VirtualDirectoryManager::ResolveDirectoryPaths(
 			BString path = rootDirectoryPaths.StringAt(i);
 			_directoryPaths.Add(path << '/' << subDirectory);
 		}
+		info->Root()->AddMountedPaths(subDirectory, _directoryPaths);
 	}
 
 	if (_definitionFileEntryRef != NULL) {
@@ -453,13 +498,14 @@ VirtualDirectoryManager::TranslateDirectoryEntry(
 			if (error != B_OK)
 				return error;
 
-			struct stat st;
-			if (lstat(path.Path(), &st) != 0)
-				return -errno;
+			// libroot's device IDs (as entry_refs use them), not lstat()'s
+			node_ref directoryRef;
+			error = BEntry(path.Path()).GetNodeRef(&directoryRef);
+			if (error != B_OK)
+				return error;
 
 			parentInfo->SetId(id);
-			parentInfo->SetChildDefinitionsDirectoryRef(
-				node_ref(st.st_dev, st.st_ino));
+			parentInfo->SetChildDefinitionsDirectoryRef(directoryRef);
 		}
 
 		// create the definition file
@@ -564,12 +610,17 @@ VirtualDirectoryManager::GetEntry(const BStringList& directoryPaths,
 
 		struct stat st;
 		if (lstat(path.Path(), &st) == 0) {
-			if (_ref != NULL) {
-				if (get_ref_for_path(path.Path(), _ref) != B_OK)
-					return false;
-			}
-			if (_st != NULL)
+			entry_ref ref;
+			if (get_ref_for_path(path.Path(), &ref) != B_OK)
+				return false;
+			if (_ref != NULL)
+				*_ref = ref;
+			if (_st != NULL) {
+				// callers make node_refs of it: libroot's device ID, as in
+				// the entry_ref, not lstat()'s
 				*_st = st;
+				_st->st_dev = ref.vdevice();
+			}
 			return true;
 		}
 	}

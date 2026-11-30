@@ -10,6 +10,9 @@
 #include "RegistrarThreadManager.h"
 
 
+class DesktopEntryManager;
+
+
 class MIMEManager : public BLooper,
 	private BPrivate::Storage::Mime::Database::NotificationListener {
 public:
@@ -33,6 +36,7 @@ private:
 	BPrivate::Storage::Mime::Database fDatabase;
 	DatabaseLocker* fDatabaseLocker;
 	RegistrarThreadManager fThreadManager;
+	DesktopEntryManager* fDesktopEntryManager;
 	BMessenger fManagerMessenger;
 };
 

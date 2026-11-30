@@ -281,6 +281,8 @@ private:
 	BString fLocalizedName;
 	bool fHasLocalizedName;
 	bool fLocalizedNameIsCached;
+	bool fIsDesktopEntry;
+		// a freedesktop.org application entry: its Name= is its name
 };
 
 

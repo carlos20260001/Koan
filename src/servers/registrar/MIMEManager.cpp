@@ -27,6 +27,7 @@
 #include <mime/TextSnifferAddon.h>
 
 #include "CreateAppMetaMimeThread.h"
+#include "DesktopEntryManager.h"
 #include "MessageDeliverer.h"
 #include "UpdateMimeInfoThread.h"
 
@@ -89,9 +90,15 @@ MIMEManager::MIMEManager()
 	fDatabase(BPrivate::Storage::Mime::default_database_location(),
 		init_mime_sniffer_add_on_manager(), this),
 	fDatabaseLocker(new(std::nothrow) DatabaseLocker(this)),
-	fThreadManager()
+	fThreadManager(),
+	fDesktopEntryManager(new(std::nothrow) DesktopEntryManager(&fDatabase))
 {
 	AddHandler(&fThreadManager);
+	if (fDesktopEntryManager != NULL) {
+		// the freedesktop.org application entries as applications
+		AddHandler(fDesktopEntryManager);
+		fDesktopEntryManager->Start();
+	}
 }
 
 
@@ -99,6 +106,10 @@ MIMEManager::MIMEManager()
 */
 MIMEManager::~MIMEManager()
 {
+	if (fDesktopEntryManager != NULL) {
+		RemoveHandler(fDesktopEntryManager);
+		delete fDesktopEntryManager;
+	}
 }
 
 

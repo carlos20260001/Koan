@@ -1178,11 +1178,88 @@ until M13.
 
 ### M13 - Native freedesktop `.desktop` support (user, 2026-11-28)
 
-Replaces the shell workaround in `data/libexec/vos-desktop-sync` with native
-support: the roster/registrar and Tracker read `.desktop` entries (Exec, Icon,
-MimeType, StartupWMClass, single-instance hints) directly, so X and other
-foreign programs get stable signatures, icons and file types without
-generated launchers. Scope and owner to decide.
+Replaces the shell workaround `data/libexec/vos-desktop-sync` (removed with its
+unit, dpkg trigger and install lines; postinst deletes the launchers it made
+and the attributes it wrote on `/usr/bin` programs). Each application entry is
+an application of its own: signature `application/x-vnd.xdg-<desktop file ID>`,
+app hint = the `.desktop` file. SVG icons are native next to HVIF (user,
+2026-11-29: "native svg support with the hvif path alongside without
+converting to hvif"; storage chosen: inline + file reference).
+
+- [x] **P1 — SVG icons** (`src/libs/icon/svg`, in libbe): icon data
+      (`BEOS:ICON`, `META:ICON`, type `VICN`) is HVIF, an SVG document (plain
+      or gzip, `.svgz`), or a `file://` reference to an `.svg`/`.svgz` file;
+      `BIconUtils::GetVectorIcon()` tells them apart by content and renders SVG
+      directly at the bitmap's size (nanosvg parser, moved here from
+      Icon-O-Matic; AGG rasteriser with HVIF's gamma and premultiplied
+      output). References exist because ext4 is formatted `^ea_inode`: all of a
+      file's attributes share ~4 KB. Fills (non-zero/even-odd), strokes with
+      joins, caps, dashes, linear/radial gradients with pad/reflect/repeat,
+      opacity; what nanosvg drops (text, filters, masks, clip paths) is not
+      drawn. Test `svg_icon_test` (skips without nexus.ko).
+- [x] **P2 — `BPrivate::DesktopEntry`** (`src/kits/storage`, header
+      `headers/private/storage/DesktopEntry.h`): Desktop Entry Spec 1.5
+      groups, escapes, localized keys (LC_ALL/LC_MESSAGES/LANG), lists, Exec
+      quoting and field codes (%f %F %u %U %i %c %k %%, one command line per
+      file for %f/%u), actions, visibility (Hidden, NoDisplay,
+      OnlyShowIn/NotShowIn against `XDG_CURRENT_DESKTOP`, which the session
+      sets to `vos` — the script matched `Vitruvian`), TryExec, desktop file
+      IDs and XDG precedence over `$XDG_DATA_HOME` + `$XDG_DATA_DIRS` + flatpak
+      exports, icon theme lookup (hicolor first, scalable/SVG over the
+      largest PNG, both theme layouts, pixmaps). Test `desktop_entry_test`.
+- [x] **P3 — Registrar** (`DesktopEntryManager`, a handler in the MIME
+      manager's looper): scans the applications directories on a thread,
+      installs one type per application entry (name, comment, supported
+      types = MimeType, app hint, icon: SVG as a `file://` reference, PNG as
+      32/16 CMAP8 bitmaps through the Translation Kit), skips unchanged types
+      by a stamp attribute, deletes the types of removed entries, and node
+      monitors the directories (parents of missing ones only for that child).
+- [x] **P4 — Roster**: a `.desktop` file is the application itself
+      (`_TranslateRef`, `_ResolveApp`); `_LaunchApp` runs the Exec line with
+      the refs/document/arguments in its field codes, `Path=` through
+      `/bin/sh -c 'cd …&& exec'` (same team), `Terminal=true` through
+      Terminal's own signature (`-t Name [-w Path]`), flags `B_ARGV_ONLY` +
+      `B_MULTIPLE_LAUNCH` (`B_SINGLE_LAUNCH` with SingleMainWindow); the app
+      hint is never removed on a failed exec.
+- [x] **P5 — Tracker/Deskbar**: type `application/x-desktop` (extension and
+      sniffer rule) in the MIME database; Model names a `.desktop` file by
+      its localized Name= (and so does not rename it), IconCache draws the
+      entry signature's icon; virtual directories take `mount <subdir>
+      <path>...`, and Deskbar's generated menu definition mounts the
+      applications directories on Applications; their listings show only
+      entries `ShouldShow()` allows.
+- [x] **P6 — Tests in QEMU** (2026-11-30, Release ISO with
+      `VOS_SSHDEBUG=1`, live session; libbe, libtracker and registrar of the
+      final sources copied in over SSH): `svg_icon_test`,
+      `desktop_entry_test` and `virtual_directory_mount_test` pass in the
+      guest (CTest skips them without nexus.ko; B_CMAP8 output needs
+      app_server's palette and is skipped from a shell). The session's
+      registrar installs `x-vnd.xdg-*` types for the entries of
+      `/usr/share/applications` and `$XDG_DATA_HOME/applications`
+      (`~/config/data/applications` in a session) — name, comment, app hint,
+      supported types, the SVG icon as a 75-byte `file://` reference — skips
+      `vim.desktop` (TryExec not installed), and picks up
+      `~/config/data/applications` created after login (parent watch).
+      Launching by signature, opening the `.desktop` file and opening a
+      document of an entry's MimeType through Tracker run the Exec line with
+      the file in `%F`; `Terminal=true` runs in Terminal titled with Name=,
+      in `Path=`. Tracker names `.desktop` files by Name= and draws the
+      entry's SVG icon (root-owned entries without a type attribute too).
+      Deskbar's Applications listing checked through its code path
+      (VirtualDirectoryEntryList) by the test, not on screen: QEMU's monitor
+      pointer does not reach the guest.
+      Fixed on the way: nanosvg read objectBoundingBox gradient coordinates
+      as pixels; virtual subdirectories never resolved on Linux (node_refs
+      made of `lstat()` devices instead of libroot's), so Deskbar's menu
+      subfolders were not merged across the menu directories; SSH-debug
+      images could not be baked (the MCP server is not ported: SSH only now).
+      Open: Tracker windows of virtual directories list nothing (pose view;
+      menus are fine); X windows still belong to x_host (P7).
+- [ ] **P7 — X windows to their programs**: `StartupWMClass`/`_NET_WM_PID` to
+      group x_host's windows under the entry's signature and icon in Deskbar
+      (x_host is one team; needs window ownership by another team in
+      app_server). Desktop Actions in menus. Dropping files on a `.desktop`
+      pose in Tracker.
 
 ### Not started (later milestones)
 - Kits (`libbe`) and `input_server` on CMake, needed before M5 can link
@@ -1241,3 +1318,4 @@ generated launchers. Scope and owner to decide.
 | 2026-11-29 | `3f3a4eb017` | VkTeapot (GLTeapot's scene and look, shared model data) and the profiling: worker thread per swapchain, layer-implemented present modes; Venus/AMD 890M unpaced 74 → 292 presents/s, FIFO at 75 Hz. `VOS_VM_GPU=venus` headless VM (`2869ccaf0e`) |
 | 2026-11-29 | `7c0405b4ca` | Overlays in the KMS GPU pass: area-backed buffers exported through udmabuf, EGL dma-buf import with an upload fallback, key-colour compositing; client maps the area. QEMU Venus (virgl): OverlayTest at ~120 frames/s, verified by GPU frame read-back; virgl cannot import udmabufs, so it uploads; zero-copy import untested on native GPUs |
 | 2026-11-29 | (this commit) | M12 P3-P6 (`m12-x11-pending`): DISPLAY for programs launched through BRoster, clipboard both ways (fork `feat/native-host` `bdbb2421`), client move/resize, client raises, vendored files the fork's ignore rules had dropped (fork `koan` `134659e9`); verified in QEMU with Venus incl. vkcube (DRI3) and glxgears (zink only) |
+| 2026-11-30 | (this commit) | M13: native `.desktop` support — `DesktopEntry` in libbe, registrar `DesktopEntryManager`, roster launches Exec lines, Tracker/Deskbar names, icons and Applications mount; SVG icons beside HVIF in libbe; `vos-desktop-sync` removed. Full Release build, ctest 22 passed + 5 skipped; QEMU tests above |

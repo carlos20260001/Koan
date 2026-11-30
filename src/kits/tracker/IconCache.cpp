@@ -69,11 +69,14 @@ All rights reserved.
 #include <BitmapPrivate.h>
 #include <ControlLook.h>
 #include <Debug.h>
+#include <DesktopEntry.h>
+#include <Path.h>
 #include <Screen.h>
 #include <Volume.h>
 
 #include <fs_info.h>
 #include <string.h>
+#include <strings.h>
 
 #include "Bitmaps.h"
 #include "FSUtils.h"
@@ -499,6 +502,24 @@ IconCache::GetIconFromFileTypes(ModelNodeLazyOpener* modelOpener,
 
 	const char* fileType = model->MimeType();
 	const char* nodePreferredApp = model->PreferredAppSignature();
+
+	// A freedesktop.org application entry shows its application's icon,
+	// which the registrar keeps with the entry's signature.
+	if (fileType != NULL && strcasecmp(fileType, DesktopEntry::kMimeType) == 0) {
+		BPath path;
+		model->GetPath(&path);
+		BString signature = DesktopEntry::SignatureForID(
+			DesktopEntry::IDForPath(path.Path()).String());
+		if (!signature.IsEmpty()) {
+			IconCacheEntry* applicationEntry = GetIconFromMetaMime(
+				signature.String(), mode, size, lazyBitmap, NULL);
+			if (applicationEntry != NULL) {
+				source = kMetaMime;
+				return applicationEntry;
+			}
+		}
+	}
+
 	if (source == kUnknownSource || source == kUnknownNotFromNode
 		|| source == kPreferredAppForNode) {
 		if (nodePreferredApp[0]) {

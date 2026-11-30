@@ -9,6 +9,8 @@
 #define _VIRTUAL_DIRECTORY_ENTRY_LIST_H
 
 
+#include <vector>
+
 #include <StringList.h>
 
 #include <MergedDirectory.h>
@@ -43,9 +45,17 @@ private:
 
 			status_t			_InitMergedDirectory(
 									const BStringList& directoryPaths);
+			bool				_IsHidden(const char* name) const;
+
 private:
 			node_ref			fDefinitionFileRef;
 			BMergedDirectory	fMergedDirectory;
+			// the merged directories, in order, and whether each is a
+			// freedesktop.org applications directory, whose entries are
+			// filtered: only desktop entries to be shown in menus
+			BStringList			fPaths;
+			std::vector<bool>	fIsApplicationsDirectory;
+			bool				fHasApplicationsDirectory;
 };
 
 } // namespace BPrivate

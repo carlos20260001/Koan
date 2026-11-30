@@ -15,6 +15,7 @@
 #include <syscalls.h>
 
 #include <AutoLocker.h>
+#include <DesktopEntry.h>
 #include <storage_support.h>
 
 #include "Model.h"
@@ -30,7 +31,8 @@ VirtualDirectoryEntryList::VirtualDirectoryEntryList(Model* model)
 	:
 	EntryListBase(),
 	fDefinitionFileRef(),
-	fMergedDirectory(BMergedDirectory::B_ALWAYS_FIRST)
+	fMergedDirectory(BMergedDirectory::B_ALWAYS_FIRST),
+	fHasApplicationsDirectory(false)
 {
 
 	VirtualDirectoryManager* manager = VirtualDirectoryManager::Instance();
@@ -55,7 +57,8 @@ VirtualDirectoryEntryList::VirtualDirectoryEntryList(
 	:
 	EntryListBase(),
 	fDefinitionFileRef(definitionFileRef),
-	fMergedDirectory(BMergedDirectory::B_ALWAYS_FIRST)
+	fMergedDirectory(BMergedDirectory::B_ALWAYS_FIRST),
+	fHasApplicationsDirectory(false)
 {
 	fStatus = _InitMergedDirectory(directoryPaths);
 }
@@ -91,9 +94,12 @@ VirtualDirectoryEntryList::GetNextRef(entry_ref* ref)
 	// Delegate to BMergedDirectory::GetNextRef which correctly resolves the
 	// parent directory device/inode via BDirectory on Linux (where struct
 	// dirent does not carry d_pdev/d_pino).
-	status_t error = fMergedDirectory.GetNextRef(ref);
-	if (error != B_OK)
-		return error;
+	status_t error;
+	do {
+		error = fMergedDirectory.GetNextRef(ref);
+		if (error != B_OK)
+			return error;
+	} while (_IsHidden(ref->name));
 
 	// Translate subdirectory entries into virtual directory references.
 	char path[B_PATH_NAME_LENGTH];
@@ -122,9 +128,12 @@ VirtualDirectoryEntryList::GetNextDirents(struct dirent* buffer, size_t length,
 	if (count > 1)
 		count = 1;
 
-	int32 countRead = fMergedDirectory.GetNextDirents(buffer, length, count);
-	if (countRead != 1)
-		return countRead;
+	int32 countRead;
+	do {
+		countRead = fMergedDirectory.GetNextDirents(buffer, length, count);
+		if (countRead != 1)
+			return countRead;
+	} while (_IsHidden(buffer->d_name));
 
 	// Directory translation for GetNextDirents callers is handled in
 	// GetNextRef via fMergedDirectory.GetNextRef which has the correct
@@ -155,15 +164,51 @@ VirtualDirectoryEntryList::_InitMergedDirectory(
 	if (error != B_OK)
 		return error;
 
+	BStringList applicationsDirectories
+		= DesktopEntry::ApplicationDirectories();
 	int32 count = directoryPaths.CountStrings();
-	int32 added = 0;
 	for (int32 i = 0; i < count; i++) {
-		status_t addErr = fMergedDirectory.AddDirectory(directoryPaths.StringAt(i));
-		if (addErr == B_OK)
-			added++;
+		const BString& path = directoryPaths.StringAt(i);
+		if (fMergedDirectory.AddDirectory(path) != B_OK)
+			continue;
+		bool isApplications = applicationsDirectories.HasString(path);
+		fPaths.Add(path);
+		fIsApplicationsDirectory.push_back(isApplications);
+		fHasApplicationsDirectory |= isApplications;
 	}
 
 	return B_OK;
+}
+
+
+/*!	Whether the merged entry  name comes from an applications directory
+	and is not a desktop entry to show: other files, subdirectories, and
+	entries that are hidden, NoDisplay, not for this desktop or not
+	installed. The first directory with the name provides the entry, as
+	BMergedDirectory::B_ALWAYS_FIRST has it.
+*/
+bool
+VirtualDirectoryEntryList::_IsHidden(const char* name) const
+{
+	if (!fHasApplicationsDirectory || name == NULL)
+		return false;
+
+	for (int32 i = 0; i < fPaths.CountStrings(); i++) {
+		BString path(fPaths.StringAt(i));
+		path << '/' << name;
+		struct stat st;
+		if (lstat(path.String(), &st) != 0)
+			continue;
+		if (!fIsApplicationsDirectory[i])
+			return false;
+		if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode))
+			return true;
+		if (!DesktopEntry::IsDesktopEntryFile(name))
+			return true;
+		DesktopEntry entry;
+		return entry.SetTo(path.String()) != B_OK || !entry.ShouldShow();
+	}
+	return false;
 }
 
 } // namespace BPrivate

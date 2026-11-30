@@ -59,6 +59,8 @@ All rights reserved.
 #include <SymLink.h>
 #include <Window.h>
 
+#include <DesktopEntry.h>
+
 #include "BarMenuBar.h"
 
 
@@ -186,6 +188,20 @@ UpdateUserDeskbarMenuEntries()
 		BString path(paths.StringAt(i));
 		path.CharacterEscape("\\\"", '\\');
 		content << "directory \"" << path << "\"\n";
+	}
+
+	// The freedesktop.org applications directories in Applications: their
+	// entries are listed there natively (VirtualDirectoryEntryList shows the
+	// ones meant for the menus, BRoster launches them).
+	BStringList applications = DesktopEntry::ApplicationDirectories();
+	if (!applications.IsEmpty()) {
+		content << "mount \"Applications\"";
+		for (int32 i = 0; i < applications.CountStrings(); i++) {
+			BString path(applications.StringAt(i));
+			path.CharacterEscape("\\\"", '\\');
+			content << " \"" << path << "\"";
+		}
+		content << "\n";
 	}
 
 	BPath filePath;

@@ -9,6 +9,7 @@ Server(
 	#AuthenticationManager.cpp
 	Clipboard.cpp
 	ClipboardHandler.cpp
+	DesktopEntryManager.cpp
 	DisplayResumeGuard.cpp
 	Event.cpp
 	EventMaskWatcher.cpp
@@ -42,7 +43,7 @@ Server(
 
 	INCLUDES
 	"mime"
-	LIBS localestub systemd
+	LIBS localestub systemd translation
 	RDEF registrar.rdef
 )
 
