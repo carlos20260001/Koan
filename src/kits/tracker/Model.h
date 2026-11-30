@@ -137,6 +137,8 @@ public:
 	bool IsQuery() const;
 	bool IsQueryTemplate() const;
 	bool IsExecutable() const;
+	bool IsDesktopEntry() const;
+		// a freedesktop.org application entry (.desktop file)
 	bool IsPrintersDir() const;
 	bool IsSymLink() const;
 	bool InRoot() const;

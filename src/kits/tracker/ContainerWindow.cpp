@@ -61,6 +61,7 @@ All rights reserved.
 #include <Volume.h>
 #include <VolumeRoster.h>
 #include <WindowPrivate.h>
+#include <DesktopEntry.h>
 
 #include <fs_attr.h>
 #include <image.h>
@@ -2213,6 +2214,30 @@ BContainerWindow::MessageReceived(BMessage* message)
 			RebuildAddOnMenus(fMenuBar);
 			break;
 
+		case kLaunchDesktopAction:
+		{
+			entry_ref ref;
+			const char* action;
+			if (message->FindRef("refs", &ref) != B_OK
+				|| message->FindString("action", &action) != B_OK) {
+				break;
+			}
+			// BRoster runs the action's Exec line instead of the entry's
+			BMessage actionMessage(DesktopEntry::kLaunchActionMessage);
+			actionMessage.AddString("action", action);
+			status_t error = be_roster->Launch(&ref, &actionMessage);
+			if (error != B_OK && error != B_ALREADY_RUNNING) {
+				BString text(B_TRANSLATE("Could not run \"%action\": %error"));
+				text.ReplaceFirst("%action", message->GetString("label", action));
+				text.ReplaceFirst("%error", strerror(error));
+				BAlert* alert = new BAlert("", text.String(), B_TRANSLATE("OK"),
+					NULL, NULL, B_WIDTH_AS_USUAL, B_WARNING_ALERT);
+				alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
+				alert->Go(NULL);
+			}
+			break;
+		}
+
 		case kCopySelectionTo:
 		{
 			entry_ref ref;
@@ -3881,6 +3906,10 @@ BContainerWindow::UpdateFileMenuOrPoseContextMenu(BMenu* menu, MenuContext conte
 	if (ShouldHaveEditQueryItem(ref))
 		SetupEditQueryItem(menu, ref);
 
+	// a desktop entry's actions, after "Open"
+	if (context == kPosePopUpContext || context == kFileMenuContext)
+		_SetupDesktopActionItems(menu, ref);
+
 	// "Move To", "Copy To", "Create Link" menus inserted after "Move to Trash"
 	if (ShouldHaveMoveCopyMenus(ref))
 		SetupMoveCopyMenus(menu, ref);
@@ -3889,6 +3918,60 @@ BContainerWindow::UpdateFileMenuOrPoseContextMenu(BMenu* menu, MenuContext conte
 		BuildAddOnsMenu(menu);
 
 	_UpdateExtraItems(menu);
+}
+
+
+/*!	Puts the actions of a freedesktop.org desktop entry ([Desktop Action]
+	groups) after the "Open" item, replacing those of the last update.
+*/
+void
+BContainerWindow::_SetupDesktopActionItems(BMenu* menu, const entry_ref* ref)
+{
+	for (int32 i = menu->CountItems() - 1; i >= 0; i--) {
+		BMenuItem* item = menu->ItemAt(i);
+		if (item->Message() != NULL
+			&& item->Message()->what == kLaunchDesktopAction) {
+			delete menu->RemoveItem(i);
+		}
+	}
+
+	if (ref == NULL || !DesktopEntry::IsDesktopEntryFile(*ref))
+		return;
+	// only for a single selected entry
+	if (PoseView()->CountSelected() > 1)
+		return;
+
+	DesktopEntry entry;
+	if (entry.SetTo(*ref) != B_OK || !entry.IsApplication()
+		|| entry.IsHidden()) {
+		return;
+	}
+	BStringList actions = entry.Actions();
+	if (actions.IsEmpty())
+		return;
+
+	int32 index = 0;
+	for (int32 i = 0; i < menu->CountItems(); i++) {
+		BMenuItem* item = menu->ItemAt(i);
+		if (item->Message() != NULL
+			&& item->Message()->what == kOpenSelection) {
+			index = i + 1;
+			break;
+		}
+	}
+
+	for (int32 i = 0; i < actions.CountStrings(); i++) {
+		BString label = entry.ActionName(actions.StringAt(i).String());
+		if (label.IsEmpty())
+			label = actions.StringAt(i);
+		BMessage* message = new BMessage(kLaunchDesktopAction);
+		message->AddRef("refs", ref);
+		message->AddString("action", actions.StringAt(i));
+		message->AddString("label", label);
+		BMenuItem* item = new BMenuItem(label.String(), message);
+		item->SetTarget(this);
+		menu->AddItem(item, index++);
+	}
 }
 
 

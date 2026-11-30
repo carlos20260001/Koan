@@ -408,6 +408,7 @@ private:
 		char shortcut = 0, uint32 modifiers = 0);
 	void _AddDeleteImmediatelyItem(BMenu* menu);
 	void _UpdateExtraItems(BMenu* menu);
+	void _SetupDesktopActionItems(BMenu* menu, const entry_ref* ref);
 	bool _CanShareView() const;
 	void _UseViewForNewFolders();
 	void _ApplyViewToSubfolders();

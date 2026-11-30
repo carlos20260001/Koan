@@ -1533,9 +1533,13 @@ BPoseView::AddPosesTask(void* castToParams)
 		posesResult->fModels[index] = (Model*)0xdeadbeef;
 #endif
 
+	// Every entry of a plain directory has it as its parent. Virtual
+	// directories and queries list entries of other directories: their
+	// parents are looked up per entry.
 	node_ref cachedDirNode;
 	BEntry parentEntry(&ref);
 	bool dirNodeValid = parentEntry.InitCheck() == B_OK
+		&& parentEntry.IsDirectory()
 		&& parentEntry.GetNodeRef(&cachedDirNode) == B_OK;
 
 	try {
@@ -1560,9 +1564,11 @@ BPoseView::AddPosesTask(void* castToParams)
 
 				BEntry refEntry(&reff);
 				refEntry.GetNodeRef(&itemNode);
+				BEntry itemParent;
 				if (dirNodeValid) {
 					dirNode = cachedDirNode;
-				} else {
+				} else if (refEntry.GetParent(&itemParent) != B_OK
+					|| itemParent.GetNodeRef(&dirNode) != B_OK) {
 					dirNode = node_ref(reff.vdevice(), reff.vdirectory());
 				}
 				BPoseView::WatchNewNode(&itemNode, watchMask, lock.Target());

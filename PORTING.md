@@ -1253,13 +1253,27 @@ converting to hvif"; storage chosen: inline + file reference).
       made of `lstat()` devices instead of libroot's), so Deskbar's menu
       subfolders were not merged across the menu directories; SSH-debug
       images could not be baked (the MCP server is not ported: SSH only now).
-      Open: Tracker windows of virtual directories list nothing (pose view;
-      menus are fine); X windows still belong to x_host (P7).
-- [ ] **P7 — X windows to their programs**: `StartupWMClass`/`_NET_WM_PID` to
-      group x_host's windows under the entry's signature and icon in Deskbar
-      (x_host is one team; needs window ownership by another team in
-      app_server). Desktop Actions in menus. Dropping files on a `.desktop`
-      pose in Tracker.
+      Open then: Tracker windows of virtual directories listed nothing
+      (fixed in P7a); X windows still belong to x_host (P7b).
+- [x] **P7a — Tracker and menus** (2026-11-30): Tracker windows of virtual
+      directories list their entries again (AddPosesTask made every Model
+      with the definition file as parent; now each entry's real parent);
+      dropping files on a `.desktop` pose launches it with them when its Exec
+      takes files and MimeType= matches (`text/*` as the supertype; no
+      MimeType= takes any file); the entry's `[Desktop Action]`s follow Open
+      in Tracker's File and context menus (BRoster runs the action's Exec
+      line, `DesktopEntry::kLaunchActionMessage`). QEMU: Deskbar's menu
+      folder window lists its 8 folders, its Applications 16 items with the
+      desktop entries (SVG icon, NoDisplay left out); the Deskbar
+      Applications menu shows and launches them; "Second Action" in the
+      context menu runs the action; dragging a `text/x-koan-test` file onto
+      the entry launches it with the file. `desktop_entry_model_test` passes
+      in the guest. (QEMU input: the relative PS/2 mouse works, scaled 4/3;
+      the absolute tablets do not reach the pointer.)
+- [ ] **P7b — X windows to their programs**: `StartupWMClass`/`_NET_WM_PID`
+      to group x_host's windows under the entry's signature and icon in
+      Deskbar (x_host is one team; needs window ownership by another team in
+      app_server). Desktop Actions in Deskbar's menu.
 
 ### Not started (later milestones)
 - Kits (`libbe`) and `input_server` on CMake, needed before M5 can link
@@ -1319,3 +1333,4 @@ converting to hvif"; storage chosen: inline + file reference).
 | 2026-11-29 | `7c0405b4ca` | Overlays in the KMS GPU pass: area-backed buffers exported through udmabuf, EGL dma-buf import with an upload fallback, key-colour compositing; client maps the area. QEMU Venus (virgl): OverlayTest at ~120 frames/s, verified by GPU frame read-back; virgl cannot import udmabufs, so it uploads; zero-copy import untested on native GPUs |
 | 2026-11-29 | (this commit) | M12 P3-P6 (`m12-x11-pending`): DISPLAY for programs launched through BRoster, clipboard both ways (fork `feat/native-host` `bdbb2421`), client move/resize, client raises, vendored files the fork's ignore rules had dropped (fork `koan` `134659e9`); verified in QEMU with Venus incl. vkcube (DRI3) and glxgears (zink only) |
 | 2026-11-30 | (this commit) | M13: native `.desktop` support — `DesktopEntry` in libbe, registrar `DesktopEntryManager`, roster launches Exec lines, Tracker/Deskbar names, icons and Applications mount; SVG icons beside HVIF in libbe; `vos-desktop-sync` removed. Full Release build, ctest 22 passed + 5 skipped; QEMU tests above |
+| 2026-11-30 | (this commit) | M13 P7a: virtual directory windows list their entries again, drops on `.desktop` poses, Desktop Actions in Tracker menus; checked in QEMU (Deskbar menu, context menu action, drag and drop) |

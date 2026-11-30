@@ -2127,9 +2127,15 @@ BRoster::_LaunchApp(const char* mimeType, const entry_ref* ref,
 			BStringList files;
 			entry_ref fileRef;
 			BPath filePath;
+			BString action;
 			for (int32 i = 0; messageList != NULL
 					&& i < messageList->CountItems(); i++) {
 				BMessage* message = (BMessage*)messageList->ItemAt(i);
+				if (message != NULL
+					&& message->what == DesktopEntry::kLaunchActionMessage) {
+					action = message->GetString("action", "");
+					continue;
+				}
 				for (int32 j = 0; message != NULL
 						&& message->what == B_REFS_RECEIVED
 						&& message->FindRef("refs", j, &fileRef) == B_OK; j++) {
@@ -2148,17 +2154,28 @@ BRoster::_LaunchApp(const char* mimeType, const entry_ref* ref,
 			}
 
 			std::vector<BStringList> commandLines;
-			if (desktopEntry.BuildCommandLines(files, commandLines) != B_OK
+			if (!action.IsEmpty()
+				&& !desktopEntry.Actions().HasString(action)) {
+				return B_BAD_VALUE;
+			}
+			if (desktopEntry.BuildCommandLines(files, commandLines,
+					action.IsEmpty() ? NULL : action.String()) != B_OK
 				|| commandLines.empty()) {
 				return B_LAUNCH_FAILED_EXECUTABLE;
 			}
 
 			// An Exec line that takes one file: one launch per further file.
+			BMessage actionMessage(DesktopEntry::kLaunchActionMessage);
+			BList actionList;
+			if (!action.IsEmpty()) {
+				actionMessage.AddString("action", action);
+				actionList.AddItem(&actionMessage);
+			}
 			for (size_t i = 1; i < commandLines.size()
 					&& (int32)i < files.CountStrings(); i++) {
 				const char* file = files.StringAt(i).String();
-				_LaunchApp(NULL, &appRef, NULL, 1, &file, environment, NULL,
-					NULL, NULL, NULL, false);
+				_LaunchApp(NULL, &appRef, action.IsEmpty() ? NULL : &actionList,
+					1, &file, environment, NULL, NULL, NULL, NULL, false);
 			}
 
 			const BStringList& commandLine = commandLines[0];

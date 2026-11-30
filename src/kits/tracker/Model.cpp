@@ -1202,7 +1202,26 @@ Model::CanHandleDrops() const
 	if (IsExecutable())
 		return kNeedToCheckType;
 
+	if (IsDesktopEntry()) {
+		// files go into its Exec line's field codes: none, no drops
+		DesktopEntry entry;
+		if (entry.SetTo(fEntryRef) == B_OK && entry.IsApplication()
+			&& !entry.IsHidden() && entry.AcceptsFiles()) {
+			return kNeedToCheckType;
+		}
+	}
+
 	return kCannotHandle;
+}
+
+
+bool
+Model::IsDesktopEntry() const
+{
+	return fBaseType == kPlainNode
+		&& (fMimeType == DesktopEntry::kMimeType
+			|| (fMimeType.Length() == 0
+				&& DesktopEntry::IsDesktopEntryFile(fEntryRef)));
 }
 
 
@@ -1263,12 +1282,29 @@ Model::SupportsMimeType(const char* type, const BStringList* list,
 
 	int32 result = kDoesNotSupportType;
 
-	BFile file(EntryRef(), O_RDONLY);
-	BAppFileInfo handlerInfo(&file);
-
 	BMessage message;
-	if (handlerInfo.GetSupportedTypes(&message) != B_OK)
-		return kDoesNotSupportType;
+	if (IsDesktopEntry()) {
+		// a desktop entry's types are its MimeType=; one whose Exec line
+		// takes files but names no types takes any file
+		DesktopEntry entry;
+		if (entry.SetTo(fEntryRef) != B_OK || !entry.AcceptsFiles())
+			return kDoesNotSupportType;
+		BStringList types = entry.MimeTypes();
+		if (types.IsEmpty())
+			message.AddString("types", B_FILE_MIMETYPE);
+		for (int32 i = 0; i < types.CountStrings(); i++) {
+			BString type(types.StringAt(i));
+			// "text/*" is the supertype "text" here
+			if (type.EndsWith("/*"))
+				type.Truncate(type.Length() - 2);
+			message.AddString("types", type);
+		}
+	} else {
+		BFile file(EntryRef(), O_RDONLY);
+		BAppFileInfo handlerInfo(&file);
+		if (handlerInfo.GetSupportedTypes(&message) != B_OK)
+			return kDoesNotSupportType;
+	}
 
 	for (int32 index = 0; ; index++) {
 		// check if this model lists the type of dropped document as supported

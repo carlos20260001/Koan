@@ -31,6 +31,9 @@ public:
 	static	const char*			kMimeType;		// "application/x-desktop"
 	static	const char*			kSignaturePrefix;
 									// "application/x-vnd.xdg-"
+	// In a BRoster::Launch() message list: run the [Desktop Action] named
+	// by its "action" string instead of the entry's Exec line.
+	static	const uint32		kLaunchActionMessage = 'xdgA';
 
 								DesktopEntry();
 								~DesktopEntry();
