@@ -14,6 +14,7 @@ libroot-sys.workspace = true
 be-link-receiver.workspace = true
 be-link-sender.workspace = true
 be-message.workspace = true
+be-messenger.workspace = true
 be-proto.workspace = true
 be-region.workspace = true
 be-status.workspace = true

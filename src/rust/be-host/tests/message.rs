@@ -1,7 +1,7 @@
 //! be-message: libbe's BMessage through the bindings.
 
 use be_host::{create_port, take};
-use be_message::{types::*, Message, Messenger};
+use be_message::{types::*, Message, Target};
 use be_status::Error;
 use be_wire::{rgb_color, BPoint};
 
@@ -26,8 +26,7 @@ fn typed_fields() {
 	m.add_string("name", "Tracker").unwrap();
 	m.add_string("name", "").unwrap();
 	m.add_pointer("ptr", 0xdead_beef).unwrap();
-	m.add_messenger("target", Messenger::new(3, 40, 12))
-		.unwrap();
+	m.add_messenger("target", Target::new(3, 40, 12)).unwrap();
 
 	assert_eq!(m.find_int32("buttons", 1).unwrap(), 2);
 	assert_eq!(m.find_int64("when", 0).unwrap(), 123_456_789);
@@ -38,7 +37,7 @@ fn typed_fields() {
 	assert_eq!(m.find_pointer("ptr", 0).unwrap(), 0xdead_beef);
 	assert_eq!(
 		m.find_messenger("target", 0).unwrap(),
-		Messenger::new(3, 40, 12)
+		Target::new(3, 40, 12)
 	);
 
 	assert_eq!(m.find_int32("name", 0), Err(Error::BAD_TYPE));
@@ -111,7 +110,7 @@ fn sending_to_a_port() {
 	let reply_port = create_port(9);
 	let mut m = Message::new(u32::from_be_bytes(*b"_MDN"));
 	m.add_point("where", BPoint { x: 3.0, y: 4.0 }).unwrap();
-	m.send(port, 42, 17, None, true, Messenger::new(9, reply_port, 5))
+	m.send(port, 42, 17, None, true, Target::new(9, reply_port, 5))
 		.unwrap();
 
 	let raw = take(port).unwrap();
@@ -120,7 +119,7 @@ fn sending_to_a_port() {
 	assert_eq!(got.target(), 17);
 	assert!(got.was_delivered());
 	assert!(got.is_source_waiting());
-	assert_eq!(got.reply_to(), Messenger::new(9, reply_port, 5));
+	assert_eq!(got.reply_to(), Target::new(9, reply_port, 5));
 	assert_eq!(
 		got.find_point("where", 0).unwrap(),
 		BPoint { x: 3.0, y: 4.0 }
@@ -129,7 +128,7 @@ fn sending_to_a_port() {
 	// answered, or deleting it sends B_NO_REPLY
 	let mut got = got;
 	let mut none = Message::new(u32::from_be_bytes(*b"NRPL"));
-	got.send_reply(&mut none, Messenger::default(), Some(0))
+	got.send_reply(&mut none, Target::default(), Some(0))
 		.unwrap();
 	assert!(take(reply_port).is_some());
 }
@@ -142,15 +141,8 @@ fn large_messages_go_through_an_area() {
 	{
 		let mut m = Message::new(1);
 		m.add_data("blob", B_RAW_TYPE, &blob, false).unwrap();
-		m.send(
-			port,
-			be_host::OWN_TEAM,
-			3,
-			None,
-			false,
-			Messenger::default(),
-		)
-		.unwrap();
+		m.send(port, be_host::OWN_TEAM, 3, None, false, Target::default())
+			.unwrap();
 
 		let raw = take(port).unwrap();
 		assert_eq!(

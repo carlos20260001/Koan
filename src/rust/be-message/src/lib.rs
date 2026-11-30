@@ -13,20 +13,20 @@ use std::ffi::CString;
 
 type Raw = *mut c_void;
 
-/// A message's target: the C side of a `BMessenger` (port, handler token,
-/// team).
+/// Where a message goes: a `BMessenger`'s port, handler token and team, as
+/// plain data. be-messenger's `Messenger` is the `BMessenger` itself.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Messenger {
+pub struct Target {
 	pub port: port_id,
 	pub token: i32,
 	pub team: team_id,
 }
 
-impl Default for Messenger {
+impl Default for Target {
 	/// `BMessenger()`: no target.
 	fn default() -> Self {
-		Messenger {
+		Target {
 			port: -1,
 			token: NULL_TOKEN,
 			team: -1,
@@ -34,9 +34,9 @@ impl Default for Messenger {
 	}
 }
 
-impl Messenger {
+impl Target {
 	pub fn new(team: team_id, port: port_id, token: i32) -> Self {
-		Messenger { port, token, team }
+		Target { port, token, team }
 	}
 }
 
@@ -120,12 +120,12 @@ extern "C" {
 	) -> status_t;
 	fn be_message_add_message(m: Raw, name: *const c_char, other: Raw) -> status_t;
 	fn be_message_find_message(m: Raw, name: *const c_char, index: i32, out: Raw) -> status_t;
-	fn be_message_add_messenger(m: Raw, name: *const c_char, target: Messenger) -> status_t;
+	fn be_message_add_messenger(m: Raw, name: *const c_char, target: Target) -> status_t;
 	fn be_message_find_messenger(
 		m: Raw,
 		name: *const c_char,
 		index: i32,
-		target: *mut Messenger,
+		target: *mut Target,
 	) -> status_t;
 	fn be_message_flattened_size(m: Raw) -> isize;
 	fn be_message_flatten(m: Raw, buffer: *mut u8, size: isize) -> status_t;
@@ -133,11 +133,12 @@ extern "C" {
 	fn be_message_header(m: Raw, out: *mut MessageHeader);
 	fn be_message_header_size() -> usize;
 	fn be_message_set_target(m: Raw, token: i32);
-	fn be_message_set_reply(m: Raw, reply: Messenger);
+	fn be_message_set_reply(m: Raw, reply: Target);
 	fn be_message_was_delivered(m: Raw) -> bool;
 	fn be_message_is_source_waiting(m: Raw) -> bool;
 	fn be_message_is_reply(m: Raw) -> bool;
 	fn be_message_was_dropped(m: Raw) -> bool;
+	fn be_message_sender_uid(m: Raw) -> u32;
 	fn be_message_send(
 		m: Raw,
 		port: port_id,
@@ -145,14 +146,9 @@ extern "C" {
 		token: i32,
 		timeout: bigtime_t,
 		reply_required: bool,
-		reply_to: Messenger,
+		reply_to: Target,
 	) -> status_t;
-	fn be_message_send_reply(
-		m: Raw,
-		reply: Raw,
-		reply_to: Messenger,
-		timeout: bigtime_t,
-	) -> status_t;
+	fn be_message_send_reply(m: Raw, reply: Raw, reply_to: Target, timeout: bigtime_t) -> status_t;
 }
 
 /// `type_code`s of the typed accessors (TypeConstants.h).
@@ -259,6 +255,36 @@ impl Message {
 	/// The `BMessage*` for passing to other libbe bindings.
 	pub fn as_raw(&self) -> *mut c_void {
 		self.0
+	}
+
+	/// Takes ownership of a `BMessage*` allocated by libbe.
+	///
+	/// # Safety
+	/// `raw` is a valid `BMessage*` nobody else deletes.
+	pub unsafe fn from_raw(raw: *mut c_void) -> Message {
+		assert!(!raw.is_null());
+		Message(raw)
+	}
+
+	/// Gives up ownership: the `BMessage*`, for libbe to delete.
+	pub fn into_raw(self) -> *mut c_void {
+		let raw = self.0;
+		core::mem::forget(self);
+		raw
+	}
+
+	/// A message libbe owns, lent for the duration of a call (what a
+	/// looper hands its `MessageReceived()`).
+	///
+	/// # Safety
+	/// `raw` is a valid `BMessage*` that outlives the returned value and is
+	/// not used through other pointers meanwhile.
+	pub unsafe fn borrow_raw<'a>(raw: *mut c_void) -> Borrowed<'a> {
+		assert!(!raw.is_null());
+		Borrowed(
+			core::mem::ManuallyDrop::new(Message(raw)),
+			core::marker::PhantomData,
+		)
 	}
 
 	pub fn what(&self) -> u32 {
@@ -505,15 +531,15 @@ impl Message {
 
 	/// `AddMessenger()`, with the `BMessenger`'s reserved bytes zeroed
 	/// (libbe's own call sends uninitialized stack there).
-	pub fn add_messenger(&mut self, name: &str, messenger: Messenger) -> Result<()> {
+	pub fn add_messenger(&mut self, name: &str, messenger: Target) -> Result<()> {
 		let name = c_string(name);
 		check(unsafe { be_message_add_messenger(self.0, name.as_ptr(), messenger) })
 	}
 
 	/// `FindMessenger()`.
-	pub fn find_messenger(&self, name: &str, index: i32) -> Result<Messenger> {
+	pub fn find_messenger(&self, name: &str, index: i32) -> Result<Target> {
 		let name = c_string(name);
-		let mut out = Messenger::default();
+		let mut out = Target::default();
 		check(unsafe { be_message_find_messenger(self.0, name.as_ptr(), index, &mut out) })?;
 		Ok(out)
 	}
@@ -574,12 +600,12 @@ impl Message {
 	}
 
 	/// Where replies go (`ReturnAddress()`).
-	pub fn reply_to(&self) -> Messenger {
+	pub fn reply_to(&self) -> Target {
 		let h = self.header();
-		Messenger::new(h.reply_team, h.reply_port, h.reply_target)
+		Target::new(h.reply_team, h.reply_port, h.reply_target)
 	}
 
-	pub fn set_reply(&mut self, reply: Messenger) {
+	pub fn set_reply(&mut self, reply: Target) {
 		unsafe { be_message_set_reply(self.0, reply) }
 	}
 
@@ -599,6 +625,12 @@ impl Message {
 		unsafe { be_message_was_dropped(self.0) }
 	}
 
+	/// `SenderUid()`: the uid of the team that wrote the message to the
+	/// port, as the kernel reported it (`u32::MAX` if unknown).
+	pub fn sender_uid(&self) -> u32 {
+		unsafe { be_message_sender_uid(self.0) }
+	}
+
 	/// Sends the message to `port` of team `port_owner` (-1 if unknown),
 	/// for handler `token` (`BMessage::Private::SendMessage()`). Replies go
 	/// to `reply_to`; when its port is not valid, to the message's own reply
@@ -611,7 +643,7 @@ impl Message {
 		token: i32,
 		timeout: Option<bigtime_t>,
 		reply_required: bool,
-		reply_to: Messenger,
+		reply_to: Target,
 	) -> Result<()> {
 		let timeout = timeout.unwrap_or(INFINITE_TIMEOUT);
 		check(unsafe {
@@ -632,11 +664,30 @@ impl Message {
 	pub fn send_reply(
 		&mut self,
 		reply: &mut Message,
-		reply_to: Messenger,
+		reply_to: Target,
 		timeout: Option<bigtime_t>,
 	) -> Result<()> {
 		let timeout = timeout.unwrap_or(INFINITE_TIMEOUT);
 		check(unsafe { be_message_send_reply(self.0, reply.0, reply_to, timeout) })
+	}
+}
+
+/// A [`Message`] libbe owns and lends; see [`Message::borrow_raw`].
+pub struct Borrowed<'a>(
+	core::mem::ManuallyDrop<Message>,
+	core::marker::PhantomData<&'a mut ()>,
+);
+
+impl core::ops::Deref for Borrowed<'_> {
+	type Target = Message;
+	fn deref(&self) -> &Message {
+		&self.0
+	}
+}
+
+impl core::ops::DerefMut for Borrowed<'_> {
+	fn deref_mut(&mut self) -> &mut Message {
+		&mut self.0
 	}
 }
 

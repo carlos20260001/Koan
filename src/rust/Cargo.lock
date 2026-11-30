@@ -26,6 +26,7 @@ dependencies = [
  "be-link-receiver",
  "be-link-sender",
  "be-message",
+ "be-messenger",
  "be-proto",
  "be-region",
  "be-status",
@@ -70,6 +71,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "be-messenger"
+version = "0.1.0"
+dependencies = [
+ "be-build",
+ "be-message",
+ "be-status",
+ "libroot-sys",
+]
+
+[[package]]
 name = "be-proto"
 version = "0.1.0"
 dependencies = [
@@ -82,6 +93,18 @@ version = "0.1.0"
 dependencies = [
  "be-build",
  "be-proto",
+]
+
+[[package]]
+name = "be-server"
+version = "0.1.0"
+dependencies = [
+ "be-build",
+ "be-message",
+ "be-messenger",
+ "be-proto",
+ "be-status",
+ "libroot-sys",
 ]
 
 [[package]]

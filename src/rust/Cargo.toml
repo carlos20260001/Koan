@@ -13,6 +13,8 @@
 # be-build          build helper: compiles the C shims, links libbe
 # be-region         binds Region.cpp (BRegion)
 # be-message        binds Message.cpp (BMessage)
+# be-messenger      binds Messenger.cpp (BMessenger)
+# be-server         binds Server.cpp (BServer): a registered application
 # be-link-sender    binds LinkSender.cpp
 # be-link-receiver  binds LinkReceiver.cpp
 # be-host           tests only: libbe's sources over a fake kernel, so the
@@ -28,6 +30,8 @@ members = [
 	"be-build",
 	"be-region",
 	"be-message",
+	"be-messenger",
+	"be-server",
 	"be-link-sender",
 	"be-link-receiver",
 	"be-host",
@@ -50,6 +54,8 @@ be-wire = { path = "be-wire" }
 be-link-sender = { path = "be-link-sender" }
 be-link-receiver = { path = "be-link-receiver" }
 be-message = { path = "be-message" }
+be-messenger = { path = "be-messenger" }
+be-server = { path = "be-server" }
 
 [profile.release]
 debug = 1

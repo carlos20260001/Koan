@@ -15,7 +15,7 @@
 #include <MessengerPrivate.h>
 
 
-struct be_messenger {
+struct be_target {
 	port_id		port;
 	int32		token;
 	team_id		team;
@@ -23,7 +23,7 @@ struct be_messenger {
 
 
 static BMessenger
-make_messenger(const be_messenger& m)
+make_messenger(const be_target& m)
 {
 	BMessenger messenger;
 	BMessenger::Private(messenger).SetTo(m.team, m.port, m.token);
@@ -163,7 +163,7 @@ be_message_find_message(const BMessage* m, const char* name, int32 index,
 	those bytes zeroed.
 */
 status_t
-be_message_add_messenger(BMessage* m, const char* name, be_messenger target)
+be_message_add_messenger(BMessage* m, const char* name, be_target target)
 {
 	BMessenger messenger;
 	memset((void*)&messenger, 0, sizeof(messenger));
@@ -175,13 +175,13 @@ be_message_add_messenger(BMessage* m, const char* name, be_messenger target)
 
 status_t
 be_message_find_messenger(const BMessage* m, const char* name, int32 index,
-	be_messenger* _target)
+	be_target* _target)
 {
 	BMessenger messenger;
 	status_t status = m->FindMessenger(name, index, &messenger);
 	if (status == B_OK) {
 		BMessenger::Private p(messenger);
-		*_target = be_messenger{p.Port(), p.Token(), p.Team()};
+		*_target = be_target{p.Port(), p.Token(), p.Team()};
 	}
 	return status;
 }
@@ -222,7 +222,7 @@ be_message_set_target(BMessage* m, int32 token)
 }
 
 void
-be_message_set_reply(BMessage* m, be_messenger reply)
+be_message_set_reply(BMessage* m, be_target reply)
 {
 	BMessage::Private(m).SetReply(reply.team, reply.port, reply.token);
 }
@@ -231,6 +231,7 @@ bool be_message_was_delivered(const BMessage* m) { return m->WasDelivered(); }
 bool be_message_is_source_waiting(const BMessage* m) { return m->IsSourceWaiting(); }
 bool be_message_is_reply(const BMessage* m) { return m->IsReply(); }
 bool be_message_was_dropped(const BMessage* m) { return m->WasDropped(); }
+uid_t be_message_sender_uid(const BMessage* m) { return m->SenderUid(); }
 
 /*!	BMessage::Private::SendMessage(): to \a port of team \a portOwner (-1
 	if unknown), handler \a token. Replies go to \a replyTo; when that has
@@ -239,7 +240,7 @@ bool be_message_was_dropped(const BMessage* m) { return m->WasDropped(); }
 */
 status_t
 be_message_send(BMessage* m, port_id port, team_id portOwner, int32 token,
-	bigtime_t timeout, bool replyRequired, be_messenger replyTo)
+	bigtime_t timeout, bool replyRequired, be_target replyTo)
 {
 	BMessenger reply = make_messenger(replyTo);
 	return BMessage::Private(m).SendMessage(port, portOwner, token, timeout,
@@ -247,7 +248,7 @@ be_message_send(BMessage* m, port_id port, team_id portOwner, int32 token,
 }
 
 status_t
-be_message_send_reply(BMessage* m, BMessage* reply, be_messenger replyTo,
+be_message_send_reply(BMessage* m, BMessage* reply, be_target replyTo,
 	bigtime_t timeout)
 {
 	return m->SendReply(reply, make_messenger(replyTo), timeout);

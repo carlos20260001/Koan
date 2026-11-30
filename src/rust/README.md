@@ -23,9 +23,11 @@ what those share.
 | `be-build` | (none) | Build helper: compiles a crate's shim with libbe's flags and include path, links libbe when the crate's `link` feature is on. |
 | `be-region` | `Region.cpp` | `Region` owns a `BRegion`: include, exclude, intersect, offset, scale, rects, contains. |
 | `be-message` | `Message.cpp` | `Message` owns a `BMessage`: `AddData`/`FindData`/`ReplaceData`/`SetData`/`RemoveData`/`RemoveName`, the typed accessors, strings, nested messages, messengers, `GetInfo`/`CountNames`, flatten/unflatten, sending to a port and replying. |
+| `be-messenger` | `Messenger.cpp` | `Messenger` owns a `BMessenger`: a target by port/token/team or by signature (through the roster), `IsValid`, sending with or without waiting for the reply. |
+| `be-server` | `Server.cpp` | `Server` owns a `BServer` subclass whose `MessageReceived`/`ReadyToRun`/`QuitRequested` call a Rust `Hooks` implementation. Creating one registers its signature with the registrar, as `AppServer` does; `run()` runs the looper. Example: `desktop_server`, answering `AS_GET_DESKTOP` like `AppServer::MessageReceived()`. |
 | `be-link-sender` | `LinkSender.cpp` | `LinkSender`: messages, flushing, attachments (bytes, values, strings, regions, shapes, gradients, transforms), vref caps. |
 | `be-link-receiver` | `LinkReceiver.cpp` | `LinkReceiver`: next message, reply flag, reads of the same kinds, vref caps. |
-| `be-host` | (tests only) | libbe's own sources (the bound files and what they need) built over an in-memory fake kernel, standing in for libbe.so so the bindings can be tested on the build host. |
+| `be-host` | (tests only) | libbe's own sources (the bound files and what they need) built over an in-memory fake kernel whose port reads block and time out like the kernel's, standing in for libbe.so so the bindings can be tested on the build host. |
 
 ## Building and testing
 
@@ -62,15 +64,19 @@ build host, tests link `be-host` instead.
   those bytes zeroed.
 - `BMessage::Flatten()` is const but writes the header, so `Message` is
   `Send` but not `Sync`.
+- `handle_reply()` (the synchronous `SendMessage()`) calls
+  `VRefCache::AdoptCaps()` for every reply, with caps or without.
 - A message whose sender waits for a reply sends `B_NO_REPLY` when it is
   deleted unanswered.
 
 ## Not done yet
 
+- `be-server` has not run: `BApplication` needs the registrar, the launch
+  daemon and the storage kit, which be-host does not provide, so its shim
+  is only checked to compile against the real headers. Registration and the
+  `desktop_server` example need a target.
 - `BShape` and `BGradient` themselves: the link bindings pass their data,
   and the shims build or read the C++ objects.
-- `BMessenger`, `BLooper` and registration with the registrar, so that a
-  client's first `AS_GET_DESKTOP` reaches the server.
 - The drawing and font facade over AGG and FreeType, and the server itself.
 - Linking against libbe.so and running on a target with Nexus ports: so
   far everything runs on the build host, over be-host's fake kernel.

@@ -2,7 +2,8 @@
 //! crates on the build host.
 //!
 //! Linking this crate puts libbe's own LinkSender.cpp, LinkReceiver.cpp,
-//! Message.cpp and Region.cpp (and what they need) into the binary, where
+//! Message.cpp, Messenger.cpp and Region.cpp (and what they need) into the
+//! binary, where
 //! on a target libbe.so would be, over an in-memory kernel: ports and areas
 //! of one process that plays every team. Calls that libbe makes but these
 //! tests never reach abort with a message (harness/stubs.cpp).

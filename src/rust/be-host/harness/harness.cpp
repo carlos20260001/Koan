@@ -12,6 +12,8 @@
 
 #include <deque>
 #include <map>
+#include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <vector>
 
@@ -47,13 +49,43 @@ int32 sNextID = 100;
 const team_id kOwnTeam = 1;
 
 
+std::condition_variable sChanged;
+
+
+/*!	Waits, with sLock held in \a lock, until \a port has a message, as
+	the kernel's reads do: with B_TIMEOUT (B_RELATIVE_TIMEOUT) and a
+	timeout of 0 it does not wait, with a longer one it waits that long,
+	without the flag it waits as long as it takes.
+*/
 status_t
-empty_queue_status(uint32 flags, bigtime_t timeout)
+wait_for_message(std::unique_lock<std::mutex>& lock, port_id port,
+	uint32 flags, bigtime_t timeout, std::map<port_id, Port>::iterator* _it)
 {
-	// Nothing ever arrives later in a single-threaded test; never block.
-	if ((flags & B_TIMEOUT) != 0 && timeout > 0)
-		return B_TIMED_OUT;
-	return B_WOULD_BLOCK;
+	bool timed = (flags & B_TIMEOUT) != 0;
+	auto deadline = std::chrono::steady_clock::now()
+		+ std::chrono::microseconds(timed && timeout > 0
+			? std::min<bigtime_t>(timeout, 3600LL * 1000000) : 0);
+	while (true) {
+		auto it = sPorts.find(port);
+		if (it == sPorts.end())
+			return B_BAD_PORT_ID;
+		if (!it->second.queue.empty()) {
+			*_it = it;
+			return B_OK;
+		}
+		if (!timed)
+			sChanged.wait(lock);
+		else if (timeout <= 0)
+			return B_WOULD_BLOCK;
+		else if (sChanged.wait_until(lock, deadline)
+				== std::cv_status::timeout) {
+			it = sPorts.find(port);
+			if (it == sPorts.end())
+				return B_BAD_PORT_ID;
+			if (it->second.queue.empty())
+				return B_TIMED_OUT;
+		}
+	}
 }
 
 }	// namespace
@@ -75,7 +107,9 @@ status_t
 be_host_delete_port(port_id port)
 {
 	std::lock_guard<std::mutex> lock(sLock);
-	return sPorts.erase(port) == 1 ? B_OK : B_BAD_VALUE;
+	status_t status = sPorts.erase(port) == 1 ? B_OK : B_BAD_VALUE;
+	sChanged.notify_all();
+	return status;
 }
 
 
@@ -135,6 +169,7 @@ write_port_with_caps(port_id port, int32 code, const void* buffer,
 	if (capCount > 0)
 		message.caps.assign(caps, caps + capCount);
 	it->second.queue.push_back(message);
+	sChanged.notify_all();
 	return B_OK;
 }
 
@@ -161,12 +196,11 @@ read_port_with_caps_etc(port_id port, int32* code, void* buffer,
 	size_t* _size, port_cap_out* caps, size_t* _capCount, uint32 flags,
 	bigtime_t timeout, port_message_info* senderInfo)
 {
-	std::lock_guard<std::mutex> lock(sLock);
-	auto it = sPorts.find(port);
-	if (it == sPorts.end())
-		return B_BAD_PORT_ID;
-	if (it->second.queue.empty())
-		return empty_queue_status(flags, timeout);
+	std::unique_lock<std::mutex> lock(sLock);
+	std::map<port_id, Port>::iterator it;
+	status_t status = wait_for_message(lock, port, flags, timeout, &it);
+	if (status != B_OK)
+		return status;
 
 	Message& message = it->second.queue.front();
 	if (message.data.size() > *_size || message.caps.size() > *_capCount) {
@@ -229,12 +263,11 @@ read_port(port_id port, int32* code, void* buffer, size_t size)
 ssize_t
 port_buffer_size_etc(port_id port, uint32 flags, bigtime_t timeout)
 {
-	std::lock_guard<std::mutex> lock(sLock);
-	auto it = sPorts.find(port);
-	if (it == sPorts.end())
-		return B_BAD_PORT_ID;
-	if (it->second.queue.empty())
-		return empty_queue_status(flags, timeout);
+	std::unique_lock<std::mutex> lock(sLock);
+	std::map<port_id, Port>::iterator it;
+	status_t status = wait_for_message(lock, port, flags, timeout, &it);
+	if (status != B_OK)
+		return status;
 	return it->second.queue.front().data.size();
 }
 

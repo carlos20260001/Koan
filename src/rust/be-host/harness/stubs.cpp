@@ -99,66 +99,11 @@ bool BMessageQueue::IsNextMessage(const BMessage*) const { STUB(); }
 team_id BLooper::Team() const { STUB(); }
 
 
-// BMessenger: the members Message.cpp uses, as Messenger.cpp has them.
-
 BApplication* be_app = NULL;
 BMessenger be_app_messenger;
 
-BMessenger::BMessenger() : fPort(-1), fHandlerToken(B_NULL_TOKEN), fTeam(-1) {}
 
-BMessenger::BMessenger(const BMessenger& other)
-	: fPort(other.fPort), fHandlerToken(other.fHandlerToken), fTeam(other.fTeam)
-{
-}
-
-BMessenger::BMessenger(const BHandler*, const BLooper*, status_t*) { STUB(); }
-BMessenger::~BMessenger() {}
-
-BMessenger&
-BMessenger::operator=(const BMessenger& other)
-{
-	if (this != &other) {
-		fPort = other.fPort;
-		fHandlerToken = other.fHandlerToken;
-		fTeam = other.fTeam;
-	}
-	return *this;
-}
-
-bool
-BMessenger::IsValid() const
-{
-	port_info info;
-	return fPort >= 0 && get_port_info(fPort, &info) == B_OK;
-}
-
-void
-BMessenger::_SetTo(team_id team, port_id port, int32 token)
-{
-	fTeam = team;
-	fPort = port;
-	fHandlerToken = token;
-}
-
-status_t
-BMessenger::SendMessage(BMessage* message, BMessenger replyTo,
-	bigtime_t timeout) const
-{
-	if (message == NULL)
-		return B_BAD_VALUE;
-
-	return BMessage::Private(message).SendMessage(fPort, fTeam, fHandlerToken,
-		timeout, false, replyTo);
-}
-
-status_t
-BMessenger::SendMessage(BMessage*, BMessage*, bigtime_t, bigtime_t) const
-{
-	STUB();
-}
-
-
-// Formats and features not ported to be-message.
+// Message formats and features the bindings are not tested with.
 
 status_t
 BPrivate::MessageAdapter::Unflatten(uint32, BMessage*, const char*)
@@ -193,10 +138,12 @@ BPrivate::VRefCache::Release(vref_id, BPrivate::vref_ticket)
 }
 
 void
-BPrivate::VRefCache::AdoptCaps(const port_cap_out*, size_t,
+BPrivate::VRefCache::AdoptCaps(const port_cap_out*, size_t count,
 	BPrivate::vref_ticket*)
 {
-	STUB();
+	// Message.cpp's handle_reply() calls it for every reply, caps or not.
+	if (count > 0)
+		STUB();
 }
 
 // No vref device: Message.cpp then attaches no caps and acquires nothing,

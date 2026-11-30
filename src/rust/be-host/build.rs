@@ -1,4 +1,5 @@
-//! Builds libbe's LinkSender.cpp, LinkReceiver.cpp, Message.cpp and the
+//! Builds libbe's LinkSender.cpp, LinkReceiver.cpp, Message.cpp,
+//! Messenger.cpp and the
 //! sources they need (BRegion, BShape, BGradient, BMemoryIO, ...) over the
 //! fake kernel in harness/harness.cpp, so the binding crates can be tested
 //! on the build host: there, these sources take the place of libbe.so.
@@ -29,6 +30,7 @@ const SOURCES: &[&str] = &[
 	"src/kits/support/BlockCache.cpp",
 	"src/kits/interface/AffineTransform.cpp",
 	"src/kits/support/Flattenable.cpp",
+	"src/kits/app/Messenger.cpp",
 ];
 
 fn main() {
@@ -46,6 +48,8 @@ fn main() {
 		"harness/harness.cpp",
 		"harness/stubs.cpp",
 		"harness/message.cpp",
+		"harness/app_stubs.cpp",
+		"harness/globals.cpp",
 	] {
 		println!("cargo:rerun-if-changed={file}");
 		build.file(manifest.join(file));

@@ -1,0 +1,26 @@
+[package]
+name = "be-server"
+version = "0.1.0"
+description = "Bindings to BServer (src/kits/app/Server.cpp): a registered application whose messages Rust handles"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+# Link libbe (on a target). Without it the binary must provide libbe's
+# code some other way.
+link = ["be-message/link", "be-messenger/link", "libroot-sys/link"]
+
+[dependencies]
+be-message.workspace = true
+be-messenger.workspace = true
+be-proto.workspace = true
+be-status.workspace = true
+libroot-sys.workspace = true
+
+[build-dependencies]
+be-build.workspace = true
+
+[[example]]
+name = "desktop_server"
+required-features = ["link"]
