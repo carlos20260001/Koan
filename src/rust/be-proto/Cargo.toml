@@ -1,0 +1,10 @@
+[package]
+name = "be-proto"
+version = "0.1.0"
+description = "app_server protocol: AS_* opcodes, link framing constants and protocol structs"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[build-dependencies]
+bindgen.workspace = true

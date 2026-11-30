@@ -4,6 +4,14 @@ if(NOT BUILDTOOLS_MODE STREQUAL "1")
 # host test by default when tests are on).
 option(VOS_BUILD_TESTS "Build the tests in a non-Debug build too" OFF)
 
+# The Rust crates of the app_server port (src/rust): libroot and protocol
+# bindings and the link protocol. Off by default: they need cargo and
+# libclang, which the build container does not provide yet.
+option(VOS_BUILD_RUST "Build and test the Rust crates in src/rust" OFF)
+if(VOS_BUILD_RUST)
+	add_subdirectory(rust)
+endif()
+
 add_subdirectory(system)
 add_subdirectory(tools)
 

@@ -1,0 +1,26 @@
+# Rust crates for the app_server port.
+#
+# libroot-sys     raw bindings to <OS.h> (ports, areas, semaphores, threads)
+# be-proto        the AS_* opcodes and the structs of ServerProtocolStructs.h
+# be-link         the LinkSender/LinkReceiver wire protocol in Rust
+# be-link-compat  tests only: the C++ LinkSender/LinkReceiver built over an
+#                 in-memory port, so be-link is checked byte for byte against
+#                 what libbe sends and expects
+[workspace]
+resolver = "2"
+members = ["libroot-sys", "be-proto", "be-link", "be-link-compat"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+rust-version = "1.80"
+
+[workspace.dependencies]
+bindgen = "0.72"
+cc = "1"
+libroot-sys = { path = "libroot-sys" }
+be-proto = { path = "be-proto" }
+be-link = { path = "be-link" }
+
+[profile.release]
+debug = 1

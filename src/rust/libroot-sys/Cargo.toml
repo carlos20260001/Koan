@@ -1,0 +1,16 @@
+[package]
+name = "libroot-sys"
+version = "0.1.0"
+description = "Raw bindings to <OS.h>"
+links = "root"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+# Link against libroot.so. Off for host-side tests, which never call into
+# the kernel and have no libroot to link; on for app_server itself.
+link = []
+
+[build-dependencies]
+bindgen.workspace = true

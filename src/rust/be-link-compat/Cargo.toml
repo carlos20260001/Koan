@@ -1,0 +1,16 @@
+[package]
+name = "be-link-compat"
+version = "0.1.0"
+description = "Tests be-link byte for byte against libbe's C++ LinkSender and LinkReceiver"
+publish = false
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+be-link = { workspace = true, features = ["os"] }
+be-proto.workspace = true
+libroot-sys.workspace = true
+
+[build-dependencies]
+cc.workspace = true
