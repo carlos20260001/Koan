@@ -11,10 +11,6 @@ rust-version.workspace = true
 libroot-sys.workspace = true
 
 [dev-dependencies]
-as-app-font-manager.workspace = true
-as-bitmap-drawing-engine.workspace = true
-as-drawing-engine.workspace = true
-as-server-font.workspace = true
 be-link-receiver.workspace = true
 be-link-sender.workspace = true
 be-message.workspace = true

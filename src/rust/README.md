@@ -29,6 +29,7 @@ what those share.
 | `be-server` | `Server.cpp` | `Server` owns a `BServer` subclass whose `MessageReceived`/`ReadyToRun`/`QuitRequested` call a Rust `Hooks` implementation. Creating one registers its signature with the registrar, as `AppServer` does; `run()` runs the looper. Example: `desktop_server`, answering `AS_GET_DESKTOP` like `AppServer::MessageReceived()`. |
 | `as-cxx` | app_server's drawing and font layers | Compiles them as app_server's build does (its source list, include order and `-iquote` directories), with AGG and the libshared pieces they use, into a static library the `as-*` crates link. Windows, views, desktops and applications stay out: they are what the Rust server reimplements. FreeType is the system's. |
 | `as-app-font-manager` | `font/AppFontManager.cpp` | Fonts loaded from a file or memory; sets up FreeType as app_server's startup does. |
+| `as-global-font-manager` | `font/GlobalFontManager.cpp` | `gFontManager`, the system fonts: `start()`/`stop()` do what `AppServer`'s constructor and destructor do (create it, install it, run its looper, which scans and watches the font directories); default plain/bold/fixed fonts, fonts by family and style, the family list, recent font mappings. Must run before any drawing engine: `Painter` starts with its default font. |
 | `as-server-font` | `ServerFont.cpp` | A font at a size: string widths, heights, escapements, bounding box, face, family and style names. |
 | `as-drawing-engine` | `drawing/DrawingEngine.cpp` | Locking, clipping, colors, pen, stroke and drawing modes, patterns, transforms; rects, regions, lines, ellipses, arcs, round rects, Béziers, polygons, triangles, shapes, gradients; strings and their widths; copying regions. |
 | `as-bitmap-drawing-engine` | `drawing/BitmapDrawingEngine.cpp` | A `DrawingEngine` drawing into its own bitmap (off screen), and its pixels exported. |
@@ -52,10 +53,17 @@ Needs cargo, a C++ compiler and libclang (bindgen reads the tree's
 headers). The build container has neither cargo nor libclang yet, so
 `VOS_BUILD_RUST` is off by default.
 
-On a target, enable the binding crates' `link` feature (and
-libroot-sys's) so the binary links libbe.so and libroot.so;
-`VOS_LIBBE_DIR` and `VOS_LIBROOT_DIR` point the linker at them. On the
-build host, tests link `be-host` instead.
+On a target, enable the binding crates' `link` feature (it enables their
+dependencies' and libroot-sys's too) so the binary links libbe.so and
+libroot.so; `VOS_LIBBE_DIR` and `VOS_LIBROOT_DIR` point the linker at them.
+On the build host, tests link `be-host` instead.
+
+Tests that need more than be-host provides live in their crates and are
+compiled only with `link`, to run on a target:
+
+```bash
+cargo test -p as-bitmap-drawing-engine -p as-global-font-manager --features as-bitmap-drawing-engine/link,as-global-font-manager/link
+```
 
 ## libbe behaviour worth knowing
 
@@ -78,13 +86,12 @@ build host, tests link `be-host` instead.
 
 ## Not done yet
 
-- The drawing tests (be-host/tests/drawing.rs) link on the build host but
-  are ignored there: a `DrawingEngine`'s `Painter` starts with the default
-  font of `gFontManager`, the `GlobalFontManager` app_server creates at
-  startup, a `BLooper` that scans the system font directories (threads,
-  the storage kit, node monitoring). Neither it nor a binding for it
-  (`GlobalFontManager.cpp`) exists yet; on a target, the Rust server must
-  create it as `AppServer` does before any drawing engine.
+- The drawing and font-manager tests have not run: they need
+  `gFontManager`, a `BLooper` that scans the system font directories
+  through the storage kit and node monitoring, which be-host does not
+  provide (bringing those up on the build host means libbe's storage and
+  looper sources over libroot2's Linux `fs/` layer, and threads in the
+  fake kernel). They are type-checked; running them needs a target.
 - `be-server` has not run: `BApplication` needs the registrar, the launch
   daemon and the storage kit, which be-host does not provide, so its shim
   is only checked to compile against the real headers. Registration and the

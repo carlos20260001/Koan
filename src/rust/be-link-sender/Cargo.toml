@@ -9,7 +9,7 @@ rust-version.workspace = true
 [features]
 # Link libbe (on a target). Without it the binary must provide libbe's
 # code some other way, as be-host does for tests on the build host.
-link = []
+link = ["be-region/link", "libroot-sys/link"]
 
 [dependencies]
 be-proto.workspace = true

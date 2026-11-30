@@ -2,18 +2,22 @@
 //! as-app-font-manager: app_server's own drawing and font code through the
 //! bindings, drawing into a bitmap.
 //!
-//! Ignored on the build host: a DrawingEngine's Painter starts with the
-//! default font of gFontManager, the GlobalFontManager app_server creates
-//! at startup, which is a BLooper scanning the system font directories
-//! (threads, the storage kit, node monitoring) that be-host does not
-//! provide. They link here, so the bindings and app_server's code are
-//! known to fit together; run them where libbe and the font manager are
-//! real (`cargo test -- --ignored`).
+//! A DrawingEngine's Painter starts with the default font of gFontManager,
+//! so every test starts it first (as-global-font-manager), as app_server
+//! does.
+//!
+//! Target only: GlobalFontManager is a BLooper scanning the system font
+//! directories (threads, the storage kit, node monitoring), which the
+//! build host's stand-in (be-host) does not provide. Built with the `link`
+//! feature, against the real libbe and libroot:
+//!
+//!     cargo test -p as-bitmap-drawing-engine --features link
+
+#![cfg(feature = "link")]
 
 use as_app_font_manager::AppFontManager;
 use as_bitmap_drawing_engine::{BitmapDrawingEngine, B_RGBA32};
 use as_server_font::ServerFont;
-use be_host as _;
 use be_region::Region;
 use be_wire::{clipping_rect, rgb_color, BPoint, BRect, Gradient, GradientKind};
 use std::sync::Arc;
@@ -42,8 +46,8 @@ fn bgra(c: rgb_color) -> [u8; 4] {
 }
 
 #[test]
-#[ignore = "needs gFontManager (GlobalFontManager), not on the build host"]
 fn shapes_land_on_the_pixels() {
+	as_global_font_manager::start().unwrap();
 	let mut bitmap = BitmapDrawingEngine::new(B_RGBA32).unwrap();
 	bitmap.set_size(64, 48).unwrap();
 	{
@@ -83,8 +87,8 @@ fn shapes_land_on_the_pixels() {
 }
 
 #[test]
-#[ignore = "needs gFontManager (GlobalFontManager), not on the build host"]
 fn clipping_and_gradients() {
+	as_global_font_manager::start().unwrap();
 	let mut bitmap = BitmapDrawingEngine::new(B_RGBA32).unwrap();
 	bitmap.set_size(40, 40).unwrap();
 	{
@@ -136,12 +140,12 @@ fn test_font() -> Option<String> {
 }
 
 #[test]
-#[ignore = "needs gFontManager and the storage kit, not on the build host"]
 fn text_is_measured_and_drawn() {
 	let Some(path) = test_font() else {
 		eprintln!("no test font; set VOS_TEST_FONT");
 		return;
 	};
+	as_global_font_manager::start().unwrap();
 	let manager = Arc::new(AppFontManager::new().unwrap());
 	// From memory: loading from a file needs the storage kit, which
 	// be-host does not provide.

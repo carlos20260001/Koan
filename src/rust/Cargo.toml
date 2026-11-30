@@ -19,6 +19,7 @@
 # be-link-receiver  binds LinkReceiver.cpp
 # as-cxx            app_server's own C++ sources and AGG, compiled to link
 # as-app-font-manager       binds font/AppFontManager.cpp
+# as-global-font-manager    binds font/GlobalFontManager.cpp (gFontManager)
 # as-server-font            binds ServerFont.cpp
 # as-drawing-engine         binds drawing/DrawingEngine.cpp
 # as-bitmap-drawing-engine  binds drawing/BitmapDrawingEngine.cpp
@@ -42,6 +43,7 @@ members = [
 	"be-host",
 	"as-cxx",
 	"as-app-font-manager",
+	"as-global-font-manager",
 	"as-server-font",
 	"as-drawing-engine",
 	"as-bitmap-drawing-engine",
@@ -68,6 +70,7 @@ be-messenger = { path = "be-messenger" }
 be-server = { path = "be-server" }
 as-cxx = { path = "as-cxx" }
 as-app-font-manager = { path = "as-app-font-manager" }
+as-global-font-manager = { path = "as-global-font-manager" }
 as-server-font = { path = "as-server-font" }
 as-drawing-engine = { path = "as-drawing-engine" }
 as-bitmap-drawing-engine = { path = "as-bitmap-drawing-engine" }

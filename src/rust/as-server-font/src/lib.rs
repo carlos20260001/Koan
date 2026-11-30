@@ -7,6 +7,7 @@ use be_status::{check, Error, Result};
 use be_wire::{BPoint, BRect};
 use core::ffi::{c_char, c_void, CStr};
 use libroot_sys::status_t;
+use std::any::Any;
 use std::sync::Arc;
 
 type Raw = *mut c_void;
@@ -48,10 +49,13 @@ extern "C" {
 	) -> status_t;
 }
 
+/// What a font's style belongs to, kept alive as long as the font.
+type Keep = Option<Arc<dyn Any + Send + Sync>>;
+
 /// An owned `ServerFont`. It keeps its font manager alive.
 pub struct ServerFont {
 	raw: Raw,
-	_manager: Arc<AppFontManager>,
+	keep: Keep,
 }
 
 // SAFETY: a ServerFont is a style reference and settings; its style locks
@@ -62,14 +66,42 @@ impl ServerFont {
 	/// `ServerFont(style, size)` for the font `id` of `manager`.
 	pub fn new(manager: &Arc<AppFontManager>, id: FontId, size: f32) -> Result<Self> {
 		let style = manager.style_raw(id).ok_or(Error::NAME_NOT_FOUND)?;
+		// SAFETY: the style belongs to the manager, kept alive with the font.
+		unsafe { Self::from_style_raw(style, size, Some(manager.clone())) }
+	}
+
+	/// `ServerFont(style, size)` for a `FontStyle*` from a font manager.
+	///
+	/// # Safety
+	/// `style` is a valid `FontStyle*` of a manager that `keep` keeps alive
+	/// (or that lives for the rest of the process, with `None`).
+	pub unsafe fn from_style_raw(style: *mut c_void, size: f32, keep: Keep) -> Result<Self> {
 		let raw = unsafe { as_server_font_new(style, size) };
 		if raw.is_null() {
 			return Err(Error::NO_MEMORY);
 		}
-		Ok(ServerFont {
-			raw,
-			_manager: manager.clone(),
-		})
+		Ok(ServerFont { raw, keep })
+	}
+
+	/// Takes ownership of a new `ServerFont*` from a font manager that
+	/// lives for the rest of the process (the global one).
+	///
+	/// # Safety
+	/// `raw` is a valid `ServerFont*` nobody else deletes.
+	pub unsafe fn from_owned_raw(raw: *mut c_void) -> Self {
+		assert!(!raw.is_null());
+		ServerFont { raw, keep: None }
+	}
+
+	/// A copy of a `ServerFont` app_server owns.
+	///
+	/// # Safety
+	/// `font` is a valid `ServerFont*` whose manager lives for the rest of
+	/// the process (the global font manager's fonts).
+	pub unsafe fn copy_of_raw(font: *mut c_void) -> Self {
+		let raw = unsafe { as_server_font_clone(font) };
+		assert!(!raw.is_null(), "out of memory");
+		ServerFont { raw, keep: None }
 	}
 
 	/// The `ServerFont*` for passing to other app_server bindings.
@@ -170,7 +202,7 @@ impl Clone for ServerFont {
 		assert!(!raw.is_null(), "out of memory");
 		ServerFont {
 			raw,
-			_manager: self._manager.clone(),
+			keep: self.keep.clone(),
 		}
 	}
 }

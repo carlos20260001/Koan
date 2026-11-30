@@ -9,13 +9,20 @@ rust-version.workspace = true
 [features]
 # Link libbe (on a target). Without it the binary must provide libbe's
 # code some other way, as be-host does for tests on the build host.
-link = []
+link = ["as-drawing-engine/link", "libroot-sys/link"]
 
 [dependencies]
 as-cxx.workspace = true
 as-drawing-engine.workspace = true
 be-status.workspace = true
 libroot-sys.workspace = true
+
+[dev-dependencies]
+as-app-font-manager.workspace = true
+as-global-font-manager.workspace = true
+as-server-font.workspace = true
+be-region.workspace = true
+be-wire.workspace = true
 
 [build-dependencies]
 be-build.workspace = true
