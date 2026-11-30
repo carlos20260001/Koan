@@ -1,8 +1,10 @@
 # Rust bindings for an app_server in Rust
 
-Bindings to libroot and libbe, so that an app_server written in Rust talks
-to clients exactly as the C++ one does: the messaging code on both sides is
-libbe's own.
+Bindings to libroot, libbe and app_server's own drawing and font code, so
+that an app_server written in Rust talks to clients exactly as the C++ one
+does (the messaging code on both sides is libbe's own) and draws exactly as
+it does (Painter, AGG and FreeType, through app_server's DrawingEngine and
+ServerFont).
 
 - **libroot** has a C API, so `libroot-sys` is generated from `OS.h` with
   bindgen.
@@ -25,9 +27,14 @@ what those share.
 | `be-message` | `Message.cpp` | `Message` owns a `BMessage`: `AddData`/`FindData`/`ReplaceData`/`SetData`/`RemoveData`/`RemoveName`, the typed accessors, strings, nested messages, messengers, `GetInfo`/`CountNames`, flatten/unflatten, sending to a port and replying. |
 | `be-messenger` | `Messenger.cpp` | `Messenger` owns a `BMessenger`: a target by port/token/team or by signature (through the roster), `IsValid`, sending with or without waiting for the reply. |
 | `be-server` | `Server.cpp` | `Server` owns a `BServer` subclass whose `MessageReceived`/`ReadyToRun`/`QuitRequested` call a Rust `Hooks` implementation. Creating one registers its signature with the registrar, as `AppServer` does; `run()` runs the looper. Example: `desktop_server`, answering `AS_GET_DESKTOP` like `AppServer::MessageReceived()`. |
+| `as-cxx` | app_server's drawing and font layers | Compiles them as app_server's build does (its source list, include order and `-iquote` directories), with AGG and the libshared pieces they use, into a static library the `as-*` crates link. Windows, views, desktops and applications stay out: they are what the Rust server reimplements. FreeType is the system's. |
+| `as-app-font-manager` | `font/AppFontManager.cpp` | Fonts loaded from a file or memory; sets up FreeType as app_server's startup does. |
+| `as-server-font` | `ServerFont.cpp` | A font at a size: string widths, heights, escapements, bounding box, face, family and style names. |
+| `as-drawing-engine` | `drawing/DrawingEngine.cpp` | Locking, clipping, colors, pen, stroke and drawing modes, patterns, transforms; rects, regions, lines, ellipses, arcs, round rects, Béziers, polygons, triangles, shapes, gradients; strings and their widths; copying regions. |
+| `as-bitmap-drawing-engine` | `drawing/BitmapDrawingEngine.cpp` | A `DrawingEngine` drawing into its own bitmap (off screen), and its pixels exported. |
 | `be-link-sender` | `LinkSender.cpp` | `LinkSender`: messages, flushing, attachments (bytes, values, strings, regions, shapes, gradients, transforms), vref caps. |
 | `be-link-receiver` | `LinkReceiver.cpp` | `LinkReceiver`: next message, reply flag, reads of the same kinds, vref caps. |
-| `be-host` | (tests only) | libbe's own sources (the bound files and what they need) built over an in-memory fake kernel whose port reads block and time out like the kernel's, standing in for libbe.so so the bindings can be tested on the build host. |
+| `be-host` | (tests only) | libbe's own sources (the bound files and what they need) built over an in-memory fake kernel (ports whose reads block and time out like the kernel's, areas, semaphores, libroot's user mutex), standing in for libbe.so and libroot.so so the bindings can be tested on the build host. What libbe or the storage kit would do that the tests never reach aborts with a message. |
 
 ## Building and testing
 
@@ -71,12 +78,24 @@ build host, tests link `be-host` instead.
 
 ## Not done yet
 
+- The drawing tests (be-host/tests/drawing.rs) link on the build host but
+  are ignored there: a `DrawingEngine`'s `Painter` starts with the default
+  font of `gFontManager`, the `GlobalFontManager` app_server creates at
+  startup, a `BLooper` that scans the system font directories (threads,
+  the storage kit, node monitoring). Neither it nor a binding for it
+  (`GlobalFontManager.cpp`) exists yet; on a target, the Rust server must
+  create it as `AppServer` does before any drawing engine.
 - `be-server` has not run: `BApplication` needs the registrar, the launch
   daemon and the storage kit, which be-host does not provide, so its shim
   is only checked to compile against the real headers. Registration and the
   `desktop_server` example need a target.
-- `BShape` and `BGradient` themselves: the link bindings pass their data,
-  and the shims build or read the C++ objects.
-- The drawing and font facade over AGG and FreeType, and the server itself.
+- The screen's drawing engine and hardware interfaces (DRM/KMS, fbdev),
+  `ServerBitmap`/`DrawBitmap`, and `BShape`/`BGradient` themselves (the
+  link and drawing bindings pass their data; the shims build the C++
+  objects).
+- FreeType could later give way to skrifa (Rust): that means rewriting
+  app_server's FreeType users (FontEngine, FontCacheEntry, FontStyle,
+  the font managers, ColorGlyphRenderer, OpenTypeLigatures, AGG's font
+  adapter) on it, compared glyph by glyph against FreeType's output.
 - Linking against libbe.so and running on a target with Nexus ports: so
   far everything runs on the build host, over be-host's fake kernel.

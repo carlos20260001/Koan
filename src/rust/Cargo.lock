@@ -12,6 +12,57 @@ dependencies = [
 ]
 
 [[package]]
+name = "as-app-font-manager"
+version = "0.1.0"
+dependencies = [
+ "as-cxx",
+ "be-build",
+ "be-status",
+ "libroot-sys",
+]
+
+[[package]]
+name = "as-bitmap-drawing-engine"
+version = "0.1.0"
+dependencies = [
+ "as-cxx",
+ "as-drawing-engine",
+ "be-build",
+ "be-status",
+ "libroot-sys",
+]
+
+[[package]]
+name = "as-cxx"
+version = "0.1.0"
+dependencies = [
+ "be-build",
+]
+
+[[package]]
+name = "as-drawing-engine"
+version = "0.1.0"
+dependencies = [
+ "as-cxx",
+ "as-server-font",
+ "be-build",
+ "be-region",
+ "be-wire",
+]
+
+[[package]]
+name = "as-server-font"
+version = "0.1.0"
+dependencies = [
+ "as-app-font-manager",
+ "as-cxx",
+ "be-build",
+ "be-status",
+ "be-wire",
+ "libroot-sys",
+]
+
+[[package]]
 name = "be-build"
 version = "0.1.0"
 dependencies = [
@@ -22,6 +73,10 @@ dependencies = [
 name = "be-host"
 version = "0.1.0"
 dependencies = [
+ "as-app-font-manager",
+ "as-bitmap-drawing-engine",
+ "as-drawing-engine",
+ "as-server-font",
  "be-build",
  "be-link-receiver",
  "be-link-sender",

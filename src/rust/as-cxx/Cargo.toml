@@ -1,0 +1,10 @@
+[package]
+name = "as-cxx"
+version = "0.1.0"
+description = "app_server's drawing and font C++ code and AGG, compiled for the Rust bindings to link"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[build-dependencies]
+be-build.workspace = true

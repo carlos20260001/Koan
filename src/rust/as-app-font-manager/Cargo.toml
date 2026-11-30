@@ -1,0 +1,20 @@
+[package]
+name = "as-app-font-manager"
+version = "0.1.0"
+description = "Bindings to app_server's AppFontManager (src/servers/app/font/AppFontManager.cpp)"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+# Link libbe (on a target). Without it the binary must provide libbe's
+# code some other way, as be-host does for tests on the build host.
+link = []
+
+[dependencies]
+as-cxx.workspace = true
+be-status.workspace = true
+libroot-sys.workspace = true
+
+[build-dependencies]
+be-build.workspace = true
