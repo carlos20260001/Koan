@@ -319,6 +319,7 @@ private:
 	friend class BWindowStack;
 
 	friend void _set_menu_sem_(BWindow* w, sem_id sem);
+	friend status_t _set_window_team_(BWindow* window, team_id team);
 	friend status_t _safe_get_server_token_(const BLooper*, int32*);
 
 								BWindow(BRect frame, int32 bitmapToken);

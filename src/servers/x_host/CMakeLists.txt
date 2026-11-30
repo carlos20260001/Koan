@@ -76,6 +76,7 @@ install(PROGRAMS "${_ys_bin}"
 Server(
 	x_host
 	SOURCES
+		XClients.cpp
 		XHost.cpp
 		XWindow.cpp
 
@@ -87,3 +88,4 @@ Server(
 add_dependencies(x_host yserver)
 
 message(STATUS "X server (yserver): ON (${_ys_profile})")
+UsePrivateHeaders(x_host app interface)

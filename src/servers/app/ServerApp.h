@@ -61,7 +61,8 @@ public:
 		\return true if active, false if not.
 	*/
 			bool				IsActive() const { return fIsActive; }
-			void				Activate(bool value);
+			void				Activate(bool value,
+									team_id presentedTeam = -1);
 
 			void				SendMessageToClient(BMessage* message) const;
 

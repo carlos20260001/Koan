@@ -12,6 +12,8 @@
 #include <OS.h>
 
 #include <map>
+
+#include "XClients.h"
 #include <string>
 #include <sys/types.h>
 
@@ -50,6 +52,8 @@ public:
 	virtual	bool				QuitRequested();
 
 			HostConnection*		Connection() { return fConnection; }
+			// asks the windows of an X client to close (Quit in Deskbar)
+			void				CloseClientWindows(team_id team);
 			const BCursor*		Cursor() const { return fCursor; }
 
 			uint64				NextSerial();
@@ -88,6 +92,7 @@ private:
 			std::map<uint64, XWindow*> fWindows;
 
 			BCursor*			fCursor;
+			XClients			fClients;
 			uint64				fSerial;
 };
 

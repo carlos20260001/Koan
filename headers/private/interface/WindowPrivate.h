@@ -40,4 +40,10 @@ const uint32 kWindowScreenFlag = 0x10000;
 const uint32 kAcceptKeyboardFocusFlag = 0x40000;
 	// Accept keyboard input even if B_AVOID_FOCUS is set
 
+// Presents the window as \a team's (window lists, activation, the active
+// application): for a window host whose windows belong to other programs,
+// like x_host's X clients.
+status_t _set_window_team_(BWindow* window, team_id team);
+
+
 #endif // _WINDOW_PRIVATE_H

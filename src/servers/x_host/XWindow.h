@@ -28,6 +28,9 @@ public:
 
 			uint64				Id() const { return fId; }
 			bool				IsPopup() const { return fPopup; }
+			// the X client's team the window is presented as, or -1
+			team_id				ClientTeam() const { return fClientTeam; }
+			void				SetClientTeam(team_id team);
 			// Moved from where X put it to a free spot on screen: yserver
 			// must hear the new position.
 			bool				WasPlaced() const { return fPlaced; }
@@ -76,6 +79,7 @@ private:
 			bool				fShown;
 			bool				fPlaced;
 			bool				fPopup;
+			team_id				fClientTeam;
 
 			uint64				fGeneration;
 			uint8*				fMap;

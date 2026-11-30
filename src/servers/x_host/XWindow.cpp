@@ -6,6 +6,8 @@
 
 #include "XWindow.h"
 
+#include <WindowPrivate.h>
+
 #include <Message.h>
 #include <Screen.h>
 
@@ -205,6 +207,7 @@ XWindow::XWindow(XHost* host, const server_mapped& info, const char* title)
 	fShown(false),
 	fPlaced(false),
 	fPopup(info.kind == HOST_WINDOW_POPUP),
+	fClientTeam(-1),
 	fGeneration(0),
 	fMap(NULL),
 	fMapSize(0),
@@ -535,6 +538,18 @@ XWindow::FrameResized(float width, float height)
 	if (width == fApplied.Width() && height == fApplied.Height())
 		return;
 	_SendConfigure(HOST_RESIZED);
+}
+
+
+void
+XWindow::SetClientTeam(team_id team)
+{
+	if (team <= 0 || team == fClientTeam)
+		return;
+	// window lists, activation and the active application follow the X
+	// client, not x_host
+	if (_set_window_team_(this, team) == B_OK)
+		fClientTeam = team;
 }
 
 

@@ -598,6 +598,7 @@ DesktopEntryManager::_ApplyEntry(const BMessage& entry)
 void
 DesktopEntryManager::_Watch(const BMessage& result)
 {
+	std::vector<node_ref> previous(fWatched);
 	stop_watching(this);
 	fWatched.clear();
 
@@ -610,6 +611,18 @@ DesktopEntryManager::_Watch(const BMessage& result)
 			continue;
 		if (watch_node(&nodeRef, B_WATCH_DIRECTORY, this) == B_OK)
 			fWatched.push_back(nodeRef);
+	}
+
+	// A directory watched from now on (one that appeared): entries made
+	// between the scan and the watch would be missed, so it is read again.
+	for (size_t i = 0; i < fWatched.size(); i++) {
+		bool known = false;
+		for (size_t j = 0; j < previous.size() && !known; j++)
+			known = previous[j] == fWatched[i];
+		if (!known && !previous.empty()) {
+			_ScheduleScan(kRescanDelay);
+			break;
+		}
 	}
 
 	// A directory that does not exist yet ($XDG_DATA_HOME/applications,

@@ -22,6 +22,8 @@
 
 
 #include "Desktop.h"
+
+#include <RosterPrivate.h>
 #include "PowerManager.h"
 
 #include <algorithm>
@@ -3115,10 +3117,13 @@ Desktop::SetFocusWindow(Window* nextFocus)
 
 	team_id oldActiveApp = -1;
 	team_id newActiveApp = -1;
+	team_id oldPresentedTeam = -1;
+	team_id newPresentedTeam = -1;
 
 	if (fFocus != NULL) {
 		fFocus->SetFocus(false);
 		oldActiveApp = fFocus->ServerWindow()->App()->ClientTeam();
+		oldPresentedTeam = fFocus->ServerWindow()->PresentedTeam();
 	}
 
 	fFocus = nextFocus;
@@ -3126,6 +3131,7 @@ Desktop::SetFocusWindow(Window* nextFocus)
 	if (fFocus != NULL) {
 		fFocus->SetFocus(true);
 		newActiveApp = fFocus->ServerWindow()->App()->ClientTeam();
+		newPresentedTeam = fFocus->ServerWindow()->PresentedTeam();
 
 		// move current focus to the end of the focus list
 		fFocusList.RemoveWindow(fFocus);
@@ -3140,8 +3146,16 @@ Desktop::SetFocusWindow(Window* nextFocus)
 	UnlockAllWindows();
 
 	// change the "active" app if appropriate
-	if (oldActiveApp == newActiveApp)
+	if (oldActiveApp == newActiveApp) {
+		// A window host (x_host) presents its windows as its clients'
+		// teams: focus moving between two clients' windows stays in one
+		// app, but the active application changes.
+		if (newActiveApp != -1 && newPresentedTeam != oldPresentedTeam) {
+			BRoster::Private roster;
+			roster.UpdateActiveApp(newPresentedTeam);
+		}
 		return;
+	}
 
 	BAutolock locker(fApplicationsLock);
 
@@ -3151,7 +3165,7 @@ Desktop::SetFocusWindow(Window* nextFocus)
 		if (oldActiveApp != -1 && app->ClientTeam() == oldActiveApp)
 			app->Activate(false);
 		else if (newActiveApp != -1 && app->ClientTeam() == newActiveApp)
-			app->Activate(true);
+			app->Activate(true, newPresentedTeam);
 	}
 }
 

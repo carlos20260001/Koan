@@ -45,6 +45,7 @@ All rights reserved.
 #include <strings.h>
 #include <unistd.h>
 
+#include <DesktopEntry.h>
 #include <Alert.h>
 #include <AppFileInfo.h>
 #include <Autolock.h>
@@ -981,7 +982,14 @@ TBarApp::AddTeam(team_id team, uint32 flags, const char* sig, entry_ref* ref)
 	}
 
 	BString name;
-	if (!gLocalizedNamePreferred
+	DesktopEntry desktopEntry;
+	if (DesktopEntry::IsDesktopEntryFile(*ref)
+		&& desktopEntry.SetTo(*ref) == B_OK
+		&& !desktopEntry.Name().IsEmpty()) {
+		// a freedesktop.org application (x_host's X clients, programs
+		// launched from their entries): its Name=, not the file's
+		name = desktopEntry.Name();
+	} else if (!gLocalizedNamePreferred
 		|| BLocaleRoster::Default()->GetLocalizedFileName(name, *ref)
 			!= B_OK) {
 		name = ref->name;

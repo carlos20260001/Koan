@@ -197,6 +197,23 @@ _set_menu_sem_(BWindow* window, sem_id sem)
 }
 
 
+status_t
+_set_window_team_(BWindow* window, team_id team)
+{
+	if (window == NULL || team <= 0)
+		return B_BAD_VALUE;
+	if (!window->Lock())
+		return B_ERROR;
+
+	window->fLink->StartMessage(AS_SET_WINDOW_TEAM);
+	window->fLink->Attach<team_id>(team);
+	status_t status = window->fLink->Flush();
+
+	window->Unlock();
+	return status;
+}
+
+
 // Deskbar switcher chord (Ctrl+`): Haiku legacy keycode, not raw evdev
 // KEY_GRAVE (41).
 static const int32 kBacktickKey = 0x11;

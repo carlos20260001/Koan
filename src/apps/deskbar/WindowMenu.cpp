@@ -39,6 +39,8 @@ All rights reserved.
 #include <stdlib.h>
 
 #include <Catalog.h>
+#include <DesktopEntry.h>
+#include <Roster.h>
 #include <Locale.h>
 #include <Window.h>
 
@@ -55,6 +57,65 @@ All rights reserved.
 
 #undef B_TRANSLATION_CONTEXT
 #define B_TRANSLATION_CONTEXT "WindowMenu"
+
+
+namespace {
+
+/*!	A freedesktop.org desktop entry's [Desktop Action] (as "New window"),
+	in the menu of a running application launched from or matched to that
+	entry: BRoster runs the action's Exec line.
+*/
+class DesktopActionMenuItem : public BMenuItem {
+public:
+	DesktopActionMenuItem(const char* label, const entry_ref& ref,
+		const char* action)
+		:
+		BMenuItem(label, NULL),
+		fRef(ref),
+		fAction(action)
+	{
+	}
+
+	virtual status_t Invoke(BMessage* message = NULL)
+	{
+		BMessage actionMessage(DesktopEntry::kLaunchActionMessage);
+		actionMessage.AddString("action", fAction);
+		status_t error = be_roster->Launch(&fRef, &actionMessage);
+		return error == B_ALREADY_RUNNING ? B_OK : error;
+	}
+
+private:
+	entry_ref	fRef;
+	BString		fAction;
+};
+
+
+void
+add_desktop_actions(BMenu* menu, team_id team)
+{
+	app_info info;
+	if (be_roster->GetRunningAppInfo(team, &info) != B_OK
+		|| !DesktopEntry::IsDesktopEntryFile(info.ref)) {
+		return;
+	}
+	DesktopEntry entry;
+	if (entry.SetTo(info.ref) != B_OK || !entry.IsApplication())
+		return;
+	BStringList actions = entry.Actions();
+	if (actions.IsEmpty())
+		return;
+
+	menu->AddSeparatorItem();
+	for (int32 i = 0; i < actions.CountStrings(); i++) {
+		const BString& action = actions.StringAt(i);
+		BString label = entry.ActionName(action.String());
+		menu->AddItem(new DesktopActionMenuItem(
+			label.IsEmpty() ? action.String() : label.String(), info.ref,
+			action.String()));
+	}
+}
+
+}	// namespace
 
 
 //	#pragma mark - TWindowMenu
@@ -230,6 +291,9 @@ TWindowMenu::AttachedToWindow()
 			AddItem(close);
 		}
 	}
+
+	if (!dragging && fTeam->CountItems() > 0)
+		add_desktop_actions(this, (addr_t)fTeam->ItemAt(0));
 
 	BMenu::AttachedToWindow();
 }

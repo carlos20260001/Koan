@@ -275,7 +275,7 @@ ServerApp::Quit(sem_id shutdownSemaphore)
 	specified by the application
 */
 void
-ServerApp::Activate(bool value)
+ServerApp::Activate(bool value, team_id presentedTeam)
 {
 	if (fIsActive == value)
 		return;
@@ -283,9 +283,11 @@ ServerApp::Activate(bool value)
 	fIsActive = value;
 
 	if (fIsActive) {
-		// notify registrar about the active app
+		// notify registrar about the active app: the team the focus window
+		// is presented as (a window host's client), else this one
 		BRoster::Private roster;
-		roster.UpdateActiveApp(ClientTeam());
+		roster.UpdateActiveApp(presentedTeam >= 0 ? presentedTeam
+			: ClientTeam());
 
 		if (_HasWindowUnderMouse()) {
 			// Set the cursor to the application cursor, if any

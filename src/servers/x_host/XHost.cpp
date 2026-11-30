@@ -9,6 +9,7 @@
 #include <Autolock.h>
 #include <Bitmap.h>
 #include <Clipboard.h>
+#include <Roster.h>
 #include <Screen.h>
 
 #include <dirent.h>
@@ -25,6 +26,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <string>
 
 #include "XWindow.h"
@@ -102,6 +104,7 @@ XHost::XHost()
 	fDisplayPipe(-1),
 	fWindowsLock("x_host windows"),
 	fCursor(NULL),
+	fClients(this),
 	fSerial(0)
 {
 }
@@ -109,6 +112,8 @@ XHost::XHost()
 
 XHost::~XHost()
 {
+	be_roster->StopWatching(be_app_messenger);
+	fClients.QuitAll();
 	if (be_clipboard != NULL)
 		be_clipboard->StopWatching(be_app_messenger);
 	if (fServer > 0) {
@@ -141,6 +146,9 @@ XHost::ReadyToRun()
 		PostMessage(B_QUIT_REQUESTED);
 		return;
 	}
+	// the X clients registered as applications leave with their processes
+	be_roster->StartWatching(be_app_messenger, B_REQUEST_QUIT);
+
 	fReader = spawn_thread(_ReaderEntry, "x_host reader", B_DISPLAY_PRIORITY,
 		this);
 	resume_thread(fReader);
@@ -159,6 +167,14 @@ XHost::MessageReceived(BMessage* message)
 		case B_CLIPBOARD_CHANGED:
 			_SendClipboard();
 			break;
+		case B_SOME_APP_QUIT:
+		{
+			// an X client's process ended: its registration is gone
+			team_id team;
+			if (message->FindInt32("be:team", &team) == B_OK)
+				fClients.AppQuit(team);
+			break;
+		}
 		default:
 			BApplication::MessageReceived(message);
 			break;
@@ -609,6 +625,22 @@ XHost::_Mapped(const uint8* body, size_t size)
 	if (sizeof(info) + titleSize > size)
 		titleSize = size > sizeof(info) ? size - sizeof(info) : 0;
 	std::string title((const char*)body + sizeof(info), titleSize);
+	// WM_CLASS: "instance\0class"
+	std::string instance;
+	std::string className;
+	size_t classOffset = sizeof(info) + titleSize;
+	if (classOffset < size) {
+		size_t classSize = std::min((size_t)info.class_size,
+			size - classOffset);
+		std::string wmClass((const char*)body + classOffset, classSize);
+		size_t nul = wmClass.find('\0');
+		instance = wmClass.substr(0, nul);
+		if (nul != std::string::npos)
+			className = wmClass.substr(nul + 1);
+		size_t end = className.find('\0');
+		if (end != std::string::npos)
+			className.resize(end);
+	}
 
 	// A window yserver maps again replaces the old one.
 	_RemoveWindow(info.id);
@@ -619,6 +651,12 @@ XHost::_Mapped(const uint8* body, size_t size)
 		fWindows[info.id] = window;
 	}
 
+	// The X program as an application of its own (Deskbar, activation).
+	team_id clientTeam = fClients.ClientMapped(info.pid, instance.c_str(),
+		className.c_str());
+	if (clientTeam > 0)
+		window->SetClientTeam(clientTeam);
+
 	host_window ready = { info.id };
 	fConnection->Send(HOST_WINDOW_READY, &ready, sizeof(ready));
 
@@ -626,6 +664,20 @@ XHost::_Mapped(const uint8* body, size_t size)
 		if (window->WasPlaced())
 			window->SendPosition();
 		window->Unlock();
+	}
+}
+
+
+void
+XHost::CloseClientWindows(team_id team)
+{
+	BAutolock locker(fWindowsLock);
+	for (std::map<uint64, XWindow*>::iterator it = fWindows.begin();
+			it != fWindows.end(); it++) {
+		XWindow* window = it->second;
+		// XWindow::QuitRequested() asks the client to close the window
+		if (window->ClientTeam() == team && !window->IsPopup())
+			window->PostMessage(B_QUIT_REQUESTED);
 	}
 }
 
