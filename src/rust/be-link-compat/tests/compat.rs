@@ -8,7 +8,10 @@
 //!   receiver decodes what the Rust sender wrote, back to the script's
 //!   values.
 
-use be_link::*;
+use be_kernel::*;
+use be_link_receiver::LinkReceiver;
+use be_link_sender::LinkSender;
+use be_wire::*;
 // Links the C++ harness built by this crate.
 use be_link_compat as _;
 use be_proto::wire as proto;
@@ -321,7 +324,7 @@ fn run_cpp(port: port_id, script: &[Op]) -> Vec<status_t> {
 
 fn run_rust(port: port_id, script: &[Op]) -> Vec<status_t> {
 	let mut s = LinkSender::new(OsKernel, port);
-	let code = |r: be_link::Result<()>| match r {
+	let code = |r: be_kernel::Result<()>| match r {
 		Ok(()) => B_OK,
 		Err(Error(e)) => e,
 	};

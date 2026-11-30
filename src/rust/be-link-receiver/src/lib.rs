@@ -4,14 +4,17 @@
 //! at a time; reads past the end of the current message fail and stay
 //! failed until the next one, as in C++.
 
-use crate::kernel::Kernel;
-use crate::types::{AffineTransform, Gradient, GradientKind, Region, Shape};
-use crate::wire::FromWire;
-use crate::{bigtime_t, clipping_rect, port_cap_out, port_id, port_message_info, Error, Result};
-use crate::{
-	BPoint, HEADER_SIZE, INITIAL_BUFFER_SIZE, LINK_CODE, MAX_BUFFER_SIZE, NEEDS_REPLY, PAGE_SIZE,
-};
+use be_kernel::PAGE_SIZE;
+use be_kernel::{bigtime_t, port_cap_out, port_id, port_message_info, Error, Kernel, Result};
 use be_proto::wire as proto;
+use be_wire::{clipping_rect, BPoint};
+use be_wire::{AffineTransform, FromWire, Gradient, GradientKind, Region, Shape};
+
+const HEADER_SIZE: usize = core::mem::size_of::<be_proto::wire::message_header>();
+const INITIAL_BUFFER_SIZE: usize = be_proto::wire::kInitialBufferSize;
+const MAX_BUFFER_SIZE: usize = be_proto::wire::kMaxBufferSize;
+const LINK_CODE: i32 = be_proto::wire::kLinkCode;
+const NEEDS_REPLY: u32 = be_proto::wire::kNeedsReply;
 
 /// Caps picked up per port read, as in C++.
 const MAX_CAPS: usize = 16;
@@ -109,7 +112,7 @@ impl<K: Kernel> LinkReceiver<K> {
 	/// `None` waits.
 	pub fn get_next_message(&mut self, timeout: Option<bigtime_t>) -> Result<i32> {
 		self.read_error = None;
-		let timeout = timeout.filter(|&t| t != crate::INFINITE_TIMEOUT);
+		let timeout = timeout.filter(|&t| t != be_kernel::INFINITE_TIMEOUT);
 
 		let mut remaining = self.remaining();
 		if remaining <= 0 {

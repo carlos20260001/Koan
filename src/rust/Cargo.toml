@@ -1,14 +1,30 @@
 # Rust crates for the app_server port.
 #
-# libroot-sys     raw bindings to <OS.h> (ports, areas, semaphores, threads)
-# be-proto        the AS_* opcodes and the structs of ServerProtocolStructs.h
-# be-link         the LinkSender/LinkReceiver wire protocol in Rust
-# be-link-compat  tests only: the C++ LinkSender/LinkReceiver built over an
-#                 in-memory port, so be-link is checked byte for byte against
-#                 what libbe sends and expects
+# One crate per C++ source file it ports; crates with no C++ counterpart
+# hold what those share.
+#
+# libroot-sys       raw bindings to <OS.h> (ports, areas, semaphores, threads)
+# be-proto          the AS_* opcodes, ServerProtocolStructs.h, link_message.h
+# be-kernel         ports and areas behind a trait (libroot or in memory),
+#                   status_t errors
+# be-wire           plain values as they go on the wire; region, shape,
+#                   gradient and transform data
+# be-link-sender    LinkSender.cpp
+# be-link-receiver  LinkReceiver.cpp
+# be-link-compat    tests only: libbe's C++ sources built over an in-memory
+#                   fake kernel, so the Rust crates are checked byte for byte
+#                   against what libbe sends and expects
 [workspace]
 resolver = "2"
-members = ["libroot-sys", "be-proto", "be-link", "be-link-compat"]
+members = [
+	"libroot-sys",
+	"be-proto",
+	"be-kernel",
+	"be-wire",
+	"be-link-sender",
+	"be-link-receiver",
+	"be-link-compat",
+]
 
 [workspace.package]
 edition = "2021"
@@ -20,7 +36,10 @@ bindgen = "0.72"
 cc = "1"
 libroot-sys = { path = "libroot-sys" }
 be-proto = { path = "be-proto" }
-be-link = { path = "be-link" }
+be-kernel = { path = "be-kernel" }
+be-wire = { path = "be-wire" }
+be-link-sender = { path = "be-link-sender" }
+be-link-receiver = { path = "be-link-receiver" }
 
 [profile.release]
 debug = 1

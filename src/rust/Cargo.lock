@@ -12,10 +12,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "be-link"
+name = "be-kernel"
 version = "0.1.0"
 dependencies = [
- "be-proto",
  "libroot-sys",
 ]
 
@@ -23,9 +22,32 @@ dependencies = [
 name = "be-link-compat"
 version = "0.1.0"
 dependencies = [
- "be-link",
+ "be-kernel",
+ "be-link-receiver",
+ "be-link-sender",
  "be-proto",
+ "be-wire",
  "cc",
+ "libroot-sys",
+]
+
+[[package]]
+name = "be-link-receiver"
+version = "0.1.0"
+dependencies = [
+ "be-kernel",
+ "be-proto",
+ "be-wire",
+ "libroot-sys",
+]
+
+[[package]]
+name = "be-link-sender"
+version = "0.1.0"
+dependencies = [
+ "be-kernel",
+ "be-proto",
+ "be-wire",
  "libroot-sys",
 ]
 
@@ -34,6 +56,13 @@ name = "be-proto"
 version = "0.1.0"
 dependencies = [
  "bindgen",
+]
+
+[[package]]
+name = "be-wire"
+version = "0.1.0"
+dependencies = [
+ "be-proto",
 ]
 
 [[package]]

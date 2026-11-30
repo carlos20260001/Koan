@@ -1,0 +1,13 @@
+[package]
+name = "be-link-sender"
+version = "0.1.0"
+description = "BPrivate::LinkSender (src/kits/app/LinkSender.cpp) in Rust"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+be-kernel.workspace = true
+be-proto.workspace = true
+be-wire.workspace = true
+libroot-sys.workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "be-link-receiver"
+version = "0.1.0"
+description = "BPrivate::LinkReceiver (src/kits/app/LinkReceiver.cpp) in Rust"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+be-kernel.workspace = true
+be-proto.workspace = true
+be-wire.workspace = true
+libroot-sys.workspace = true

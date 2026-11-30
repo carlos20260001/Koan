@@ -1,0 +1,10 @@
+[package]
+name = "be-wire"
+version = "0.1.0"
+description = "Plain values as libbe puts them on the wire: ToWire/FromWire and the region, shape, gradient and transform data"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+be-proto.workspace = true

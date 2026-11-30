@@ -1,7 +1,10 @@
 //! Rust sender to Rust receiver over MemKernel. The byte-for-byte checks
 //! against the C++ classes are in be-link-compat.
 
-use be_link::*;
+use be_kernel::*;
+use be_link_receiver::LinkReceiver;
+use be_link_sender::LinkSender;
+use be_wire::*;
 
 fn rect(l: i32, t: i32, r: i32, b: i32) -> clipping_rect {
 	clipping_rect {

@@ -1,0 +1,15 @@
+[package]
+name = "be-kernel"
+version = "0.1.0"
+description = "Ports and areas as libbe's messaging code uses them, and status_t errors"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+# OsKernel: real ports and areas through libroot. The final binary links
+# libroot (libroot-sys's `link` feature, or be-link-compat's fake kernel).
+os = []
+
+[dependencies]
+libroot-sys.workspace = true

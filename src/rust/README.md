@@ -4,12 +4,18 @@ The first step of an app_server written in Rust that talks to libbe exactly
 as the C++ one does. libbe stays as it is; what has to match is what goes
 over the ports.
 
-| Crate | What it is |
-|---|---|
-| `libroot-sys` | bindgen of `<OS.h>`: ports, areas, semaphores, threads, `write_port_with_caps()`/`read_port_with_caps_etc()`. Feature `link` links libroot. |
-| `be-proto` | The `AS_*` opcodes of `ServerProtocol.h` (with `opcode_name()`), the structs of `ServerProtocolStructs.h` and the link framing of `src/kits/app/link_message.h`, all generated from the headers at build time. |
-| `be-link` | `LinkSender` and `LinkReceiver` in Rust: same batching, watermark, buffer sizes, area hand-off for attachments of 64 KiB or more, vref caps, and the encodings of strings, regions, shapes, gradients and affine transforms. Ports and areas go through a `Kernel` trait: `OsKernel` (feature `os`) or `MemKernel` for tests. |
-| `be-link-compat` | Tests only. Builds libbe's own `LinkSender.cpp`, `LinkReceiver.cpp` and the region, shape and gradient sources over an in-memory fake kernel, then runs the same calls through the C++ and Rust senders: same statuses, same port bytes and caps, and each receiver decodes the other sender's messages. Includes 300 random scripts. |
+One crate per C++ source file it ports. Crates with no C++ counterpart
+hold what those share.
+
+| Crate | Ports | What it is |
+|---|---|---|
+| `libroot-sys` | `OS.h` | bindgen of ports, areas, semaphores, threads, `write_port_with_caps()`/`read_port_with_caps_etc()`. Feature `link` links libroot. |
+| `be-proto` | `ServerProtocol.h`, `ServerProtocolStructs.h`, `link_message.h` | The `AS_*` opcodes (with `opcode_name()`), the protocol structs and the link framing, generated from the headers at build time. |
+| `be-kernel` | (none) | Ports and areas behind a `Kernel` trait: `OsKernel` (feature `os`) calls libroot, `MemKernel` keeps them in memory. The shared `status_t` error type. |
+| `be-wire` | (none) | `ToWire`/`FromWire` for values sent as their bytes, and the data of regions, shapes, gradients and affine transforms. |
+| `be-link-sender` | `LinkSender.cpp` | Same batching, watermark, buffer sizes, area hand-off for attachments of 64 KiB or more, vref caps, and encodings of strings, regions, shapes, gradients and transforms. |
+| `be-link-receiver` | `LinkReceiver.cpp` | The other side, with the same error rules. |
+| `be-link-compat` | (tests only) | Builds libbe's own `LinkSender.cpp`, `LinkReceiver.cpp` and the region, shape and gradient sources over an in-memory fake kernel, then runs the same calls through C++ and Rust: same statuses, same port bytes and caps, and each receiver decodes the other sender's messages. Includes 300 random scripts. |
 
 ## Building and testing
 

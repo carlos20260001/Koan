@@ -7,11 +7,15 @@
 //! takes its place. What reaches the port is byte for byte what the C++
 //! class writes for the same calls.
 
-use crate::kernel::Kernel;
-use crate::types::{AffineTransform, Gradient, GradientKind, Region, Shape};
-use crate::wire::ToWire;
-use crate::{bigtime_t, code_of, port_cap_in, port_id, status_t, team_id, Error, Result};
-use crate::{HEADER_SIZE, INITIAL_BUFFER_SIZE, LINK_CODE, MAX_BUFFER_SIZE, NEEDS_REPLY, PAGE_SIZE};
+use be_kernel::{bigtime_t, code_of, port_cap_in, port_id, status_t, team_id, Error, Result};
+use be_kernel::{Kernel, PAGE_SIZE};
+use be_wire::{AffineTransform, Gradient, GradientKind, Region, Shape, ToWire};
+
+const HEADER_SIZE: usize = core::mem::size_of::<be_proto::wire::message_header>();
+const INITIAL_BUFFER_SIZE: usize = be_proto::wire::kInitialBufferSize;
+const MAX_BUFFER_SIZE: usize = be_proto::wire::kMaxBufferSize;
+const LINK_CODE: i32 = be_proto::wire::kLinkCode;
+const NEEDS_REPLY: u32 = be_proto::wire::kNeedsReply;
 
 const MAX_STRING_SIZE: usize = 4096;
 /// A message started after this mark flushes the buffer first.
@@ -73,7 +77,7 @@ impl<K: Kernel> LinkSender<K> {
 	}
 
 	fn status(&self) -> Result<()> {
-		crate::status(self.current_status)
+		be_kernel::status(self.current_status)
 	}
 
 	fn fail(&mut self, error: Error) -> Result<()> {
@@ -371,7 +375,7 @@ impl<K: Kernel> LinkSender<K> {
 			return Ok(());
 		}
 
-		let timeout = timeout.filter(|&t| t != crate::INFINITE_TIMEOUT);
+		let timeout = timeout.filter(|&t| t != be_kernel::INFINITE_TIMEOUT);
 		let error = self.kernel.write_port(
 			self.port,
 			LINK_CODE,
@@ -381,7 +385,7 @@ impl<K: Kernel> LinkSender<K> {
 		);
 		// The caps belong to this write only, whether it worked or not.
 		self.pending_caps.clear();
-		crate::status(error)?;
+		be_kernel::status(error)?;
 
 		self.current_end = 0;
 		self.current_start = 0;

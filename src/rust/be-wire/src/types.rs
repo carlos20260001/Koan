@@ -1,8 +1,8 @@
 //! The composite values LinkSender and LinkReceiver have their own
 //! encodings for: regions, shapes, gradients and affine transforms.
 
-use crate::{clipping_rect, rgb_color, BPoint};
 use be_proto::wire as proto;
+use be_proto::wire::{clipping_rect, rgb_color, BPoint};
 
 /// A `BRegion` as it goes on the wire: `int32 count`, the bounds, then
 /// `count` rects (none when it is empty).
