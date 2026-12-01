@@ -127,6 +127,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libtag-dev libclucene-dev libmupdf-dev \
     && rm -rf /var/lib/apt/lists/*
 
+# Rust for src/rust (VOS_BUILD_RUST): cargo, and libclang for bindgen. A
+# layer of its own, so the ones above stay cached.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    cargo rustc libclang-dev \
+    && rm -rf /var/lib/apt/lists/*
+
 ENV DEBIAN_MIRROR=http://deb.debian.org/debian/
 ENV VOS_BASE_SUITE=trixie
 ENV VOS_KERNEL_FLAVOUR=rt-amd64
