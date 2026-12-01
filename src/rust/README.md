@@ -40,11 +40,11 @@ what those share.
 | `as-message-looper` | `MessageLooper.cpp` (port) | app_server's looper: a thread reading link messages from a port and dispatching them under the looper's lock. |
 | `as-draw-state` | `DrawState.cpp` (port, begun) | A view's drawing state and its defaults, read from `AS_VIEW_SET_STATE`. |
 | `as-view` | `View.cpp` (port, begun) | The view tree (`AS_VIEW_CREATE_ROOT`, `AS_VIEW_CREATE`) and its geometry: where a view lies in its window, and what it covers without its children. |
-| `as-window` | `Window.cpp` (port, begun) | A window's frame, look, feel, flags, show level and size limits (the C++ defaults while there is no decorator), its top view; and `DesktopWindows`, what a window asks of its desktop. |
-| `as-server-window` | `ServerWindow.cpp` (port, begun) | One window's port (named after its title) and thread; the first reply (`B_OK`, port, frame, size limits); views, the current view, its state and colors; `AS_SHOW_OR_HIDE_WINDOW`; filled and stroked rects and lines, clipped to the view and the window's visible region; `B_OK` to `AS_DELETE_WINDOW`; `B_ERROR` to the requests not handled yet that wait for a reply. |
+| `as-window` | `Window.cpp` (port, begun) | A window's frame, look, feel, flags, show level and size limits (the C++ defaults while there is no decorator), its top view; its update sessions (pending and current regions, whether `_UPDATE_` was requested, whether the client is inside `AS_BEGIN_UPDATE`); and `DesktopWindows`, what a window asks of its desktop. |
+| `as-server-window` | `ServerWindow.cpp` (port, begun) | One window's port (named after its title) and thread; the first reply (`B_OK`, port, frame, size limits); views, the current view, its state and colors; `AS_SHOW_OR_HIDE_WINDOW`; updates (`AS_ENABLE_UPDATES`/`AS_DISABLE_UPDATES`, `_UPDATE_` sent to the client for what was exposed, `AS_BEGIN_UPDATE` answered with the views and their rects, `AS_END_UPDATE`, drawing kept out of the pending region and, inside an update, to the current one); filled and stroked rects and lines, clipped to the view and the window's visible region; `B_OK` to `AS_DELETE_WINDOW`; `B_ERROR` to the requests not handled yet that wait for a reply. |
 | `as-server-app` | `ServerApp.cpp` (port, begun) | One application's server side: its port (`a<TEAM:LEAF>`, owned by the client's team), the first reply (`B_OK`, that port, the shared area, the server's team), `AS_CREATE_WINDOW`, `AS_DELETE_APP` to the desktop when the client goes. Other requests get `B_ERROR` if the client waits, as the C++ ServerApp answers codes it does not know. |
 | `as-desktop` | `Desktop.cpp` (port, begun) | A user's desktop: its port (`d:UID:SCREEN`), the read-only memory it shares with its applications (system color map, default colors, device scale, dark mode), `AS_CREATE_APP` and `AS_DELETE_APP`; its windows (front to back, visible regions, clearing what a change exposes with the desktop and view colors) and the frame buffer they draw into: an off-screen bitmap until there are screens (`VOS_RUST_AS_SCREEN`, 1024x768 by default), written out as a PPM after each change when `VOS_RUST_AS_DUMP` names a file. |
-| `app-server` | `AppServer.cpp` (port) | The server: `AS_GET_DESKTOP` with the C++ checks (protocol version, sender uid), a desktop per user; the `app_server` binary registers as a `BServer` after starting `gFontManager`. Examples: `connect`, a client doing what `BApplication::_ConnectToServer()` does; `window`, a client drawing in two windows as `BWindow` and `BView` do. |
+| `app-server` | `AppServer.cpp` (port) | The server: `AS_GET_DESKTOP` with the C++ checks (protocol version, sender uid), a desktop per user; the `app_server` binary registers as a `BServer` after starting `gFontManager`. Examples: `connect`, a client doing what `BApplication::_ConnectToServer()` does; `window`, a client drawing in two windows as `BWindow` and `BView` do; `update`, a client that draws only when asked through `_UPDATE_`. |
 | `be-host` | (tests only) | libbe's own sources (the bound files and what they need) built over an in-memory fake kernel (ports whose reads block and time out like the kernel's, areas, semaphores, libroot's user mutex), standing in for libbe.so and libroot.so so the bindings can be tested on the build host. What libbe or the storage kit would do that the tests never reach aborts with a message. |
 
 ## Building and testing
@@ -107,7 +107,7 @@ memory mapped and read, `B_ERROR` for a request not handled yet, the
 client quitting), and the `window` example drawing in two overlapping
 windows, checked in the dumped frame buffer (desktop color, view colors,
 fills and lines in the right views, the front window covering the back one,
-drawing under it clipped); the font-manager test, the
+drawing under it clipped), and the `update` example: `_UPDATE_` for each window once shown, `AS_BEGIN_UPDATE` giving the views and their rects, and, once the front window was hidden, an `_UPDATE_` for just the rect it had covered (150,180 to 299,249), redrawn by the client and checked in the frame buffer; the font-manager test, the
 three drawing tests (shapes, clipping and gradients, text measured and
 drawn), and `desktop_server` with `desktop_client`: the server registers
 with the registrar and shows in `roster`; the client finds it by signature,
@@ -158,9 +158,7 @@ wrong protocol version, as from `AppServer`.
   app_server's FreeType users (FontEngine, FontCacheEntry, FontStyle,
   the font managers, ColorGlyphRenderer, OpenTypeLigatures, AGG's font
   adapter) on it, compared glyph by glyph against FreeType's output.
-- Windows: the update cycle (`_UPDATE_`, `AS_BEGIN_UPDATE`,
-  `AS_END_UPDATE`), so that what a change exposes is redrawn by its
-  client; decorators; moving, resizing, activation, workspaces; text and the
+- Windows: decorators; moving, resizing, activation, workspaces; text and the
   other drawing calls; view scrolling and user clipping.
 - ServerApp's other requests (fonts, colors, cursors, screens, bitmaps).
   A real `BApplication` asks for several right after connecting, so it

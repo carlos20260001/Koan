@@ -7,9 +7,10 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-link = ["as-drawing-engine/link", "as-view/link", "be-region/link"]
+link = ["be-message/link", "as-drawing-engine/link", "as-view/link", "be-region/link"]
 
 [dependencies]
+be-message.workspace = true
 as-drawing-engine.workspace = true
 as-view.workspace = true
 be-region.workspace = true

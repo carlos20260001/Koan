@@ -37,3 +37,7 @@ required-features = ["link"]
 [[example]]
 name = "window"
 required-features = ["link"]
+
+[[example]]
+name = "update"
+required-features = ["link"]

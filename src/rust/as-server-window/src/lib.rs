@@ -11,12 +11,16 @@
 //! Handled so far: the view tree (`AS_VIEW_CREATE_ROOT`, `AS_VIEW_CREATE`),
 //! the current view (`AS_SET_CURRENT_VIEW`), its state (`AS_VIEW_SET_STATE`,
 //! high, low and view colors), showing and hiding (`AS_SHOW_OR_HIDE_WINDOW`),
-//! and drawing filled and stroked rects and lines, clipped to the view and
-//! to the window's visible region. Update sessions, fonts and text, the
-//! other drawing calls, moving and resizing, and the rest come next.
+//! updates (`AS_ENABLE_UPDATES`, `AS_DISABLE_UPDATES`, `AS_BEGIN_UPDATE`,
+//! `AS_END_UPDATE`; `_UPDATE_` goes to the client when part of the window
+//! is exposed), and drawing filled and stroked rects and lines, clipped to
+//! the view, to the window's visible region and to the update session.
+//! Fonts and text, the other drawing calls, moving and resizing, and the
+//! rest come next.
 
 use as_message_looper::create_port;
 use as_view::{View, ViewInfo};
+use as_window::ClientTarget;
 use as_window::{limit_window_coordinate, lock, DesktopWindows, SharedWindow, Window};
 use be_link_receiver::LinkReceiver;
 use be_link_sender::LinkSender;
@@ -90,7 +94,7 @@ impl ServerWindow {
 			&request.title
 		};
 		let port = create_port(100, title)?;
-		let window = Window::new(
+		let mut window = Window::new(
 			port,
 			title,
 			request.limited_frame(),
@@ -99,6 +103,12 @@ impl ServerWindow {
 			request.flags,
 			request.workspaces,
 		);
+		// the BWindow's handler, where _UPDATE_ goes
+		window.client = Some(ClientTarget {
+			looper_port: client.looper_port,
+			team: client.team,
+			token: client.token,
+		});
 		let window = Arc::new(Mutex::new(window));
 		desktop.add_window(window.clone());
 		Ok(ServerWindow {
@@ -275,6 +285,10 @@ impl Looper {
 					self.desktop.hide_window(self.port);
 				}
 			}
+			be_proto::AS_ENABLE_UPDATES => lock(&self.window).enable_updates(),
+			be_proto::AS_DISABLE_UPDATES => lock(&self.window).disable_updates(),
+			be_proto::AS_BEGIN_UPDATE => self.begin_update(reply),
+			be_proto::AS_END_UPDATE => lock(&self.window).end_update(),
 			be_proto::AS_SET_CURRENT_VIEW => {
 				let Ok(token) = link.read::<i32>() else {
 					return;
@@ -300,6 +314,53 @@ impl Looper {
 				}
 				Some(view) => self.dispatch_view_message(code, view, link, reply),
 			},
+		}
+	}
+
+	/// `AS_BEGIN_UPDATE` (Window::BeginUpdate()): `B_OK`, the window's
+	/// left-top, width and height, then each view in the dirty region with
+	/// the frame of its part of it (screen coordinates), `B_NULL_TOKEN` last;
+	/// then the backgrounds of that region. `B_ERROR` if no update was
+	/// requested.
+	fn begin_update(&self, reply: &mut LinkSender) {
+		let visible = self.desktop.visible_region(self.port);
+		let answer = (|| -> Option<Result<Region>> {
+			let mut window = lock(&self.window);
+			let dirty = window.begin_update(&visible)?;
+			let frame = window.frame;
+			let views = window
+				.top_view
+				.as_ref()
+				.map(|top| views_in_region(top, &dirty, frame))
+				.unwrap_or_default();
+			let sent = reply
+				.start_message(libroot_sys::B_OK, 0)
+				.and_then(|_| {
+					reply.attach(&BPoint {
+						x: frame.left,
+						y: frame.top,
+					})
+				})
+				.and_then(|_| reply.attach(&(frame.right - frame.left)))
+				.and_then(|_| reply.attach(&(frame.bottom - frame.top)))
+				.and_then(|_| {
+					for (token, rect) in &views {
+						reply.attach(token)?;
+						reply.attach(rect)?;
+					}
+					reply.attach(&as_view::NULL_TOKEN)
+				})
+				.and_then(|_| reply.flush(None, false));
+			Some(sent.map(|_| dirty))
+		})();
+		match answer {
+			None => {
+				let _ = reply
+					.start_message(libroot_sys::B_ERROR, 0)
+					.and_then(|_| reply.flush(None, false));
+			}
+			Some(Ok(dirty)) => self.desktop.draw_background(self.port, &dirty),
+			Some(Err(error)) => eprintln!("ServerWindow: AS_BEGIN_UPDATE reply failed: {error}"),
 		}
 	}
 
@@ -386,6 +447,7 @@ impl Looper {
 			};
 			let (dx, dy) = (window.frame.left, window.frame.top);
 			clipping.offset_by(dx as i32, dy as i32);
+			window.restrict_drawing(&mut clipping);
 			let place = Place {
 				left: dx + frame.left - v.info.scrolling_offset.x,
 				top: dy + frame.top - v.info.scrolling_offset.y,
@@ -408,6 +470,35 @@ impl Looper {
 			draw(engine, &place);
 		});
 	}
+}
+
+/// `View::AddTokensForViewsInRegion()`: each shown view, parents first,
+/// whose part of the window meets `region` (screen coordinates), with the
+/// frame of that part.
+fn views_in_region(top: &View, region: &Region, frame: BRect) -> Vec<(i32, BRect)> {
+	let mut views = Vec::new();
+	top.walk(Default::default(), &mut views);
+	views
+		.into_iter()
+		.filter_map(|(view, _)| {
+			let mut part = top.clipping(view.token())?;
+			part.offset_by(frame.left as i32, frame.top as i32);
+			part.intersect_with(region);
+			if part.is_empty() {
+				return None;
+			}
+			let f = part.frame();
+			Some((
+				view.token(),
+				BRect {
+					left: f.left as f32,
+					top: f.top as f32,
+					right: f.right as f32,
+					bottom: f.bottom as f32,
+				},
+			))
+		})
+		.collect()
 }
 
 /// Where a view's coordinates land on screen.

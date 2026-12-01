@@ -97,6 +97,8 @@ fn create_window(app_port: i32, frame: BRect, title: &[u8]) -> (TestWindow, BRec
 	)
 }
 
+type UpdateViews = (BPoint, f32, f32, Vec<(i32, BRect)>);
+
 impl TestWindow {
 	/// AS_VIEW_CREATE(_ROOT) as BView::_CreateSelf() sends it, and its state.
 	fn create_view(&mut self, token: i32, parent: i32, frame: BRect, color: rgb_color) {
@@ -280,5 +282,152 @@ fn front_windows_cover_back_ones() {
 
 	front.show(1);
 	wait_until(|| region_rects(&windows, back.port) == [r(0, 0, 99, 99)]);
+	server.quit_desktops();
+}
+
+/// A window whose looper port is real, so `_UPDATE_` can be read.
+fn create_updating_window(app_port: i32, frame: BRect, title: &[u8]) -> (TestWindow, i32) {
+	let reply_port = create_port(TEAM);
+	let looper_port = create_port(TEAM);
+	let mut link = LinkSender::new(app_port);
+	link.start_message(be_proto::AS_CREATE_WINDOW, 0).unwrap();
+	link.attach(&frame).unwrap();
+	link.attach(&1u32).unwrap();
+	link.attach(&0u32).unwrap();
+	link.attach(&0u32).unwrap();
+	link.attach(&0u32).unwrap();
+	link.attach(&9i32).unwrap();
+	link.attach(&reply_port).unwrap();
+	link.attach(&looper_port).unwrap();
+	link.attach_string(title, None).unwrap();
+	link.flush(None, true).unwrap();
+	let mut reply = LinkReceiver::new(reply_port);
+	assert_eq!(
+		reply.get_next_message(Some(5_000_000)).unwrap(),
+		libroot_sys::B_OK
+	);
+	let port: i32 = reply.read().unwrap();
+	for _ in 0..5 {
+		let _: f32 = reply.read().unwrap_or_default();
+	}
+	(
+		TestWindow {
+			port,
+			link: LinkSender::new(port),
+			reply,
+		},
+		looper_port,
+	)
+}
+
+/// Waits for the next message on a BWindow's looper port and returns its
+/// what code and target token.
+fn next_client_message(looper_port: i32) -> (u32, i32) {
+	let start = Instant::now();
+	loop {
+		if let Some(raw) = be_host::take(looper_port) {
+			let message = be_message::Message::unflatten(&raw.data).unwrap();
+			return (message.what(), message.target());
+		}
+		assert!(
+			start.elapsed() < Duration::from_secs(5),
+			"no message for the client"
+		);
+		std::thread::sleep(Duration::from_millis(5));
+	}
+}
+
+impl TestWindow {
+	fn send(&mut self, code: i32) {
+		self.link.start_message(code, 0).unwrap();
+		self.link.flush(None, false).unwrap();
+	}
+
+	/// AS_BEGIN_UPDATE as BWindow sends it for `_UPDATE_`: the window's
+	/// left-top, size, and the views to draw with their update rects.
+	fn begin_update(&mut self) -> Result<UpdateViews, i32> {
+		self.link
+			.start_message(be_proto::AS_BEGIN_UPDATE, 0)
+			.unwrap();
+		self.link.flush(None, true).unwrap();
+		let code = self.reply.get_next_message(Some(5_000_000)).unwrap();
+		if code != libroot_sys::B_OK {
+			return Err(code);
+		}
+		let origin = self.reply.read().unwrap();
+		let width = self.reply.read().unwrap();
+		let height = self.reply.read().unwrap();
+		let mut views = Vec::new();
+		loop {
+			let token: i32 = self.reply.read().unwrap();
+			if token == -1 {
+				break;
+			}
+			views.push((token, self.reply.read().unwrap()));
+		}
+		Ok((origin, width, height, views))
+	}
+}
+
+#[test]
+fn exposed_windows_are_asked_to_redraw() {
+	let mut server = AppServer::new(0);
+	let desktop_port = server.get_desktop(1000, 1, None, 0).unwrap();
+	let app = connect(desktop_port);
+	let grey = rgb_color {
+		red: 200,
+		green: 200,
+		blue: 200,
+		alpha: 255,
+	};
+	let windows = server.desktops()[0].windows().clone();
+
+	let (mut w, looper) = create_updating_window(app, rect(100.0, 50.0, 299.0, 199.0), b"Updating");
+	w.create_view(100, -1, rect(0.0, 0.0, 199.0, 149.0), grey);
+	w.create_view(101, 100, rect(10.0, 10.0, 49.0, 49.0), grey);
+
+	// no update requested yet
+	assert_eq!(w.begin_update().unwrap_err(), libroot_sys::B_ERROR);
+
+	// shown before updates are enabled: the request waits for them
+	w.show(0);
+	wait_until(|| !region_rects(&windows, w.port).is_empty());
+	std::thread::sleep(Duration::from_millis(50));
+	assert!(
+		be_host::take(looper).is_none(),
+		"updates are off until enabled"
+	);
+	w.send(be_proto::AS_ENABLE_UPDATES);
+	assert_eq!(
+		next_client_message(looper),
+		(as_window::UPDATE, 9),
+		"_UPDATE_ to the BWindow's handler"
+	);
+
+	let (origin, width, height, views) = w.begin_update().unwrap();
+	assert_eq!(origin, BPoint { x: 100.0, y: 50.0 });
+	assert_eq!((width, height), (199.0, 149.0));
+	assert_eq!(
+		views,
+		[
+			(100, rect(100.0, 50.0, 299.0, 199.0)),
+			(101, rect(110.0, 60.0, 149.0, 99.0))
+		]
+	);
+	w.send(be_proto::AS_END_UPDATE);
+	std::thread::sleep(Duration::from_millis(50));
+	assert!(be_host::take(looper).is_none(), "nothing more to redraw");
+
+	// a window in front covers part of it, then goes: only that part is
+	// asked for
+	let (mut front, _) = create_updating_window(app, rect(250.0, 0.0, 399.0, 99.0), b"Front");
+	front.create_view(1, -1, rect(0.0, 0.0, 149.0, 99.0), grey);
+	front.show(0);
+	wait_until(|| !region_rects(&windows, front.port).is_empty());
+	front.show(1);
+	assert_eq!(next_client_message(looper), (as_window::UPDATE, 9));
+	let (_, _, _, views) = w.begin_update().unwrap();
+	assert_eq!(views, [(100, rect(250.0, 50.0, 299.0, 99.0))]);
+	w.send(be_proto::AS_END_UPDATE);
 	server.quit_desktops();
 }

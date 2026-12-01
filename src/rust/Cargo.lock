@@ -197,6 +197,7 @@ version = "0.1.0"
 dependencies = [
  "as-drawing-engine",
  "as-view",
+ "be-message",
  "be-region",
  "be-wire",
 ]

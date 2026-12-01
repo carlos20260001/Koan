@@ -132,10 +132,44 @@ impl Inner {
 		self.background = available;
 	}
 
-	/// Clears `dirty`: the background with the desktop color, each window's
-	/// part with its views' colors (what the C++ desktop does before it
-	/// asks the windows to redraw).
+	/// What `MarkDirty()` and `_TriggerWindowRedrawing()` do with a
+	/// region a change exposed: the background is cleared with the desktop
+	/// color; each window's part gets its views' colors at once (its
+	/// "expose" region) and goes to its update session, which asks the
+	/// client to redraw it.
 	fn repaint(&mut self, dirty: &Region) {
+		let mut background = self.background.clone();
+		background.intersect_with(dirty);
+		if let Some(fb) = self.frame_buffer.as_mut() {
+			if !background.is_empty() {
+				let mut engine = fb.engine();
+				if engine.lock_parallel() {
+					engine.constrain_clipping(&background);
+					engine.fill_region_color(&background, self.desktop_color);
+					engine.unlock_parallel();
+				}
+			}
+		}
+		let shown: Vec<(SharedWindow, Region)> = self
+			.records
+			.iter()
+			.filter(|r| r.shown)
+			.map(|r| {
+				let mut area = r.visible.clone();
+				area.intersect_with(dirty);
+				(r.window.clone(), area)
+			})
+			.filter(|(_, area)| !area.is_empty())
+			.collect();
+		for (window, area) in shown {
+			self.paint_views(&window, &area);
+			lock(&window).transfer_to_update_session(&area);
+		}
+	}
+
+	/// Fills `area` (screen coordinates) of `window` with its views' view
+	/// colors (`View::Draw()` of the backgrounds).
+	fn paint_views(&mut self, window: &SharedWindow, area: &Region) {
 		let Some(fb) = self.frame_buffer.as_mut() else {
 			return;
 		};
@@ -143,22 +177,8 @@ impl Inner {
 		if !engine.lock_parallel() {
 			return;
 		}
-		let mut background = self.background.clone();
-		background.intersect_with(dirty);
-		if !background.is_empty() {
-			engine.constrain_clipping(&background);
-			engine.fill_region_color(&background, self.desktop_color);
-		}
-		for record in self.records.iter().filter(|r| r.shown) {
-			let mut area = record.visible.clone();
-			area.intersect_with(dirty);
-			if area.is_empty() {
-				continue;
-			}
-			let window = lock(&record.window);
-			let Some(top) = window.top_view.as_ref() else {
-				continue;
-			};
+		let window = lock(window);
+		if let Some(top) = window.top_view.as_ref() {
 			let mut views = Vec::new();
 			top.walk(Default::default(), &mut views);
 			for (view, _) in views {
@@ -166,7 +186,7 @@ impl Inner {
 					continue;
 				};
 				clip.offset_by(window.frame.left as i32, window.frame.top as i32);
-				clip.intersect_with(&area);
+				clip.intersect_with(area);
 				if !clip.is_empty() {
 					engine.constrain_clipping(&clip);
 					engine.fill_region_color(&clip, view.view_color());
@@ -266,6 +286,18 @@ impl DesktopWindows for Windows {
 
 	fn can_draw(&self) -> bool {
 		self.lock().frame_buffer.is_some()
+	}
+
+	fn draw_background(&self, id: i32, region: &Region) {
+		{
+			let mut inner = self.lock();
+			let Some(i) = inner.index(id) else { return };
+			let mut area = inner.records[i].visible.clone();
+			area.intersect_with(region);
+			let window = inner.records[i].window.clone();
+			inner.paint_views(&window, &area);
+		}
+		self.dump_if_asked();
 	}
 }
 
