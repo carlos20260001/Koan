@@ -437,6 +437,11 @@ impl Queue {
         self.wake_read.as_raw_fd()
     }
 
+    /// A second descriptor for the read end, for an event loop to own.
+    pub fn wake_fd_owned(&self) -> io::Result<OwnedFd> {
+        self.wake_read.try_clone()
+    }
+
     /// Write a wake-up byte.
     pub fn wake(&self) -> io::Result<()> {
         let byte = 0u8;
@@ -565,6 +570,163 @@ impl Queue {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+/// A command for the Wayland thread, read out of its payload. Keys are
+/// the handles the adapter gave app_server.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ToWayland {
+    PointerMotion {
+        toplevel: usize,
+        time: u32,
+        x: f64,
+        y: f64,
+        leave: bool,
+    },
+    PointerButton {
+        toplevel: usize,
+        time: u32,
+        button: u32,
+        pressed: bool,
+    },
+    PointerAxis {
+        toplevel: usize,
+        time: u32,
+        horizontal: bool,
+        steps: f64,
+    },
+    KeyboardKey {
+        toplevel: usize,
+        time: u32,
+        key: u32,
+        pressed: bool,
+    },
+    KeyboardModifiers,
+    KeyboardFocus {
+        toplevel: usize,
+        focused: bool,
+    },
+    WindowReady {
+        toplevel: usize,
+        window: *mut c_void,
+    },
+    ToplevelClose {
+        toplevel: usize,
+    },
+    ToplevelConfigure(ToplevelConfigure),
+    PopupReady {
+        popup: usize,
+        window: *mut c_void,
+    },
+    DismissPopups,
+    OutputMode(OutputMode),
+    TestFence,
+}
+
+impl PartialEq for ToplevelConfigure {
+    fn eq(&self, o: &Self) -> bool {
+        (
+            self.toplevel,
+            self.width,
+            self.height,
+            self.maximized,
+            self.activated,
+            self.fullscreen,
+        ) == (
+            o.toplevel,
+            o.width,
+            o.height,
+            o.maximized,
+            o.activated,
+            o.fullscreen,
+        )
+    }
+}
+
+impl std::fmt::Debug for ToplevelConfigure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ToplevelConfigure({:p}, {}x{}, max {}, act {}, fs {})",
+            self.toplevel, self.width, self.height, self.maximized, self.activated, self.fullscreen
+        )
+    }
+}
+
+impl PartialEq for OutputMode {
+    fn eq(&self, o: &Self) -> bool {
+        (self.width, self.height, self.refresh_mhz, self.scale)
+            == (o.width, o.height, o.refresh_mhz, o.scale)
+    }
+}
+
+impl std::fmt::Debug for OutputMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "OutputMode({}x{} {} mHz x{})",
+            self.width, self.height, self.refresh_mhz, self.scale
+        )
+    }
+}
+
+impl Command {
+    /// The command if it is one for the Wayland thread.
+    pub fn to_wayland(&self) -> Option<ToWayland> {
+        let p = &self.payload;
+        // SAFETY: each arm reads the payload member of the command's type,
+        // the one its producer filled.
+        unsafe {
+            Some(match self.type_ {
+                KOAN_CMD_POINTER_MOTION => ToWayland::PointerMotion {
+                    toplevel: p.pointer_motion.toplevel as usize,
+                    time: p.pointer_motion.time,
+                    x: p.pointer_motion.x,
+                    y: p.pointer_motion.y,
+                    leave: p.pointer_motion.leave != 0,
+                },
+                KOAN_CMD_POINTER_BUTTON => ToWayland::PointerButton {
+                    toplevel: p.pointer_button.toplevel as usize,
+                    time: p.pointer_button.time,
+                    button: p.pointer_button.button,
+                    pressed: p.pointer_button.pressed != 0,
+                },
+                KOAN_CMD_POINTER_AXIS => ToWayland::PointerAxis {
+                    toplevel: p.pointer_axis.toplevel as usize,
+                    time: p.pointer_axis.time,
+                    horizontal: p.pointer_axis.horizontal != 0,
+                    steps: p.pointer_axis.steps,
+                },
+                KOAN_CMD_KEYBOARD_KEY => ToWayland::KeyboardKey {
+                    toplevel: p.keyboard_key.toplevel as usize,
+                    time: p.keyboard_key.time,
+                    key: p.keyboard_key.key,
+                    pressed: p.keyboard_key.pressed != 0,
+                },
+                KOAN_CMD_KEYBOARD_MODIFIERS => ToWayland::KeyboardModifiers,
+                KOAN_CMD_KEYBOARD_FOCUS => ToWayland::KeyboardFocus {
+                    toplevel: p.keyboard_focus.toplevel as usize,
+                    focused: p.keyboard_focus.focused != 0,
+                },
+                KOAN_CMD_WINDOW_READY => ToWayland::WindowReady {
+                    toplevel: p.window_ready.toplevel as usize,
+                    window: p.window_ready.window,
+                },
+                KOAN_CMD_TOPLEVEL_CLOSE => ToWayland::ToplevelClose {
+                    toplevel: p.toplevel_close.toplevel as usize,
+                },
+                KOAN_CMD_TOPLEVEL_CONFIGURE => ToWayland::ToplevelConfigure(p.toplevel_configure),
+                KOAN_CMD_POPUP_READY => ToWayland::PopupReady {
+                    popup: p.popup_ready.popup as usize,
+                    window: p.popup_ready.window,
+                },
+                KOAN_CMD_DISMISS_POPUPS => ToWayland::DismissPopups,
+                KOAN_CMD_OUTPUT_MODE => ToWayland::OutputMode(p.output_mode),
+                KOAN_CMD_TEST_FENCE_BEGIN | KOAN_CMD_TEST_FENCE_PART => ToWayland::TestFence,
+                _ => return None,
+            })
+        }
     }
 }
 

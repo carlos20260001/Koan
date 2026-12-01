@@ -13,6 +13,8 @@
 
 use std::{ffi::c_void, ptr, sync::Mutex};
 
+use smithay::reexports::pixman;
+
 /// Header size, and the alignment of what callers get.
 const HEADER: usize = 64;
 /// Released buffers kept at most: a few windows' worth.
@@ -119,6 +121,67 @@ pub fn stats() -> Stats {
         cached: pool.cached.len() as i32,
     }
 }
+
+/// A frame buffer owned on the Rust side: released when dropped, unless
+/// handed to app_server with [`FrameBuf::into_raw`].
+pub struct FrameBuf {
+    ptr: *mut c_void,
+    size: usize,
+}
+
+impl FrameBuf {
+    pub fn alloc(size: usize) -> Option<FrameBuf> {
+        let ptr = alloc(size);
+        (!ptr.is_null()).then_some(FrameBuf { ptr, size })
+    }
+
+    /// Give up ownership: the receiver releases it with
+    /// `koan_frame_release()`.
+    pub fn into_raw(self) -> *mut c_void {
+        let ptr = self.ptr;
+        std::mem::forget(self);
+        ptr
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: an allocation of `size` bytes we own; pixman wrote it or
+        // it is uninitialised memory read only by tests after a compose
+        // filled it.
+        unsafe { std::slice::from_raw_parts(self.ptr.cast(), self.size) }
+    }
+
+    /// A pixman image over the buffer, for the renderer to draw into. It
+    /// must be dropped before the buffer is (`compose` does).
+    pub fn pixman_image(
+        &mut self,
+        format: pixman::FormatCode,
+        width: i32,
+        height: i32,
+        stride: i32,
+    ) -> Option<pixman::Image<'static, 'static>> {
+        let (w, h, s) = (
+            usize::try_from(width).ok()?,
+            usize::try_from(height).ok()?,
+            usize::try_from(stride).ok()?,
+        );
+        if s.checked_mul(h)? > self.size || w.checked_mul(4)? > s {
+            return None;
+        }
+        // SAFETY: the buffer holds stride * height bytes, is 64-byte
+        // aligned and outlives the image (see above).
+        unsafe { pixman::Image::from_raw_mut(format, w, h, self.ptr.cast(), s, false) }.ok()
+    }
+}
+
+impl Drop for FrameBuf {
+    fn drop(&mut self) {
+        // SAFETY: still ours (into_raw forgets self).
+        unsafe { release(self.ptr) };
+    }
+}
+
+// SAFETY: plain memory owned by this value alone.
+unsafe impl Send for FrameBuf {}
 
 #[cfg(test)]
 mod tests {

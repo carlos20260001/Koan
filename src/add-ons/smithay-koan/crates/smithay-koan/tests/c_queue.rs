@@ -33,7 +33,16 @@ fn c_program_drives_the_queue_through_the_headers() {
         .arg(manifest.join("../../include"))
         .arg(manifest.join("tests/c/queue_test.c"))
         .arg(&lib)
-        .args(["-lpthread", "-ldl", "-lm", "-lrt", "-lutil", "-o"])
+        .args([
+            "-lpixman-1",
+            "-lxkbcommon",
+            "-lpthread",
+            "-ldl",
+            "-lm",
+            "-lrt",
+            "-lutil",
+            "-o",
+        ])
         .arg(&out)
         .status()
         .unwrap_or_else(|err| panic!("cannot run {cc}: {err}"));
