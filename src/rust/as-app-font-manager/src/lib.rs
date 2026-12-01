@@ -79,10 +79,9 @@ impl AppFontManager {
 		Ok(FontId { family, style })
 	}
 
-	/// `AddUserFontFromMemory()`. The manager keeps reading `data` while
-	/// the font is in use, so it is leaked for the life of the process.
-	pub fn add_memory(&self, data: Vec<u8>, index: u16, instance: u16) -> Result<FontId> {
-		let data: &'static [u8] = Vec::leak(data);
+	/// `AddUserFontFromMemory()`, as app_server does it for a client: the
+	/// font's style keeps a copy of `data`.
+	pub fn add_memory(&self, data: &[u8], index: u16, instance: u16) -> Result<FontId> {
 		let (mut family, mut style) = (0, 0);
 		check(unsafe {
 			as_app_font_manager_add_memory(

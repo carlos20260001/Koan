@@ -65,6 +65,38 @@ compiled only with `link`, to run on a target:
 cargo test -p as-bitmap-drawing-engine -p as-global-font-manager --features as-bitmap-drawing-engine/link,as-global-font-manager/link
 ```
 
+## Running on a target (the ISO in QEMU)
+
+The binaries must be built against the image's libraries, not the build
+host's (its glibc and libstdc++ are newer than Debian trixie's): build them
+in the project's container, which has cargo and libclang, and link the
+image's own libbe.so and libroot.so from the baked chroot:
+
+```bash
+CH=/vitruvian/generated.release/image_tree/chroot.baked-YYYYMMDD
+podman run --rm --network host -v "$PWD":/vitruvian:z -w /vitruvian/src/rust \
+    -e CARGO_HOME=/vitruvian/generated.release/cargo-home \
+    -e CARGO_TARGET_DIR=/vitruvian/generated.release/rust-target \
+    -e VOS_LIBBE_DIR=$CH/usr/lib -e VOS_LIBROOT_DIR=$CH/usr/lib \
+    -e "RUSTFLAGS=-C link-arg=-Wl,-rpath-link,$CH/usr/lib:$CH/usr/lib/x86_64-linux-gnu" \
+    localhost/airos-haiku-master_build \
+    cargo test --no-run -p as-bitmap-drawing-engine -p as-global-font-manager \
+        --features as-bitmap-drawing-engine/link,as-global-font-manager/link
+```
+
+Then boot the ISO with `docker/debug/qemu-headless.sh` (with
+`VOS_VM_SHARED` pointing at a directory holding the binaries), get a root
+shell with `docker/debug/vm-shell.sh`, mount the share
+(`mount -t 9p -o trans=virtio,version=9p2000.L host_shared /mnt/host_shared`)
+and run them.
+
+Run so far (2026-12-01, the 2026-11-30 ISO): the font-manager test, the
+three drawing tests (shapes, clipping and gradients, text measured and
+drawn), and `desktop_server` with `desktop_client`: the server registers
+with the registrar and shows in `roster`; the client finds it by signature,
+sends `AS_GET_DESKTOP` and gets the desktop port back, or `B_ERROR` for a
+wrong protocol version, as from `AppServer`.
+
 ## libbe behaviour worth knowing
 
 - A region goes over the link as `BRegion` stores it: rects with exclusive
@@ -79,6 +111,18 @@ cargo test -p as-bitmap-drawing-engine -p as-global-font-manager --features as-b
   those bytes zeroed.
 - `BMessage::Flatten()` is const but writes the header, so `Message` is
   `Send` but not `Sync`.
+- `BRect` and `BPoint` have user-defined copy constructors, so the C++ ABI
+  passes them by hidden reference: the shims take them by pointer. Every
+  type a shim passes by value is checked at compile time to have a trivial
+  copy constructor and destructor (`rgb_color` has a user `operator=`,
+  which does not matter).
+- A font added from memory is opened from the data handed to its style
+  afterwards (`SetFontData()`, as `ServerApp` does); the style owns that
+  `malloc()`ed copy.
+- Quitting `gFontManager` shuts FreeType down while the static `FontCache`
+  still holds faces, which it closes at process exit: app_server's own
+  test-mode shutdown has the same order, and the process crashes on its
+  way out.
 - `handle_reply()` (the synchronous `SendMessage()`) calls
   `VRefCache::AdoptCaps()` for every reply, with caps or without.
 - A message whose sender waits for a reply sends `B_NO_REPLY` when it is
@@ -86,16 +130,9 @@ cargo test -p as-bitmap-drawing-engine -p as-global-font-manager --features as-b
 
 ## Not done yet
 
-- The drawing and font-manager tests have not run: they need
-  `gFontManager`, a `BLooper` that scans the system font directories
-  through the storage kit and node monitoring, which be-host does not
-  provide (bringing those up on the build host means libbe's storage and
-  looper sources over libroot2's Linux `fs/` layer, and threads in the
-  fake kernel). They are type-checked; running them needs a target.
-- `be-server` has not run: `BApplication` needs the registrar, the launch
-  daemon and the storage kit, which be-host does not provide, so its shim
-  is only checked to compile against the real headers. Registration and the
-  `desktop_server` example need a target.
+- The binding tests in be-host (link, message, messenger, region) run on
+  the build host only; on a target they would need their own versions over
+  real ports.
 - The screen's drawing engine and hardware interfaces (DRM/KMS, fbdev),
   `ServerBitmap`/`DrawBitmap`, and `BShape`/`BGradient` themselves (the
   link and drawing bindings pass their data; the shims build the C++
@@ -104,5 +141,5 @@ cargo test -p as-bitmap-drawing-engine -p as-global-font-manager --features as-b
   app_server's FreeType users (FontEngine, FontCacheEntry, FontStyle,
   the font managers, ColorGlyphRenderer, OpenTypeLigatures, AGG's font
   adapter) on it, compared glyph by glyph against FreeType's output.
-- Linking against libbe.so and running on a target with Nexus ports: so
-  far everything runs on the build host, over be-host's fake kernel.
+- The server itself: windows, views, desktops and their messaging, on top
+  of these bindings.

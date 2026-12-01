@@ -5,6 +5,9 @@
 //!
 //! A [`DrawingEngine`] is borrowed from the binding of the subclass that
 //! owns it (as-bitmap-drawing-engine for off-screen drawing).
+//!
+//! `BRect` and `BPoint` cross to C++ by pointer: their user-defined copy
+//! constructors make the C++ ABI pass them by hidden reference.
 
 use as_server_font::ServerFont;
 use be_region::Region;
@@ -30,48 +33,64 @@ extern "C" {
 	fn as_drawing_engine_set_blending_mode(e: Raw, source: i32, function: i32);
 	fn as_drawing_engine_set_font(e: Raw, font: Raw);
 	fn as_drawing_engine_set_transform(e: Raw, m: *const f64, x: i32, y: i32);
-	fn as_drawing_engine_invert_rect(e: Raw, r: BRect);
-	fn as_drawing_engine_fill_rect_color(e: Raw, r: BRect, c: rgb_color);
-	fn as_drawing_engine_fill_rect(e: Raw, r: BRect);
-	fn as_drawing_engine_stroke_rect_color(e: Raw, r: BRect, c: rgb_color);
-	fn as_drawing_engine_stroke_rect(e: Raw, r: BRect);
+	fn as_drawing_engine_invert_rect(e: Raw, r: *const BRect);
+	fn as_drawing_engine_fill_rect_color(e: Raw, r: *const BRect, c: rgb_color);
+	fn as_drawing_engine_fill_rect(e: Raw, r: *const BRect);
+	fn as_drawing_engine_stroke_rect_color(e: Raw, r: *const BRect, c: rgb_color);
+	fn as_drawing_engine_stroke_rect(e: Raw, r: *const BRect);
 	fn as_drawing_engine_fill_region_color(e: Raw, region: Raw, c: rgb_color);
 	fn as_drawing_engine_fill_region(e: Raw, region: Raw);
-	fn as_drawing_engine_stroke_line_color(e: Raw, a: BPoint, b: BPoint, c: rgb_color);
-	fn as_drawing_engine_stroke_line(e: Raw, a: BPoint, b: BPoint);
-	fn as_drawing_engine_stroke_point(e: Raw, p: BPoint, c: rgb_color);
-	fn as_drawing_engine_draw_ellipse(e: Raw, r: BRect, filled: bool);
-	fn as_drawing_engine_draw_arc(e: Raw, r: BRect, angle: f32, span: f32, filled: bool);
-	fn as_drawing_engine_draw_round_rect(e: Raw, r: BRect, xr: f32, yr: f32, filled: bool);
+	fn as_drawing_engine_stroke_line_color(
+		e: Raw,
+		a: *const BPoint,
+		b: *const BPoint,
+		c: rgb_color,
+	);
+	fn as_drawing_engine_stroke_line(e: Raw, a: *const BPoint, b: *const BPoint);
+	fn as_drawing_engine_stroke_point(e: Raw, p: *const BPoint, c: rgb_color);
+	fn as_drawing_engine_draw_ellipse(e: Raw, r: *const BRect, filled: bool);
+	fn as_drawing_engine_draw_arc(e: Raw, r: *const BRect, angle: f32, span: f32, filled: bool);
+	fn as_drawing_engine_draw_round_rect(e: Raw, r: *const BRect, xr: f32, yr: f32, filled: bool);
 	fn as_drawing_engine_draw_bezier(e: Raw, points: *mut BPoint, filled: bool);
 	fn as_drawing_engine_draw_polygon(
 		e: Raw,
 		points: *mut BPoint,
 		count: i32,
-		bounds: BRect,
+		bounds: *const BRect,
 		filled: bool,
 		closed: bool,
 	);
-	fn as_drawing_engine_draw_triangle(e: Raw, points: *mut BPoint, bounds: BRect, filled: bool);
+	fn as_drawing_engine_draw_triangle(
+		e: Raw,
+		points: *mut BPoint,
+		bounds: *const BRect,
+		filled: bool,
+	);
 	fn as_drawing_engine_draw_shape(
 		e: Raw,
-		bounds: BRect,
+		bounds: *const BRect,
 		op_count: i32,
 		ops: *const u32,
 		point_count: i32,
 		points: *const BPoint,
 		filled: bool,
-		offset: BPoint,
+		offset: *const BPoint,
 		scale: f32,
 	);
-	fn as_drawing_engine_fill_rect_gradient(e: Raw, r: BRect, g: *const RawGradient);
+	fn as_drawing_engine_fill_rect_gradient(e: Raw, r: *const BRect, g: *const RawGradient);
 	fn as_drawing_engine_draw_ellipse_gradient(
 		e: Raw,
-		r: BRect,
+		r: *const BRect,
 		filled: bool,
 		g: *const RawGradient,
 	);
-	fn as_drawing_engine_draw_string(e: Raw, s: *const c_char, length: i32, at: BPoint) -> BPoint;
+	fn as_drawing_engine_draw_string(
+		e: Raw,
+		s: *const c_char,
+		length: i32,
+		at: *const BPoint,
+		end: *mut BPoint,
+	);
 	fn as_drawing_engine_string_width(e: Raw, s: *const c_char, length: i32) -> f32;
 	fn as_drawing_engine_copy_region(e: Raw, region: Raw, x: i32, y: i32) -> bool;
 }
@@ -194,25 +213,25 @@ impl<'a> DrawingEngine<'a> {
 	}
 
 	pub fn invert_rect(&mut self, rect: BRect) {
-		unsafe { as_drawing_engine_invert_rect(self.raw, rect) }
+		unsafe { as_drawing_engine_invert_rect(self.raw, &rect) }
 	}
 
 	/// `FillRect(rect, color)`.
 	pub fn fill_rect_color(&mut self, rect: BRect, color: rgb_color) {
-		unsafe { as_drawing_engine_fill_rect_color(self.raw, rect, color) }
+		unsafe { as_drawing_engine_fill_rect_color(self.raw, &rect, color) }
 	}
 
 	/// `FillRect(rect)` with the current state.
 	pub fn fill_rect(&mut self, rect: BRect) {
-		unsafe { as_drawing_engine_fill_rect(self.raw, rect) }
+		unsafe { as_drawing_engine_fill_rect(self.raw, &rect) }
 	}
 
 	pub fn stroke_rect_color(&mut self, rect: BRect, color: rgb_color) {
-		unsafe { as_drawing_engine_stroke_rect_color(self.raw, rect, color) }
+		unsafe { as_drawing_engine_stroke_rect_color(self.raw, &rect, color) }
 	}
 
 	pub fn stroke_rect(&mut self, rect: BRect) {
-		unsafe { as_drawing_engine_stroke_rect(self.raw, rect) }
+		unsafe { as_drawing_engine_stroke_rect(self.raw, &rect) }
 	}
 
 	pub fn fill_region_color(&mut self, region: &Region, color: rgb_color) {
@@ -224,27 +243,27 @@ impl<'a> DrawingEngine<'a> {
 	}
 
 	pub fn stroke_line_color(&mut self, start: BPoint, end: BPoint, color: rgb_color) {
-		unsafe { as_drawing_engine_stroke_line_color(self.raw, start, end, color) }
+		unsafe { as_drawing_engine_stroke_line_color(self.raw, &start, &end, color) }
 	}
 
 	pub fn stroke_line(&mut self, start: BPoint, end: BPoint) {
-		unsafe { as_drawing_engine_stroke_line(self.raw, start, end) }
+		unsafe { as_drawing_engine_stroke_line(self.raw, &start, &end) }
 	}
 
 	pub fn stroke_point(&mut self, point: BPoint, color: rgb_color) {
-		unsafe { as_drawing_engine_stroke_point(self.raw, point, color) }
+		unsafe { as_drawing_engine_stroke_point(self.raw, &point, color) }
 	}
 
 	pub fn draw_ellipse(&mut self, rect: BRect, filled: bool) {
-		unsafe { as_drawing_engine_draw_ellipse(self.raw, rect, filled) }
+		unsafe { as_drawing_engine_draw_ellipse(self.raw, &rect, filled) }
 	}
 
 	pub fn draw_arc(&mut self, rect: BRect, angle: f32, span: f32, filled: bool) {
-		unsafe { as_drawing_engine_draw_arc(self.raw, rect, angle, span, filled) }
+		unsafe { as_drawing_engine_draw_arc(self.raw, &rect, angle, span, filled) }
 	}
 
 	pub fn draw_round_rect(&mut self, rect: BRect, x_radius: f32, y_radius: f32, filled: bool) {
-		unsafe { as_drawing_engine_draw_round_rect(self.raw, rect, x_radius, y_radius, filled) }
+		unsafe { as_drawing_engine_draw_round_rect(self.raw, &rect, x_radius, y_radius, filled) }
 	}
 
 	pub fn draw_bezier(&mut self, mut points: [BPoint; 4], filled: bool) {
@@ -258,7 +277,7 @@ impl<'a> DrawingEngine<'a> {
 				self.raw,
 				points.as_mut_ptr(),
 				points.len() as i32,
-				bounds,
+				&bounds,
 				filled,
 				closed,
 			)
@@ -266,7 +285,7 @@ impl<'a> DrawingEngine<'a> {
 	}
 
 	pub fn draw_triangle(&mut self, mut points: [BPoint; 3], bounds: BRect, filled: bool) {
-		unsafe { as_drawing_engine_draw_triangle(self.raw, points.as_mut_ptr(), bounds, filled) }
+		unsafe { as_drawing_engine_draw_triangle(self.raw, points.as_mut_ptr(), &bounds, filled) }
 	}
 
 	/// `DrawShape()` of a shape's ops and points, placed at `offset` and
@@ -282,13 +301,13 @@ impl<'a> DrawingEngine<'a> {
 		unsafe {
 			as_drawing_engine_draw_shape(
 				self.raw,
-				bounds,
+				&bounds,
 				shape.ops.len() as i32,
 				shape.ops.as_ptr(),
 				shape.points.len() as i32,
 				shape.points.as_ptr(),
 				filled,
-				offset,
+				&offset,
 				scale,
 			)
 		}
@@ -296,22 +315,30 @@ impl<'a> DrawingEngine<'a> {
 
 	pub fn fill_rect_gradient(&mut self, rect: BRect, gradient: &Gradient) {
 		with_gradient(gradient, |g| unsafe {
-			as_drawing_engine_fill_rect_gradient(self.raw, rect, g)
+			as_drawing_engine_fill_rect_gradient(self.raw, &rect, g)
 		})
 	}
 
 	pub fn draw_ellipse_gradient(&mut self, rect: BRect, filled: bool, gradient: &Gradient) {
 		with_gradient(gradient, |g| unsafe {
-			as_drawing_engine_draw_ellipse_gradient(self.raw, rect, filled, g)
+			as_drawing_engine_draw_ellipse_gradient(self.raw, &rect, filled, g)
 		})
 	}
 
 	/// `DrawString()` of UTF-8 `text` with its baseline starting at `at`,
 	/// in the current font; returns where the next glyph would go.
 	pub fn draw_string(&mut self, text: &str, at: BPoint) -> BPoint {
+		let mut end = BPoint::default();
 		unsafe {
-			as_drawing_engine_draw_string(self.raw, text.as_ptr().cast(), text.len() as i32, at)
-		}
+			as_drawing_engine_draw_string(
+				self.raw,
+				text.as_ptr().cast(),
+				text.len() as i32,
+				&at,
+				&mut end,
+			)
+		};
+		end
 	}
 
 	/// `StringWidth()` in the current font.

@@ -3,10 +3,15 @@
  * function per member function used. The engine itself comes from a
  * subclass's binding (as-bitmap-drawing-engine, later the screen's).
  *
+ * BRect and BPoint have user-defined copy constructors, so the C++ ABI
+ * passes them by hidden reference, not in registers as a C struct of the
+ * same members would go: every one crosses here by pointer.
+ *
  * Distributed under the terms of the MIT License.
  */
 
 #include <new>
+#include <type_traits>
 #include <string.h>
 
 #include <AffineTransform.h>
@@ -73,6 +78,15 @@ make_gradient(const as_gradient& g)
 }
 
 
+// Types passed by value must be plain C structs to the calling convention:
+// a trivial copy constructor and destructor (a user operator=, as
+// rgb_color has, does not matter). BRect and BPoint are not; they go by
+// pointer.
+static_assert(std::is_trivially_copy_constructible<rgb_color>::value
+		&& std::is_trivially_destructible<rgb_color>::value,
+	"rgb_color is passed by value: it must cross the C ABI as a plain struct");
+
+
 extern "C" {
 
 bool as_drawing_engine_lock_parallel(DrawingEngine* e) { return e->LockParallelAccess(); }
@@ -134,23 +148,23 @@ as_drawing_engine_set_transform(DrawingEngine* e, const double* m,
 		xOffset, yOffset);
 }
 
-void as_drawing_engine_invert_rect(DrawingEngine* e, BRect r) { e->InvertRect(r); }
+void as_drawing_engine_invert_rect(DrawingEngine* e, const BRect* r) { e->InvertRect(*r); }
 
 void
-as_drawing_engine_fill_rect_color(DrawingEngine* e, BRect r, rgb_color c)
+as_drawing_engine_fill_rect_color(DrawingEngine* e, const BRect* r, rgb_color c)
 {
-	e->FillRect(r, c);
+	e->FillRect(*r, c);
 }
 
-void as_drawing_engine_fill_rect(DrawingEngine* e, BRect r) { e->FillRect(r); }
+void as_drawing_engine_fill_rect(DrawingEngine* e, const BRect* r) { e->FillRect(*r); }
 
 void
-as_drawing_engine_stroke_rect_color(DrawingEngine* e, BRect r, rgb_color c)
+as_drawing_engine_stroke_rect_color(DrawingEngine* e, const BRect* r, rgb_color c)
 {
-	e->StrokeRect(r, c);
+	e->StrokeRect(*r, c);
 }
 
-void as_drawing_engine_stroke_rect(DrawingEngine* e, BRect r) { e->StrokeRect(r); }
+void as_drawing_engine_stroke_rect(DrawingEngine* e, const BRect* r) { e->StrokeRect(*r); }
 
 void
 as_drawing_engine_fill_region_color(DrawingEngine* e, BRegion* region,
@@ -166,42 +180,42 @@ as_drawing_engine_fill_region(DrawingEngine* e, BRegion* region)
 }
 
 void
-as_drawing_engine_stroke_line_color(DrawingEngine* e, BPoint a, BPoint b,
+as_drawing_engine_stroke_line_color(DrawingEngine* e, const BPoint* a, const BPoint* b,
 	rgb_color c)
 {
-	e->StrokeLine(a, b, c);
+	e->StrokeLine(*a, *b, c);
 }
 
 void
-as_drawing_engine_stroke_line(DrawingEngine* e, BPoint a, BPoint b)
+as_drawing_engine_stroke_line(DrawingEngine* e, const BPoint* a, const BPoint* b)
 {
-	e->StrokeLine(a, b);
+	e->StrokeLine(*a, *b);
 }
 
 void
-as_drawing_engine_stroke_point(DrawingEngine* e, BPoint p, rgb_color c)
+as_drawing_engine_stroke_point(DrawingEngine* e, const BPoint* p, rgb_color c)
 {
-	e->StrokePoint(p, c);
+	e->StrokePoint(*p, c);
 }
 
 void
-as_drawing_engine_draw_ellipse(DrawingEngine* e, BRect r, bool filled)
+as_drawing_engine_draw_ellipse(DrawingEngine* e, const BRect* r, bool filled)
 {
-	e->DrawEllipse(r, filled);
+	e->DrawEllipse(*r, filled);
 }
 
 void
-as_drawing_engine_draw_arc(DrawingEngine* e, BRect r, float angle, float span,
+as_drawing_engine_draw_arc(DrawingEngine* e, const BRect* r, float angle, float span,
 	bool filled)
 {
-	e->DrawArc(r, angle, span, filled);
+	e->DrawArc(*r, angle, span, filled);
 }
 
 void
-as_drawing_engine_draw_round_rect(DrawingEngine* e, BRect r, float xRadius,
+as_drawing_engine_draw_round_rect(DrawingEngine* e, const BRect* r, float xRadius,
 	float yRadius, bool filled)
 {
-	e->DrawRoundRect(r, xRadius, yRadius, filled);
+	e->DrawRoundRect(*r, xRadius, yRadius, filled);
 }
 
 void
@@ -212,54 +226,54 @@ as_drawing_engine_draw_bezier(DrawingEngine* e, BPoint* points, bool filled)
 
 void
 as_drawing_engine_draw_polygon(DrawingEngine* e, BPoint* points, int32 count,
-	BRect bounds, bool filled, bool closed)
+	const BRect* bounds, bool filled, bool closed)
 {
-	e->DrawPolygon(points, count, bounds, filled, closed);
+	e->DrawPolygon(points, count, *bounds, filled, closed);
 }
 
 void
 as_drawing_engine_draw_triangle(DrawingEngine* e, BPoint* points,
-	BRect bounds, bool filled)
+	const BRect* bounds, bool filled)
 {
-	e->DrawTriangle(points, bounds, filled);
+	e->DrawTriangle(points, *bounds, filled);
 }
 
 void
-as_drawing_engine_draw_shape(DrawingEngine* e, BRect bounds, int32 opCount,
+as_drawing_engine_draw_shape(DrawingEngine* e, const BRect* bounds, int32 opCount,
 	const uint32* ops, int32 pointCount, const BPoint* points, bool filled,
-	BPoint offset, float scale)
+	const BPoint* offset, float scale)
 {
-	e->DrawShape(bounds, opCount, ops, pointCount, points, filled, offset,
+	e->DrawShape(*bounds, opCount, ops, pointCount, points, filled, *offset,
 		scale);
 }
 
 void
-as_drawing_engine_fill_rect_gradient(DrawingEngine* e, BRect r,
+as_drawing_engine_fill_rect_gradient(DrawingEngine* e, const BRect* r,
 	const as_gradient* g)
 {
 	BGradient* gradient = make_gradient(*g);
 	if (gradient == NULL)
 		return;
-	e->FillRect(r, *gradient);
+	e->FillRect(*r, *gradient);
 	delete gradient;
 }
 
 void
-as_drawing_engine_draw_ellipse_gradient(DrawingEngine* e, BRect r,
+as_drawing_engine_draw_ellipse_gradient(DrawingEngine* e, const BRect* r,
 	bool filled, const as_gradient* g)
 {
 	BGradient* gradient = make_gradient(*g);
 	if (gradient == NULL)
 		return;
-	e->DrawEllipse(r, filled, *gradient);
+	e->DrawEllipse(*r, filled, *gradient);
 	delete gradient;
 }
 
-BPoint
+void
 as_drawing_engine_draw_string(DrawingEngine* e, const char* string,
-	int32 length, BPoint where)
+	int32 length, const BPoint* where, BPoint* _end)
 {
-	return e->DrawString(string, length, where);
+	*_end = e->DrawString(string, length, *where);
 }
 
 float

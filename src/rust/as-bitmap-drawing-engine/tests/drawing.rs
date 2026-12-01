@@ -150,7 +150,7 @@ fn text_is_measured_and_drawn() {
 	// From memory: loading from a file needs the storage kit, which
 	// be-host does not provide.
 	let id = manager
-		.add_memory(std::fs::read(&path).unwrap(), 0, 0)
+		.add_memory(&std::fs::read(&path).unwrap(), 0, 0)
 		.unwrap();
 	let mut font = ServerFont::new(&manager, id, 20.0).unwrap();
 	assert_eq!(font.family(), "DejaVu Sans");

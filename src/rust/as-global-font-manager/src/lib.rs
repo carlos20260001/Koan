@@ -41,6 +41,10 @@ pub fn start() -> Result<()> {
 }
 
 /// Quits `gFontManager`. Fonts taken from it before must be gone.
+///
+/// Like app_server's own (test-mode) shutdown, this shuts FreeType down
+/// while the static `FontCache` still holds faces, which it closes when the
+/// process exits: a process that called `stop()` crashes on its way out.
 pub fn stop() {
 	unsafe { as_global_font_manager_stop() }
 }

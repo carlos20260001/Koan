@@ -39,7 +39,7 @@ extern "C" {
 	fn as_server_font_style(f: Raw) -> *const c_char;
 	fn as_server_font_string_width(f: Raw, string: *const c_char, length: i32) -> f32;
 	fn as_server_font_height(f: Raw, height: *mut FontHeight);
-	fn as_server_font_bounding_box(f: Raw) -> BRect;
+	fn as_server_font_bounding_box(f: Raw, out: *mut BRect);
 	fn as_server_font_escapements(
 		f: Raw,
 		string: *const c_char,
@@ -176,7 +176,9 @@ impl ServerFont {
 
 	/// `BoundingBox()`.
 	pub fn bounding_box(&self) -> BRect {
-		unsafe { as_server_font_bounding_box(self.raw) }
+		let mut out = BRect::default();
+		unsafe { as_server_font_bounding_box(self.raw, &mut out) };
+		out
 	}
 
 	/// `GetEscapements()`: each character's advance, in em units.

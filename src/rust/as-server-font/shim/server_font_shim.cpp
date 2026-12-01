@@ -53,10 +53,13 @@ as_server_font_height(const ServerFont* f, font_height* height)
 	f->GetHeight(*height);
 }
 
-BRect
-as_server_font_bounding_box(ServerFont* f)
+/*!	BoundingBox(), written to \a _box: BRect's copy constructor makes
+	the C++ ABI return it through hidden memory, not as a C struct.
+*/
+void
+as_server_font_bounding_box(ServerFont* f, BRect* _box)
 {
-	return f->BoundingBox();
+	*_box = f->BoundingBox();
 }
 
 /*!	GetEscapements() of \a count characters of \a string (UTF-8, \a length

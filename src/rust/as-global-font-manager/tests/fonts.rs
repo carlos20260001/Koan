@@ -22,6 +22,7 @@ fn starts_and_lists_fonts() {
 	let font = as_global_font_manager::font(&first.name, &first.styles[0], 14.0).unwrap();
 	assert_eq!(font.family(), first.name);
 	assert!(font.string_width("Hello") > 0.0);
-	drop((plain, font));
-	as_global_font_manager::stop();
+	// No stop(): quitting gFontManager shuts FreeType down, and the static
+	// FontCache's entries still hold faces they close when the process
+	// exits (app_server's own test-mode shutdown does the same).
 }

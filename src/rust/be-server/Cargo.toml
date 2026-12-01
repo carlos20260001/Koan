@@ -24,3 +24,7 @@ be-build.workspace = true
 [[example]]
 name = "desktop_server"
 required-features = ["link"]
+
+[[example]]
+name = "desktop_client"
+required-features = ["link"]

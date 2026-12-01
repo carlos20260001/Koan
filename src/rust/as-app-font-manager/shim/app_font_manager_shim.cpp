@@ -6,6 +6,8 @@
  */
 
 #include <new>
+#include <stdlib.h>
+#include <string.h>
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -50,18 +52,39 @@ as_app_font_manager_add_file(AppFontManager* m, const char* path, uint16 index,
 	return status;
 }
 
+/*!	What ServerApp does for AS_ADD_FONT_MEMORY: the data copied into a
+	malloc()ed buffer, the font added from it, then the buffer handed to
+	the style (SetFontData()), which owns and frees it, and which
+	FontCacheEntry opens the face from.
+*/
 status_t
 as_app_font_manager_add_memory(AppFontManager* m, const uint8* data,
 	size_t size, uint16 index, uint16 instance, uint16* _family,
 	uint16* _style)
 {
-	if (!m->Lock())
+	FT_Byte* fontData = (FT_Byte*)malloc(size);
+	if (fontData == NULL)
+		return B_NO_MEMORY;
+	memcpy(fontData, data, size);
+
+	if (!m->Lock()) {
+		free(fontData);
 		return B_ERROR;
-	status_t status = m->AddUserFontFromMemory(data, size, index, instance,
-		*_family, *_style);
+	}
+	status_t status = m->AddUserFontFromMemory(fontData, size, index,
+		instance, *_family, *_style);
+	FontStyle* style = status == B_OK ? m->GetStyle(*_family, *_style) : NULL;
+	if (style != NULL)
+		style->SetFontData(fontData, size);
+	else {
+		free(fontData);
+		if (status == B_OK)
+			status = B_ERROR;
+	}
 	m->Unlock();
 	return status;
 }
+
 
 /*!	The FontStyle the manager keeps for (family, style), or NULL. */
 FontStyle*

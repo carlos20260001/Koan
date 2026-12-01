@@ -6,8 +6,18 @@
  */
 
 #include <new>
+#include <type_traits>
 
 #include <Region.h>
+
+
+// Types passed by value must be plain C structs to the calling convention:
+// a trivial copy constructor and destructor (a user operator=, as
+// rgb_color has, does not matter). BRect and BPoint are not; they go by
+// pointer.
+static_assert(std::is_trivially_copy_constructible<clipping_rect>::value
+		&& std::is_trivially_destructible<clipping_rect>::value,
+	"clipping_rect is passed by value: it must cross the C ABI as a plain struct");
 
 
 extern "C" {
