@@ -1,0 +1,37 @@
+# smithay-koan: Koan's Wayland server on Smithay (ARCHITECTURE.md).
+#
+# Copyright 2026, Koan contributors. MIT licence.
+
+[workspace]
+resolver = "3"
+members = ["crates/smithay-koan"]
+exclude = ["third_party"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.88"
+
+[workspace.dependencies]
+libc = "0.2"
+log = "0.4"
+thiserror = "2"
+
+# Smithay at 840be4e6db402d2c3d92e624955e805a68604454 (master, 2026-11-29),
+# sources verbatim. Only the Wayland protocol side, the desktop helpers and
+# the pixman renderer: no DRM, GBM, EGL, Vulkan, libinput, winit, X11 or
+# Xwayland.
+[workspace.dependencies.smithay]
+path = "third_party/smithay"
+default-features = false
+features = ["wayland_frontend", "desktop", "renderer_pixman"]
+
+[workspace.lints.clippy]
+# Explicit imports, as in yserver; `use super::*` in test modules is exempt.
+wildcard_imports = "warn"
+
+# Keep DWARF unwind info in release builds for perf (see yserver's
+# Cargo.toml for the measurements).
+[profile.release]
+debug = true

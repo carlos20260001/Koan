@@ -1,0 +1,21 @@
+[package]
+name = "smithay-koan"
+description = "Koan's Wayland server on Smithay: the Koan layer and its C interface"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "smithay_koan"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+libc.workspace = true
+log.workspace = true
+smithay.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

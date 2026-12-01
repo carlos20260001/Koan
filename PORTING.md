@@ -1302,8 +1302,10 @@ Koan layer in Rust, written to yserver's coding rules. Design:
 (2026-11-29).
 - [x] Architecture written; D1 decided: the native side is app_server's
       Wayland bridge, as in wlroots-koan (user, 2026-11-30)
-- [ ] Crate workspace, vendored Smithay, C headers (`koan_*.h`), queue and frame
-      pool with a C layout test
+- [x] Crate workspace, Smithay in `third_party/smithay`, C headers (`koan_*.h`),
+      queue and frame pool with a C layout test (2026-12-01): 7 tests pass on the
+      host and in the build container, clippy `-D warnings` and nightly fmt clean.
+      crates.io dependencies pinned by `Cargo.lock`, not vendored (70 MB; open)
 - [ ] Server, adapter, compose, output; wayland-client tests
 - [ ] `VOS_WITH_SMITHAY_KOAN` (default `OFF`) and app_server's
       `WaylandWindowBridge` ported from Koan

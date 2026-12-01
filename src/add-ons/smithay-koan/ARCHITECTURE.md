@@ -1,6 +1,8 @@
 # smithay-koan architecture
 
-Date: 2026-11-30. Status: design only, nothing implemented.
+Date: 2026-11-30. Status: the command queue, the frame pool and the C
+headers are built and tested; the server and adapter are not written yet
+(README.md, PORTING.md M14).
 
 smithay-koan is Koan's Wayland server built on [Smithay] instead of
 wlroots. It keeps the architecture of wlroots-koan (Koan `master`,
@@ -224,7 +226,7 @@ src/add-ons/smithay-koan/
   README.md, AGENTS.md   status, how to build and test
   Cargo.toml             workspace (members: crates/*), lints, profiles
   Cargo.lock             committed; builds use --locked
-  rust-toolchain.toml    stable 1.99.1 (the build image's)
+  rust-toolchain.toml    stable, as yserver (the build image pins 1.99.1)
   rustfmt.toml           yserver's
   CMakeLists.txt         drives cargo; target smithay_koan + include dir
   include/               koan_types.h, koan_server.h, koan_adapter.h,
@@ -238,9 +240,10 @@ src/add-ons/smithay-koan/
     src/queue.rs         koan_queue
     src/frame.rs         koan_frame
     src/ffi.rs           every extern "C" function, nothing else
-    tests/               wayland-client tests, C layout test
+    tests/               wayland-client tests, C layout test, C queue
+                         program (tests/c/)
   third_party/smithay/   Smithay at the pinned commit, verbatim
-  vendor/                crates.io dependencies (cargo vendor) for
+  vendor/                (open decision 1) crates.io dependencies for
                          offline builds, as in yserver's koan branch
 ```
 
@@ -292,6 +295,9 @@ rustfmt.toml):
 ## Open decisions
 
 1. Whether `vendor/` holds the crates.io dependencies in this tree or the
-   build image keeps a cargo cache (yserver's fork vendors them).
+   build image keeps a cargo cache (yserver's fork vendors them). Vendored
+   with `cargo vendor-filterer` for x86_64 and aarch64 Linux they are
+   70 MB, so they are not committed yet: `Cargo.lock` pins every version
+   and builds use `--locked`, as `src/rust` does.
 2. Which of the "not in the first version" items the native side needs
    first.
