@@ -26,6 +26,10 @@
 # as-drawing-engine         binds drawing/DrawingEngine.cpp
 # as-bitmap-drawing-engine  binds drawing/BitmapDrawingEngine.cpp
 # as-message-looper port of MessageLooper.cpp (server code, in Rust)
+# as-draw-state     port of DrawState.cpp
+# as-view           port of View.cpp
+# as-window         port of Window.cpp
+# as-server-window  port of ServerWindow.cpp
 # as-server-app     port of ServerApp.cpp
 # as-desktop        port of Desktop.cpp
 # app-server        port of AppServer.cpp: the server binary
@@ -56,6 +60,10 @@ members = [
 	"as-drawing-engine",
 	"as-bitmap-drawing-engine",
 	"as-message-looper",
+	"as-draw-state",
+	"as-view",
+	"as-window",
+	"as-server-window",
 	"as-server-app",
 	"as-desktop",
 	"app-server",
@@ -89,6 +97,10 @@ as-server-font = { path = "as-server-font" }
 as-drawing-engine = { path = "as-drawing-engine" }
 as-bitmap-drawing-engine = { path = "as-bitmap-drawing-engine" }
 as-message-looper = { path = "as-message-looper" }
+as-draw-state = { path = "as-draw-state" }
+as-view = { path = "as-view" }
+as-window = { path = "as-window" }
+as-server-window = { path = "as-server-window" }
 as-server-app = { path = "as-server-app" }
 as-desktop = { path = "as-desktop" }
 app-server = { path = "app-server" }

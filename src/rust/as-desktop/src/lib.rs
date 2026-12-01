@@ -4,9 +4,12 @@
 //! A port, not a binding. So far: the desktop's port (`d:UID:SCREEN`), the
 //! memory it shares read-only with its applications (`d:UID:shared read
 //! only`: the system color map, the UI colors, the device scale, dark mode),
-//! and its applications: `AS_CREATE_APP` makes a [`ServerApp`], which
-//! answers the client itself; `AS_DELETE_APP` removes one. Screens,
-//! workspaces, windows and settings come later.
+//! its applications (`AS_CREATE_APP` makes a [`ServerApp`], which answers
+//! the client itself; `AS_DELETE_APP` removes one), and its windows
+//! ([`Windows`]: stacking, visible regions, clearing what changes, and the
+//! frame buffer they draw into). Screens, workspaces, the decorators and
+//! settings come later; until there is a screen, the frame buffer is an
+//! off-screen bitmap ([`windows::screen_size`]).
 //!
 //! One difference from C++ that no client sees: a ServerApp names itself
 //! in `AS_DELETE_APP` by its port, not by its thread id (there is no
@@ -14,12 +17,16 @@
 
 use as_message_looper::{create_port, Dispatch, MessageLooper, DEFAULT_MONITOR_PORT_SIZE};
 use as_server_app::{Client, DesktopLink, ServerApp};
+use std::sync::Arc;
+
+pub mod windows;
 use be_link_receiver::LinkReceiver;
 use be_link_sender::LinkSender;
 use be_proto::wire::server_read_only_memory;
 use be_status::{check, Error, Result};
 use libroot_sys::{area_id, port_id};
 use std::ffi::CString;
+pub use windows::Windows;
 
 /// The memory a desktop shares read-only with its applications.
 struct SharedArea {
@@ -86,12 +93,14 @@ struct State {
 	port: port_id,
 	shared: SharedArea,
 	apps: Vec<ServerApp>,
+	windows: Arc<Windows>,
 }
 
 pub struct Desktop {
 	user_id: u32,
 	target_screen: Option<String>,
 	looper: MessageLooper<State>,
+	windows: Arc<Windows>,
 }
 
 impl Desktop {
@@ -106,15 +115,24 @@ impl Desktop {
 				return Err(error);
 			}
 		};
+		// B_DESKTOP_COLOR, the first color_which being 1
+		let desktop_color = be_interface_defs::default_colors()[4];
+		let (width, height) = windows::screen_size();
+		// Painter needs gFontManager: without it, windows are managed but
+		// not drawn (the build host's tests).
+		let draw = as_global_font_manager::is_running();
+		let windows = Arc::new(Windows::new(width, height, desktop_color, draw));
 		let state = State {
 			port,
 			shared,
 			apps: Vec::new(),
+			windows: windows.clone(),
 		};
 		Ok(Desktop {
 			user_id,
 			target_screen: target_screen.map(String::from),
 			looper: MessageLooper::new(&name, port, state),
+			windows,
 		})
 	}
 
@@ -139,6 +157,11 @@ impl Desktop {
 	/// `SharedReadOnlyArea()`.
 	pub fn shared_read_only_area(&self) -> area_id {
 		self.looper.lock().shared.id
+	}
+
+	/// The desktop's windows.
+	pub fn windows(&self) -> &Arc<Windows> {
+		&self.windows
 	}
 
 	/// The signatures of the connected applications.
@@ -216,6 +239,7 @@ impl State {
 		let desktop = DesktopLink {
 			port: self.port,
 			shared_read_only_area: self.shared.id,
+			windows: self.windows.clone(),
 		};
 		let reply_port = client.reply_port;
 		let started = ServerApp::new(desktop, client).and_then(|mut app| {

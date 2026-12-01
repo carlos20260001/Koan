@@ -1,0 +1,17 @@
+[package]
+name = "as-view"
+version = "0.1.0"
+description = "app_server's View (src/servers/app/View.cpp) in Rust"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+link = ["as-draw-state/link", "be-link-receiver/link", "be-region/link"]
+
+[dependencies]
+as-draw-state.workspace = true
+be-link-receiver.workspace = true
+be-region.workspace = true
+be-status.workspace = true
+be-wire.workspace = true

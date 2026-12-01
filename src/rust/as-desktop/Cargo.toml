@@ -7,9 +7,16 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-link = ["as-message-looper/link", "as-server-app/link", "as-system-palette/link", "be-interface-defs/link", "libroot-sys/link"]
+link = ["as-bitmap-drawing-engine/link", "as-global-font-manager/link", "as-window/link", "as-message-looper/link", "as-server-app/link", "as-system-palette/link", "be-interface-defs/link", "libroot-sys/link"]
 
 [dependencies]
+as-bitmap-drawing-engine.workspace = true
+as-drawing-engine.workspace = true
+as-global-font-manager.workspace = true
+as-view.workspace = true
+as-window.workspace = true
+be-region.workspace = true
+be-wire.workspace = true
 as-message-looper.workspace = true
 as-server-app.workspace = true
 as-system-palette.workspace = true

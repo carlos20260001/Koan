@@ -11,6 +11,7 @@ rust-version.workspace = true
 libroot-sys.workspace = true
 
 [dev-dependencies]
+as-window.workspace = true
 app-server.workspace = true
 as-desktop.workspace = true
 as-server-app.workspace = true

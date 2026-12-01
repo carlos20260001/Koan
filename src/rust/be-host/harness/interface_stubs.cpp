@@ -148,3 +148,12 @@ get_bytes_per_row(color_space colorSpace, int32 width)
 }
 
 }	// namespace BPrivate
+
+
+// BScreen, which libbe's system_colors() asks for the color map: it needs a
+// connection to app_server. Only 8-bit color conversions get there.
+#include <Screen.h>
+
+BScreen::BScreen(screen_id) { STUB(); }
+BScreen::~BScreen() {}
+const color_map* BScreen::ColorMap() { STUB(); }

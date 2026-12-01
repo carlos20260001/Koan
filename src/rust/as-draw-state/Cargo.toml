@@ -1,0 +1,17 @@
+[package]
+name = "as-draw-state"
+version = "0.1.0"
+description = "app_server's DrawState (src/servers/app/DrawState.cpp) in Rust"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+link = ["be-link-receiver/link", "be-region/link"]
+
+[dependencies]
+be-link-receiver.workspace = true
+be-proto.workspace = true
+be-region.workspace = true
+be-status.workspace = true
+be-wire.workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "as-window"
+version = "0.1.0"
+description = "app_server's Window (src/servers/app/Window.cpp) in Rust"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+link = ["as-drawing-engine/link", "as-view/link", "be-region/link"]
+
+[dependencies]
+as-drawing-engine.workspace = true
+as-view.workspace = true
+be-region.workspace = true
+be-wire.workspace = true

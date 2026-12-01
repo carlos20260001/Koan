@@ -1,0 +1,23 @@
+[package]
+name = "as-server-window"
+version = "0.1.0"
+description = "app_server's ServerWindow (src/servers/app/ServerWindow.cpp) in Rust"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+link = ["as-drawing-engine/link", "as-message-looper/link", "as-view/link", "as-window/link", "be-link-receiver/link", "be-link-sender/link", "be-region/link", "libroot-sys/link"]
+
+[dependencies]
+as-drawing-engine.workspace = true
+as-message-looper.workspace = true
+as-view.workspace = true
+as-window.workspace = true
+be-link-receiver.workspace = true
+be-link-sender.workspace = true
+be-proto.workspace = true
+be-region.workspace = true
+be-status.workspace = true
+be-wire.workspace = true
+libroot-sys.workspace = true

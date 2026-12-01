@@ -7,9 +7,12 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-link = ["as-message-looper/link", "be-link-receiver/link", "be-link-sender/link", "libroot-sys/link"]
+link = ["as-server-window/link", "as-window/link", "as-message-looper/link", "be-link-receiver/link", "be-link-sender/link", "libroot-sys/link"]
 
 [dependencies]
+as-server-window.workspace = true
+as-window.workspace = true
+be-wire.workspace = true
 as-message-looper.workspace = true
 be-link-receiver.workspace = true
 be-link-sender.workspace = true

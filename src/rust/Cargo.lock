@@ -24,6 +24,7 @@ dependencies = [
  "be-proto",
  "be-server",
  "be-status",
+ "be-wire",
  "libroot-sys",
 ]
 
@@ -64,15 +65,33 @@ dependencies = [
 name = "as-desktop"
 version = "0.1.0"
 dependencies = [
+ "as-bitmap-drawing-engine",
+ "as-drawing-engine",
+ "as-global-font-manager",
  "as-message-looper",
  "as-server-app",
  "as-system-palette",
+ "as-view",
+ "as-window",
  "be-interface-defs",
  "be-link-receiver",
  "be-link-sender",
  "be-proto",
+ "be-region",
  "be-status",
+ "be-wire",
  "libroot-sys",
+]
+
+[[package]]
+name = "as-draw-state"
+version = "0.1.0"
+dependencies = [
+ "be-link-receiver",
+ "be-proto",
+ "be-region",
+ "be-status",
+ "be-wire",
 ]
 
 [[package]]
@@ -112,10 +131,13 @@ name = "as-server-app"
 version = "0.1.0"
 dependencies = [
  "as-message-looper",
+ "as-server-window",
+ "as-window",
  "be-link-receiver",
  "be-link-sender",
  "be-proto",
  "be-status",
+ "be-wire",
  "libroot-sys",
 ]
 
@@ -132,6 +154,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "as-server-window"
+version = "0.1.0"
+dependencies = [
+ "as-drawing-engine",
+ "as-message-looper",
+ "as-view",
+ "as-window",
+ "be-link-receiver",
+ "be-link-sender",
+ "be-proto",
+ "be-region",
+ "be-status",
+ "be-wire",
+ "libroot-sys",
+]
+
+[[package]]
 name = "as-system-palette"
 version = "0.1.0"
 dependencies = [
@@ -139,6 +178,27 @@ dependencies = [
  "be-build",
  "be-proto",
  "libroot-sys",
+]
+
+[[package]]
+name = "as-view"
+version = "0.1.0"
+dependencies = [
+ "as-draw-state",
+ "be-link-receiver",
+ "be-region",
+ "be-status",
+ "be-wire",
+]
+
+[[package]]
+name = "as-window"
+version = "0.1.0"
+dependencies = [
+ "as-drawing-engine",
+ "as-view",
+ "be-region",
+ "be-wire",
 ]
 
 [[package]]
@@ -156,6 +216,7 @@ dependencies = [
  "as-desktop",
  "as-server-app",
  "as-system-palette",
+ "as-window",
  "be-build",
  "be-interface-defs",
  "be-link-receiver",

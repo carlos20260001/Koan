@@ -28,7 +28,12 @@ required-features = ["link"]
 be-link-receiver.workspace = true
 be-link-sender.workspace = true
 be-messenger.workspace = true
+be-wire.workspace = true
 
 [[example]]
 name = "connect"
+required-features = ["link"]
+
+[[example]]
+name = "window"
 required-features = ["link"]

@@ -8,15 +8,20 @@
 //! (`B_QUIT_REQUESTED`, or its port fails), the ServerApp asks its desktop
 //! to delete it with `AS_DELETE_APP`.
 //!
-//! So far it answers no application requests: each gets `B_ERROR` if the
+//! Handled so far: `AS_CREATE_WINDOW`, which makes a ServerWindow that
+//! answers the window itself. Every other request gets `B_ERROR` if the
 //! client waits for a reply, as the C++ ServerApp does with codes it does
-//! not know. The requests come next, one by one.
+//! not know; they come next, one by one.
 
 use as_message_looper::{create_port, post_message, DEFAULT_MONITOR_PORT_SIZE};
+use as_server_window::{ServerWindow, WindowRequest};
+use as_window::DesktopWindows;
 use be_link_receiver::LinkReceiver;
 use be_link_sender::LinkSender;
 use be_status::{check, Result};
+use be_wire::BRect;
 use libroot_sys::{area_id, port_id, team_id};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
 /// `kMsgAppQuit` ('appQ'): the server ends the ServerApp.
@@ -39,10 +44,11 @@ pub struct Client {
 }
 
 /// What a ServerApp needs of its desktop.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone)]
 pub struct DesktopLink {
 	pub port: port_id,
 	pub shared_read_only_area: area_id,
+	pub windows: Arc<dyn DesktopWindows>,
 }
 
 /// The team this process is (`get_thread_info()` of this thread).
@@ -98,7 +104,7 @@ impl ServerApp {
 	/// `Run()`: the first message to the client, then its requests.
 	pub fn run(&mut self) -> Result<()> {
 		let server_team = own_team()?;
-		let (port, client, desktop) = (self.port, self.client.clone(), self.desktop);
+		let (port, client, desktop) = (self.port, self.client.clone(), self.desktop.clone());
 		let name = format!("a:{}:{}", client.team, signature_leaf(&client.signature));
 		let thread = std::thread::Builder::new()
 			.name(name)
@@ -133,6 +139,7 @@ pub fn signature_leaf(signature: &str) -> &str {
 
 /// `_MessageLooper()`.
 fn message_loop(port: port_id, client: &Client, desktop: DesktopLink, server_team: team_id) {
+	let mut windows: Vec<ServerWindow> = Vec::new();
 	// First let's tell the client how to talk with us.
 	let mut sender = LinkSender::new(client.reply_port);
 	sender.set_target_team(client.team);
@@ -163,13 +170,75 @@ fn message_loop(port: port_id, client: &Client, desktop: DesktopLink, server_tea
 				break;
 			}
 		};
+		// a window whose client deleted it has ended
+		windows.retain(|w| w.is_running());
 		match code {
 			APP_QUIT => break,
 			// only sent to shut a test-mode server down
 			be_proto::AS_QUIT_APP => {}
+			be_proto::AS_CREATE_WINDOW => {
+				if let Err((reply_port, status)) =
+					create_window(&mut receiver, client, &desktop, &mut windows)
+				{
+					// the window never ran: tell its client
+					let mut reply = LinkSender::new(reply_port);
+					let _ = reply
+						.start_message(status, 0)
+						.and_then(|_| reply.flush(None, false));
+				}
+			}
 			_ => dispatch(code, &mut receiver, &mut sender, client),
 		}
 	}
+	// ~ServerApp(): its windows go with it
+	windows.clear();
+}
+
+/// `_CreateWindow()` for `AS_CREATE_WINDOW`; the error and the port to send
+/// it to if the window does not start.
+fn create_window(
+	link: &mut LinkReceiver,
+	client: &Client,
+	desktop: &DesktopLink,
+	windows: &mut Vec<ServerWindow>,
+) -> core::result::Result<(), (port_id, i32)> {
+	// 2) BRect window frame ... 10) const char* title
+	let fields = (|| -> Result<(WindowRequest, i32, port_id, port_id)> {
+		let frame: BRect = link.read()?;
+		let look = link.read()?;
+		let feel = link.read()?;
+		let flags = link.read()?;
+		let workspaces = link.read()?;
+		let token = link.read()?;
+		let reply_port = link.read()?;
+		let looper_port = link.read()?;
+		let title = String::from_utf8_lossy(&link.read_string()?).into_owned();
+		Ok((
+			WindowRequest {
+				frame,
+				look,
+				feel,
+				flags,
+				workspaces,
+				title,
+			},
+			token,
+			reply_port,
+			looper_port,
+		))
+	})();
+	let (request, token, reply_port, looper_port) = fields.map_err(|e| (client.reply_port, e.0))?;
+	let window_client = as_server_window::Client {
+		reply_port,
+		looper_port,
+		team: client.team,
+		token,
+	};
+	let mut window = ServerWindow::new(desktop.windows.clone(), window_client, &request)
+		.map_err(|e| (reply_port, e.0))?;
+	window.run().map_err(|e| (reply_port, e.0))?;
+	windows.push(window);
+	Ok(())
 }
 
 /// `_DispatchMessage()`: nothing ported yet.
