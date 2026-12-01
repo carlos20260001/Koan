@@ -8,4 +8,5 @@
 
 #include <ServerProtocol.h>
 #include <ServerProtocolStructs.h>
+#include <ServerReadOnlyMemory.h>
 #include "link_message.h"

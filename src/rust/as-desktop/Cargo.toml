@@ -1,0 +1,21 @@
+[package]
+name = "as-desktop"
+version = "0.1.0"
+description = "app_server's Desktop (src/servers/app/Desktop.cpp) in Rust"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+link = ["as-message-looper/link", "as-server-app/link", "as-system-palette/link", "be-interface-defs/link", "libroot-sys/link"]
+
+[dependencies]
+as-message-looper.workspace = true
+as-server-app.workspace = true
+as-system-palette.workspace = true
+be-interface-defs.workspace = true
+be-link-receiver.workspace = true
+be-link-sender.workspace = true
+be-proto.workspace = true
+be-status.workspace = true
+libroot-sys.workspace = true

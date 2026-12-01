@@ -11,6 +11,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <sys/syscall.h>
+#include <string.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -208,3 +209,14 @@ debug_printf(const char* format, ...)
 }
 
 }	// extern "C"
+
+
+extern "C" status_t
+_get_thread_info(thread_id id, thread_info* info, size_t size)
+{
+	// Every thread belongs to the one team the test process plays.
+	memset(info, 0, size);
+	info->thread = id;
+	info->team = 1;
+	return B_OK;
+}

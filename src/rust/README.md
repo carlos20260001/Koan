@@ -1,4 +1,4 @@
-# Rust bindings for an app_server in Rust
+# app_server in Rust, and the bindings it stands on
 
 Bindings to libroot, libbe and app_server's own drawing and font code, so
 that an app_server written in Rust talks to clients exactly as the C++ one
@@ -35,6 +35,12 @@ what those share.
 | `as-bitmap-drawing-engine` | `drawing/BitmapDrawingEngine.cpp` | A `DrawingEngine` drawing into its own bitmap (off screen), and its pixels exported. |
 | `be-link-sender` | `LinkSender.cpp` | `LinkSender`: messages, flushing, attachments (bytes, values, strings, regions, shapes, gradients, transforms), vref caps. |
 | `be-link-receiver` | `LinkReceiver.cpp` | `LinkReceiver`: next message, reply flag, reads of the same kinds, vref caps. |
+| `as-system-palette` | `SystemPalette.cpp` | The system color map (binding). |
+| `be-interface-defs` | `InterfaceDefs.cpp` | libbe's default UI colors (binding). |
+| `as-message-looper` | `MessageLooper.cpp` (port) | app_server's looper: a thread reading link messages from a port and dispatching them under the looper's lock. |
+| `as-server-app` | `ServerApp.cpp` (port, begun) | One application's server side: its port (`a<TEAM:LEAF>`, owned by the client's team), the first reply (`B_OK`, that port, the shared area, the server's team), `AS_DELETE_APP` to the desktop when the client goes. Requests are not handled yet: each gets `B_ERROR` if the client waits, as the C++ ServerApp answers codes it does not know. |
+| `as-desktop` | `Desktop.cpp` (port, begun) | A user's desktop: its port (`d:UID:SCREEN`), the read-only memory it shares with its applications (system color map, default colors, device scale, dark mode), `AS_CREATE_APP` and `AS_DELETE_APP`. |
+| `app-server` | `AppServer.cpp` (port) | The server: `AS_GET_DESKTOP` with the C++ checks (protocol version, sender uid), a desktop per user; the `app_server` binary registers as a `BServer` after starting `gFontManager`. Example `connect`: a client doing what `BApplication::_ConnectToServer()` does. |
 | `be-host` | (tests only) | libbe's own sources (the bound files and what they need) built over an in-memory fake kernel (ports whose reads block and time out like the kernel's, areas, semaphores, libroot's user mutex), standing in for libbe.so and libroot.so so the bindings can be tested on the build host. What libbe or the storage kit would do that the tests never reach aborts with a message. |
 
 ## Building and testing
@@ -90,7 +96,11 @@ shell with `docker/debug/vm-shell.sh`, mount the share
 (`mount -t 9p -o trans=virtio,version=9p2000.L host_shared /mnt/host_shared`)
 and run them.
 
-Run so far (2026-12-01, the 2026-11-30 ISO): the font-manager test, the
+Run so far (2026-12-01, the 2026-11-30 ISO): the Rust `app_server`
+under a test signature, beside the C++ one, with the `connect` example as
+its client (registration, `AS_GET_DESKTOP`, `AS_CREATE_APP`, the shared
+memory mapped and read, `B_ERROR` for a request not handled yet, the
+client quitting); the font-manager test, the
 three drawing tests (shapes, clipping and gradients, text measured and
 drawn), and `desktop_server` with `desktop_client`: the server registers
 with the registrar and shows in `roster`; the client finds it by signature,
@@ -141,5 +151,7 @@ wrong protocol version, as from `AppServer`.
   app_server's FreeType users (FontEngine, FontCacheEntry, FontStyle,
   the font managers, ColorGlyphRenderer, OpenTypeLigatures, AGG's font
   adapter) on it, compared glyph by glyph against FreeType's output.
-- The server itself: windows, views, desktops and their messaging, on top
-  of these bindings.
+- The server beyond connecting: ServerApp's requests (fonts, colors,
+  cursors, screens, bitmaps, windows), ServerWindow, Window, View,
+  screens and workspaces, input. A real `BApplication` asks for several of
+  those right after connecting, so it cannot use the Rust server yet.

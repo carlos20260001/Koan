@@ -1,0 +1,16 @@
+[package]
+name = "be-interface-defs"
+version = "0.1.0"
+description = "Bindings to libbe's interface defaults (src/kits/interface/InterfaceDefs.cpp)"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+link = []
+
+[dependencies]
+be-proto.workspace = true
+
+[build-dependencies]
+be-build.workspace = true

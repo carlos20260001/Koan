@@ -38,6 +38,7 @@ const SOURCES: &[&str] = &[
 	"src/kits/interface/ColorConversion.cpp",
 	"src/kits/app/ServerMemoryAllocator.cpp",
 	"src/kits/storage/Path.cpp",
+	"src/kits/interface/InterfaceDefs.cpp",
 ];
 
 fn main() {

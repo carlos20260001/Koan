@@ -12,6 +12,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "app-server"
+version = "0.1.0"
+dependencies = [
+ "as-desktop",
+ "as-global-font-manager",
+ "be-link-receiver",
+ "be-link-sender",
+ "be-message",
+ "be-messenger",
+ "be-proto",
+ "be-server",
+ "be-status",
+ "libroot-sys",
+]
+
+[[package]]
 name = "as-app-font-manager"
 version = "0.1.0"
 dependencies = [
@@ -45,6 +61,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "as-desktop"
+version = "0.1.0"
+dependencies = [
+ "as-message-looper",
+ "as-server-app",
+ "as-system-palette",
+ "be-interface-defs",
+ "be-link-receiver",
+ "be-link-sender",
+ "be-proto",
+ "be-status",
+ "libroot-sys",
+]
+
+[[package]]
 name = "as-drawing-engine"
 version = "0.1.0"
 dependencies = [
@@ -67,6 +98,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "as-message-looper"
+version = "0.1.0"
+dependencies = [
+ "be-link-receiver",
+ "be-link-sender",
+ "be-status",
+ "libroot-sys",
+]
+
+[[package]]
+name = "as-server-app"
+version = "0.1.0"
+dependencies = [
+ "as-message-looper",
+ "be-link-receiver",
+ "be-link-sender",
+ "be-proto",
+ "be-status",
+ "libroot-sys",
+]
+
+[[package]]
 name = "as-server-font"
 version = "0.1.0"
 dependencies = [
@@ -75,6 +128,16 @@ dependencies = [
  "be-build",
  "be-status",
  "be-wire",
+ "libroot-sys",
+]
+
+[[package]]
+name = "as-system-palette"
+version = "0.1.0"
+dependencies = [
+ "as-cxx",
+ "be-build",
+ "be-proto",
  "libroot-sys",
 ]
 
@@ -89,7 +152,12 @@ dependencies = [
 name = "be-host"
 version = "0.1.0"
 dependencies = [
+ "app-server",
+ "as-desktop",
+ "as-server-app",
+ "as-system-palette",
  "be-build",
+ "be-interface-defs",
  "be-link-receiver",
  "be-link-sender",
  "be-message",
@@ -100,6 +168,14 @@ dependencies = [
  "be-wire",
  "cc",
  "libroot-sys",
+]
+
+[[package]]
+name = "be-interface-defs"
+version = "0.1.0"
+dependencies = [
+ "be-build",
+ "be-proto",
 ]
 
 [[package]]

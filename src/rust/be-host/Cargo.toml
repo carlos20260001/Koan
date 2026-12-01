@@ -11,6 +11,11 @@ rust-version.workspace = true
 libroot-sys.workspace = true
 
 [dev-dependencies]
+app-server.workspace = true
+as-desktop.workspace = true
+as-server-app.workspace = true
+as-system-palette.workspace = true
+be-interface-defs.workspace = true
 be-link-receiver.workspace = true
 be-link-sender.workspace = true
 be-message.workspace = true

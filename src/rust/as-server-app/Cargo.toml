@@ -1,0 +1,18 @@
+[package]
+name = "as-server-app"
+version = "0.1.0"
+description = "app_server's ServerApp (src/servers/app/ServerApp.cpp) in Rust"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+link = ["as-message-looper/link", "be-link-receiver/link", "be-link-sender/link", "libroot-sys/link"]
+
+[dependencies]
+as-message-looper.workspace = true
+be-link-receiver.workspace = true
+be-link-sender.workspace = true
+be-proto.workspace = true
+be-status.workspace = true
+libroot-sys.workspace = true

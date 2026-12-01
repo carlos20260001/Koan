@@ -47,6 +47,7 @@ fn main() {
 		headers.join("private/app/ServerProtocol.h"),
 		headers.join("private/app/ServerProtocolStructs.h"),
 		app_kit.join("link_message.h"),
+		headers.join("private/app/ServerReadOnlyMemory.h"),
 	] {
 		println!("cargo:rerun-if-changed={}", file.display());
 	}
@@ -59,6 +60,8 @@ fn main() {
 		.allowlist_type("View.*Info")
 		.allowlist_type("message_header")
 		.allowlist_type("clipping_rect|BPoint|BRect|rgb_color|pattern")
+		.allowlist_type("server_read_only_memory|color_map")
+		.allowlist_var("kColorWhich(Count|LastContinuous)")
 		.allowlist_type("BGradient_(Type|ColorStop)")
 		.allowlist_var("BGradient_Type_.*")
 		.allowlist_var("k(LinkCode|InitialBufferSize|MaxBufferSize|NeedsReply)")

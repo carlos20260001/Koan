@@ -1,0 +1,34 @@
+[package]
+name = "app-server"
+version = "0.1.0"
+description = "app_server's AppServer (src/servers/app/AppServer.cpp) in Rust: the server"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+# The binary: links libbe and libroot, registers with the registrar.
+link = ["as-desktop/link", "as-global-font-manager/link", "be-server/link", "be-messenger/link", "libroot-sys/link"]
+
+[dependencies]
+as-desktop.workspace = true
+as-global-font-manager.workspace = true
+be-message.workspace = true
+be-proto.workspace = true
+be-server.workspace = true
+be-status.workspace = true
+libroot-sys.workspace = true
+
+[[bin]]
+name = "app_server"
+path = "src/main.rs"
+required-features = ["link"]
+
+[dev-dependencies]
+be-link-receiver.workspace = true
+be-link-sender.workspace = true
+be-messenger.workspace = true
+
+[[example]]
+name = "connect"
+required-features = ["link"]

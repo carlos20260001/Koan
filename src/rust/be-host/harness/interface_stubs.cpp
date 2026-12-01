@@ -148,8 +148,3 @@ get_bytes_per_row(color_space colorSpace, int32 width)
 }
 
 }	// namespace BPrivate
-
-
-// The system color map, which libbe gets from app_server through BScreen:
-// only 8-bit color conversions use it.
-const color_map* system_colors() { STUB(); }

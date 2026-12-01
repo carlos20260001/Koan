@@ -1,0 +1,16 @@
+[package]
+name = "as-message-looper"
+version = "0.1.0"
+description = "app_server's MessageLooper (src/servers/app/MessageLooper.cpp) in Rust"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+link = ["be-link-receiver/link", "be-link-sender/link", "libroot-sys/link"]
+
+[dependencies]
+be-link-receiver.workspace = true
+be-link-sender.workspace = true
+be-status.workspace = true
+libroot-sys.workspace = true

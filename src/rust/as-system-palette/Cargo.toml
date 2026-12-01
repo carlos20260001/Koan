@@ -1,0 +1,18 @@
+[package]
+name = "as-system-palette"
+version = "0.1.0"
+description = "Bindings to app_server's system palette (src/servers/app/SystemPalette.cpp)"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+link = ["libroot-sys/link"]
+
+[dependencies]
+as-cxx.workspace = true
+be-proto.workspace = true
+libroot-sys.workspace = true
+
+[build-dependencies]
+be-build.workspace = true
