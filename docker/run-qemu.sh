@@ -58,9 +58,20 @@ for arg in "$@"; do
     esac
 done
 
-# Auto-detect build dir: prefer a Release tree if present, else Debug.
+# Auto-detect build dir: the tree whose image is newest (docker/build.sh
+# writes to generated.amd64 when it builds on disk, older Release builds
+# are in generated.release); a tree with only an output dir otherwise.
 if [ -z "$BUILD_DIR" ]; then
-    if [ -d generated.release/output ]; then
+    case "$IMAGE_TYPE" in raw) _img=vos-uefi.raw ;; *) _img=vos-uefi.iso ;; esac
+    for _dir in generated.release generated.amd64; do
+        [ -f "$_dir/output/$_img" ] || continue
+        if [ -z "$BUILD_DIR" ] || [ "$_dir/output/$_img" -nt "$BUILD_DIR/output/$_img" ]; then
+            BUILD_DIR=$_dir
+        fi
+    done
+    if [ -n "$BUILD_DIR" ]; then
+        :
+    elif [ -d generated.release/output ]; then
         BUILD_DIR=generated.release
     elif [ -d generated.amd64/output ]; then
         BUILD_DIR=generated.amd64
