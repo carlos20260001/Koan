@@ -70,11 +70,15 @@ struct wayland_window {
 };
 
 /* A Wayland client process with native windows, registered with the
- * registrar under its pid so Deskbar lists it like a native app. */
+ * registrar under its pid so Deskbar lists it like a native app: a launch
+ * through BRoster pre-registered it and the bridge completes that,
+ * otherwise the bridge registers it by its desktop entry. app is the
+ * looper whose port the roster sends it messages to (Quit). */
 struct wayland_client {
 	int32 pid;
 	int32 windows;
 	bool registered;
+	BLooper *app;
 };
 
 class WaylandWindowBridge {
@@ -127,6 +131,10 @@ public:
 	 * drained. */
 	void QueueNativeAction(void *window, int32 action, int32 arg);
 
+	/* Ask every toplevel of a client process to close (Quit from Deskbar).
+	 * Any thread. */
+	void CloseClientWindows(int32 pid);
+
 	/* Whether any popup window exists (any thread; the listener skips
 	 * its queue pushes otherwise). */
 	bool HasPopups() const { return atomic_get((int32 *)&fPopupCount) > 0; }
@@ -178,6 +186,7 @@ private:
 	void client_window_added(int32 pid, const char *app_id);
 	void client_window_removed(int32 pid);
 	void unregister_all_clients();
+	void register_client(wayland_client *client, const char *app_id);
 
 	/* Wayland dispatch thread entry point. A static member (rather than a
 	 * free function) so it can access the private fDisplay member. */

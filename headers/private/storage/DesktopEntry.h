@@ -119,6 +119,17 @@ public:
 	// Finds the entry the ID names in the applications directories.
 	static	status_t			FindByID(const char* id,
 									DesktopEntry& _entry);
+	// The application entry of a running client's windows, by how well it
+	// matches: StartupWMClass is the client's window class (an X client's
+	// WM_CLASS class or instance, a Wayland client's app_id), then the
+	// desktop file ID (or its last reverse-DNS component) is, then the
+	// entry's Exec program is the client's executable. Of equally good
+	// ones the first in XDG order; hidden and non-application entries are
+	// skipped. B_ENTRY_NOT_FOUND when none matches.
+	static	status_t			FindForClient(const char* instance,
+									const char* className,
+									const char* program,
+									DesktopEntry& _entry);
 	// Whether the file is a desktop entry by its name (".desktop").
 	static	bool				IsDesktopEntryFile(const entry_ref& ref);
 	static	bool				IsDesktopEntryFile(const char* path);

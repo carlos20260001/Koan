@@ -10,10 +10,14 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#include <set>
 
 #include <Path.h>
 
@@ -1250,6 +1254,173 @@ DesktopEntry::FindByID(const char* id, DesktopEntry& _entry)
 		return error;
 	}
 	return B_ENTRY_NOT_FOUND;
+}
+
+
+//	#pragma mark - client matching (x_host, app_server's Wayland bridge)
+
+
+// Programs that run other programs: an Exec line naming one says nothing
+// about which client it starts.
+static const char* kInterpreters[] = {
+	"sh", "bash", "dash", "zsh", "env", "python", "python3", "perl", "ruby",
+	"node", "java", "flatpak", "bwrap", "snap", NULL
+};
+
+
+static BString
+base_name(const BString& path)
+{
+	int32 slash = path.FindLast('/');
+	BString name;
+	if (slash >= 0)
+		path.CopyInto(name, slash + 1, path.Length() - slash - 1);
+	else
+		name = path;
+	return name;
+}
+
+
+static bool
+is_interpreter(const BString& name)
+{
+	for (int32 i = 0; kInterpreters[i] != NULL; i++) {
+		if (name == kInterpreters[i]
+			|| (name.StartsWith(kInterpreters[i]) && isdigit(
+				name[strlen(kInterpreters[i])]))) {
+			return true;
+		}
+	}
+	return false;
+}
+
+
+static bool
+same_name(const char* a, const char* b)
+{
+	return a != NULL && b != NULL && a[0] != '\0' && strcasecmp(a, b) == 0;
+}
+
+
+/*!	How well a desktop entry matches a client: 4 StartupWMClass is its
+	window class (instance or class name), 3 its desktop file ID (or that
+	ID's last component, for reverse DNS IDs) is, 2 the entry's program is
+	the client's, 0 no match.
+*/
+static int32
+match_score(const DesktopEntry& entry, const char* instance,
+	const char* className, const BString& program)
+{
+	BString wmClass = entry.StartupWMClass();
+	if (!wmClass.IsEmpty()) {
+		if (same_name(wmClass.String(), className)
+			|| same_name(wmClass.String(), instance)) {
+			return 4;
+		}
+	}
+
+	BString id(entry.ID());
+	if (id.EndsWith(".desktop"))
+		id.Truncate(id.Length() - 8);
+	BString last(id);
+	int32 dot = id.FindLast('.');
+	if (dot >= 0)
+		id.CopyInto(last, dot + 1, id.Length() - dot - 1);
+	if (same_name(id.String(), className) || same_name(id.String(), instance)
+		|| same_name(last.String(), className)
+		|| same_name(last.String(), instance)) {
+		return 3;
+	}
+
+	BString programName = base_name(program);
+	if (!programName.IsEmpty() && !is_interpreter(programName)) {
+		BString entryProgram;
+		if (entry.FindProgram(entryProgram) == B_OK) {
+			BString entryName = base_name(entryProgram);
+			char resolved[PATH_MAX];
+			if (realpath(entryProgram.String(), resolved) != NULL)
+				entryName = base_name(BString(resolved));
+			if (!is_interpreter(entryName) && entryName == programName)
+				return 2;
+		}
+	}
+	return 0;
+}
+
+
+static void
+collect_entries(const BString& directory, const BString& idPrefix,
+	int depth, std::set<BString>& ids, BStringList& paths, BStringList& idList)
+{
+	DIR* dir = opendir(directory.String());
+	if (dir == NULL)
+		return;
+	while (struct dirent* item = readdir(dir)) {
+		if (item->d_name[0] == '.')
+			continue;
+		BString path(directory);
+		path << '/' << item->d_name;
+		BString id(idPrefix);
+		id << item->d_name;
+		struct stat st;
+		if (stat(path.String(), &st) != 0)
+			continue;
+		if (S_ISDIR(st.st_mode)) {
+			if (depth < 2) {
+				collect_entries(path, BString(id) << '-', depth + 1, ids,
+					paths, idList);
+			}
+			continue;
+		}
+		if (!DesktopEntry::IsDesktopEntryFile(item->d_name)
+			|| ids.find(id) != ids.end()) {
+			continue;
+		}
+		ids.insert(id);
+		paths.Add(path);
+		idList.Add(id);
+	}
+	closedir(dir);
+}
+
+
+/*static*/ status_t
+DesktopEntry::FindForClient(const char* instance, const char* className,
+	const char* program, DesktopEntry& _entry)
+{
+	BStringList directories = DesktopEntry::ApplicationDirectories();
+	std::set<BString> ids;
+	BStringList paths;
+	BStringList idList;
+	for (int32 i = 0; i < directories.CountStrings(); i++)
+		collect_entries(directories.StringAt(i), BString(), 0, ids, paths,
+			idList);
+
+	int32 bestScore = 0;
+	BString bestPath;
+	BString bestID;
+	for (int32 i = 0; i < paths.CountStrings(); i++) {
+		DesktopEntry entry;
+		if (entry.SetTo(paths.StringAt(i).String()) != B_OK
+			|| !entry.IsApplication() || entry.IsHidden()) {
+			continue;
+		}
+		entry.SetID(idList.StringAt(i).String());
+		int32 score = match_score(entry, instance, className,
+			BString(program));
+		if (score > bestScore) {
+			bestScore = score;
+			bestPath = paths.StringAt(i);
+			bestID = idList.StringAt(i);
+		}
+	}
+	if (bestScore == 0)
+		return B_ENTRY_NOT_FOUND;
+	status_t error = _entry.SetTo(bestPath.String());
+	if (error != B_OK)
+		return error;
+	_entry.SetID(bestID.String());
+	return B_OK;
 }
 
 

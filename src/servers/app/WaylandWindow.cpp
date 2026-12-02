@@ -53,6 +53,8 @@
 #include "VirtualScreen.h"
 #include "LinuxKeycodeMap.h"
 
+#include <DesktopEntry.h>
+
 #include <drm/drm_fourcc.h>
 
 /* Errors and lifecycle events of the bridge, on app_server's stderr. */
@@ -64,6 +66,10 @@
 	} while (0)
 
 WaylandWindowBridge *gWaylandWindowBridge = NULL;
+
+/* libbe's (Looper.cpp), a friend of BLooper: the looper's port, which the
+ * roster sends a registered client's messages to. */
+port_id _get_looper_port_(const BLooper* looper);
 
 /* Queue a command for the Wayland thread; the push wakes it. */
 static void
@@ -1602,8 +1608,8 @@ WaylandWindowBridge::process_set_buffer(struct koan_command *cmd)
 /* -------------------------------------------------------------------------- */
 
 /* "application/x-vnd.wayland.<app_id>", reduced to characters valid in a
- * MIME type. Falls back to the executable's name. Deskbar recognizes this
- * prefix; keep both in sync. */
+ * MIME type, for a client no desktop entry matches. Falls back to the
+ * executable's name. */
 static void
 wayland_signature(const char *app_id, const char *exe, BString &signature)
 {
@@ -1669,10 +1675,76 @@ client_executable(int32 pid, char *path, size_t size)
 	return false;
 }
 
+/* The roster's view of a Wayland client: its port is this looper's, so
+ * Deskbar's Quit and "Close all" reach the bridge, which asks the client's
+ * toplevels to close. kMsgQuitClient ends it from the bridge (the last
+ * window went), without asking the client anything. */
+static const uint32 kMsgQuitClient = 'wlqc';
+
+class WaylandClientApp : public BLooper {
+public:
+	WaylandClientApp(WaylandWindowBridge *bridge, int32 pid)
+		:
+		BLooper("wayland client"),
+		fBridge(bridge),
+		fPid(pid)
+	{
+	}
+
+	virtual bool QuitRequested()
+	{
+		fBridge->CloseClientWindows(fPid);
+		return false;
+	}
+
+	virtual void MessageReceived(BMessage *message)
+	{
+		switch (message->what) {
+			case kMsgQuitClient:
+				Quit();
+				break;
+			case B_ARGV_RECEIVED:
+			case B_REFS_RECEIVED:
+			case B_READY_TO_RUN:
+			case B_APP_ACTIVATED:
+				/* what the roster sends a registered app */
+				break;
+			default:
+				BLooper::MessageReceived(message);
+				break;
+		}
+	}
+
+private:
+	WaylandWindowBridge *fBridge;
+	int32 fPid;
+};
+
+void
+WaylandWindowBridge::CloseClientWindows(int32 pid)
+{
+	BAutolock locker(fLock);
+	for (int32 i = 0; wayland_window *ww = fWindows.ItemAt(i); i++) {
+		if (ww->pid != pid || ww->is_popup)
+			continue;
+		union koan_cmd_payload payload = {};
+		payload.toplevel_close.toplevel = ww->toplevel;
+		push_to_wayland(KOAN_CMD_TOPLEVEL_CLOSE, payload);
+	}
+}
+
+static void
+quit_client_app(wayland_client *client)
+{
+	if (client->app != NULL)
+		client->app->PostMessage(kMsgQuitClient);
+	client->app = NULL;
+}
+
 void
 WaylandWindowBridge::client_window_added(int32 pid, const char *app_id)
 {
-	if (pid <= 0)
+	if (pid <= 0 || pid == getpid())
 		return;
 
 	for (int32 i = 0; wayland_client *client = fClients.ItemAt(i); i++) {
@@ -1688,38 +1760,108 @@ WaylandWindowBridge::client_window_added(int32 pid, const char *app_id)
 	client->pid = pid;
 	client->windows = 1;
 	client->registered = false;
+	client->app = NULL;
 	fClients.AddItem(client);
 
-	/* Register the process like a launched app, so Deskbar's team list
-	 * (be_roster) shows it and its windows (team == pid, see
-	 * WaylandServerWindow). The ref names the executable, which gives
-	 * Deskbar its name. */
-	char exePath[PATH_MAX];
-	if (!client_executable(pid, exePath, sizeof(exePath))) {
-		bridge_log("Wayland bridge: no executable for pid %d",
-			(int)pid);
-		return;
+	register_client(client, app_id);
+}
+
+/* Register the process like a launched app, so Deskbar's team list shows
+ * it with its windows (presented as team == pid, see WaylandServerWindow),
+ * as x_host does for X clients (XClients::_Register()). */
+void
+WaylandWindowBridge::register_client(wayland_client *client,
+	const char *app_id)
+{
+	const int32 pid = client->pid;
+	BRoster::Private roster;
+
+	/* Already the roster's? A launch through BRoster (a desktop entry,
+	 * Deskbar, Tracker, open) pre-registered it: complete that, with our
+	 * port. The ref asked about is app_server's own executable, which
+	 * nothing is launching: a ref being launched would park the request
+	 * until that launch has a team. */
+	char selfPath[PATH_MAX];
+	entry_ref selfRef;
+	if (client_executable(getpid(), selfPath, sizeof(selfPath))
+		&& get_ref_for_path(selfPath, &selfRef) == B_OK) {
+		bool preRegistered = false;
+		app_info info;
+		if (roster.IsAppRegistered(&selfRef, pid, 0, &preRegistered, &info)
+				== B_OK) {
+			if (!preRegistered) {
+				/* a native program with Wayland windows, or registered
+				 * before: it stays as it is */
+				return;
+			}
+			WaylandClientApp *app
+				= new(std::nothrow) WaylandClientApp(this, pid);
+			if (app == NULL)
+				return;
+			app->Run();
+			status_t status = roster.CompleteRegistration(pid,
+				info.thread >= 0 ? info.thread : pid, _get_looper_port_(app));
+			if (status != B_OK) {
+				bridge_log("Wayland bridge: completing the registration of "
+					"pid %d failed: %s", (int)pid, strerror(status));
+				if (app->Lock())
+					app->Quit();
+				return;
+			}
+			/* The launch registered it B_ARGV_ONLY, which BMessengers
+			 * refuse: with a port now, Quit from Deskbar must reach it. */
+			roster.SetAppFlags(pid, info.flags & ~B_ARGV_ONLY);
+			client->app = app;
+			client->registered = true;
+			return;
+		}
 	}
 
-	entry_ref ref;
-	if (get_ref_for_path(exePath, &ref) != B_OK) {
-		bridge_log("Wayland bridge: no entry_ref for %s", exePath);
+	/* New: by its desktop entry (the app_id is the desktop file ID for
+	 * GTK and most toolkits), else by app_id or executable. */
+	char exePath[PATH_MAX];
+	if (!client_executable(pid, exePath, sizeof(exePath))) {
+		bridge_log("Wayland bridge: no executable for pid %d", (int)pid);
 		return;
 	}
 
 	BString signature;
-	const char *leaf = strrchr(exePath, '/');
-	wayland_signature(app_id, leaf ? leaf + 1 : exePath, signature);
+	entry_ref ref;
+	BPrivate::DesktopEntry entry;
+	if (BPrivate::DesktopEntry::FindForClient(app_id, app_id, exePath,
+			entry) == B_OK
+		&& get_ref_for_path(entry.Path().String(), &ref) == B_OK) {
+		signature = entry.Signature();
+	}
+	if (signature.IsEmpty()) {
+		if (get_ref_for_path(exePath, &ref) != B_OK) {
+			bridge_log("Wayland bridge: no entry_ref for %s", exePath);
+			return;
+		}
+		const char *leaf = strrchr(exePath, '/');
+		wayland_signature(app_id, leaf ? leaf + 1 : exePath, signature);
+	}
+
+	WaylandClientApp *app = new(std::nothrow) WaylandClientApp(this, pid);
+	if (app == NULL)
+		return;
+	app->Run();
 
 	uint32 token = 0;
 	team_id otherTeam = -1;
-	status_t status = BRoster::Private().AddApplication(signature.String(),
-		&ref, B_MULTIPLE_LAUNCH, pid, pid, -1, true, &token, &otherTeam);
+	/* Not B_ARGV_ONLY: BMessengers refuse those, and Quit from Deskbar
+	 * must reach the looper. */
+	status_t status = roster.AddApplication(signature.String(), &ref,
+		B_MULTIPLE_LAUNCH, pid, pid, _get_looper_port_(app), true, &token,
+		&otherTeam);
 	if (status != B_OK) {
-		bridge_log("Wayland bridge: registering %s (pid %d) failed: "
-			"%s", signature.String(), (int)pid, strerror(status));
+		bridge_log("Wayland bridge: registering %s (pid %d) failed: %s",
+			signature.String(), (int)pid, strerror(status));
+		if (app->Lock())
+			app->Quit();
 		return;
 	}
+	client->app = app;
 	client->registered = true;
 }
 
@@ -1734,6 +1876,7 @@ WaylandWindowBridge::client_window_removed(int32 pid)
 		/* Last window gone: the app leaves Deskbar. */
 		if (client->registered)
 			BRoster::Private().RemoveApp(pid);
+		quit_client_app(client);
 		delete fClients.RemoveItemAt(i);
 		return;
 	}
@@ -1745,6 +1888,7 @@ WaylandWindowBridge::unregister_all_clients()
 	for (int32 i = 0; wayland_client *client = fClients.ItemAt(i); i++) {
 		if (client->registered)
 			BRoster::Private().RemoveApp(client->pid);
+		quit_client_app(client);
 		delete client;
 	}
 	fClients.MakeEmpty();

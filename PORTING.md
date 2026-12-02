@@ -1332,6 +1332,23 @@ Koan layer in Rust, written to yserver's coding rules. Design:
       launched through `BRoster` (`open`) with Tracker's environment has both
       `DISPLAY=:0` and `WAYLAND_DISPLAY`, and connects to app_server's
       `wayland-0` only (its other sockets are D-Bus, none to yserver)
+- [x] Wayland clients in Deskbar like X clients (user report, 2026-12-02: a
+      graphical program launched from the desktop did not show its team). The
+      bridge only called AddApplication(), which fails for a team a BRoster
+      launch pre-registered. Now, as x_host: a pre-registration is completed
+      with a looper of the bridge as the port (`B_ARGV_ONLY` cleared, Quit and
+      "Close all" close the client's toplevels), other clients are registered
+      by their desktop entry, else `x-vnd.wayland.<app_id>`. The entry
+      matching moved from x_host to libbe as `DesktopEntry::FindForClient()`
+      (the app_id plays the window class). QEMU: Galculator launched from
+      Deskbar's Applications menu and from the graphical Terminal, and
+      Mousepad started from a shell, show in Deskbar by their entries' names
+      and icons on app_server's `wayland-0`; "Close all" quits Galculator and
+      its entry goes; xeyes (X) is still registered by x_host. The desktop
+      entries of installed programs are in Deskbar's Applications menu (GTK's
+      demos are `NoDisplay=true` and correctly not). Also: `run-qemu.sh`
+      booted the old `generated.release` image instead of the new one
+      (fixed, `52eaaaf5f9`)
 - [ ] Open: a Qt client (none in the image); GTK 4; windows bigger than the
       screen are placed partly off it (gtk3-widget-factory); the first
       boot of the new ISO hit a guest kernel double fault (idle task,
@@ -1400,3 +1417,4 @@ Koan layer in Rust, written to yserver's coding rules. Design:
 | 2026-11-30 | (this commit) | M13 P7b: X clients as applications — x_host registers them (desktop entry or WM_CLASS), presents their windows as their teams, Quit/activation/actions from Deskbar; yserver pid from peer credentials (fork `1b3932c3`); checked in QEMU with xterm, xclock, xeyes |
 | 2026-12-02 | (this commit) | M14: smithay-koan inside app_server — `WaylandWindowBridge` ported from Koan `74118dddbf` (`src/servers/app/WaylandWindow.{h,cpp}`), `VOS_WITH_SMITHAY_KOAN` (default OFF). Release ISO with it on, in QEMU: `wl_probe` and `gtk3-widget-factory` without `DISPLAY` connect to app_server's `wayland-0` (no X11 socket), map as native windows, take clicks, keys, zoom, popups and close |
 | 2026-12-02 | (this commit) | M14: janus_session gives session programs `WAYLAND_DISPLAY=wayland-0` when built with `VOS_WITH_SMITHAY_KOAN`; in QEMU a GTK program launched from the session with both `DISPLAY` and `WAYLAND_DISPLAY` uses app_server's Wayland server |
+| 2026-12-02 | (this commit) | M14: Wayland clients registered with the roster as X clients are (completed pre-registration, desktop entry, Quit); `DesktopEntry::FindForClient()` in libbe shared with x_host; checked in QEMU from Deskbar's menu, the graphical Terminal and a shell |

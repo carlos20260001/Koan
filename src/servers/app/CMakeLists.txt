@@ -252,6 +252,8 @@ if(VOS_WITH_SMITHAY_KOAN)
 	target_sources(app_server PRIVATE WaylandWindow.cpp)
 	target_compile_definitions(app_server PRIVATE VOS_WITH_SMITHAY_KOAN)
 	target_link_libraries(app_server PRIVATE smithay_koan)
+	# DesktopEntry: Wayland clients are registered by their desktop entry.
+	UsePrivateHeaders(app_server storage)
 	message(STATUS "Wayland server (smithay-koan in app_server): ON")
 else()
 	message(STATUS "Wayland server (smithay-koan in app_server): OFF")
