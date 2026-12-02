@@ -601,6 +601,14 @@ apply_session_env(const char* name)
 		snprintf(busAddr, sizeof(busAddr), "unix:path=%s/bus",
 			runtimeDir);
 		setenv("DBUS_SESSION_BUS_ADDRESS", busAddr, 0);
+
+#ifdef VOS_WITH_SMITHAY_KOAN
+		// Like DISPLAY for X: app_server's Wayland server (smithay-koan)
+		// listens on wayland-0 in the runtime dir, the first free name
+		// there. Toolkits that prefer Wayland (GTK) then use it rather
+		// than the X server; Qt keeps QT_QPA_PLATFORM above.
+		setenv("WAYLAND_DISPLAY", "wayland-0", 1);
+#endif
 	}
 
 	setenv("HOME",    sUserHome, 1);

@@ -17,4 +17,10 @@ Server(janus_session
 
 target_include_directories(janus_session PRIVATE ${PAM_INCLUDE_DIRS})
 
+# app_server has a Wayland server (src/servers/app, VOS_WITH_SMITHAY_KOAN):
+# session programs get WAYLAND_DISPLAY.
+if(VOS_WITH_SMITHAY_KOAN)
+	target_compile_definitions(janus_session PRIVATE VOS_WITH_SMITHAY_KOAN)
+endif()
+
 UsePrivateHeaders(janus_session app input kernel system)

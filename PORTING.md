@@ -1327,9 +1327,13 @@ Koan layer in Rust, written to yserver's coding rules. Design:
         takes server-side decorations), the combo box popup opens as a
         native window and its item is picked, typing into an entry, close
         button. Evidence: `generated.logs/m14-vm-20261202/`
+- [x] Session programs get `WAYLAND_DISPLAY=wayland-0` from janus_session in
+      builds with the switch (user, 2026-12-02). QEMU: gtk3-widget-factory
+      launched through `BRoster` (`open`) with Tracker's environment has both
+      `DISPLAY=:0` and `WAYLAND_DISPLAY`, and connects to app_server's
+      `wayland-0` only (its other sockets are D-Bus, none to yserver)
 - [ ] Open: a Qt client (none in the image); GTK 4; windows bigger than the
-      screen are placed partly off it (gtk3-widget-factory); `WAYLAND_DISPLAY`
-      for session programs (they keep using X until it is set); the first
+      screen are placed partly off it (gtk3-widget-factory); the first
       boot of the new ISO hit a guest kernel double fault (idle task,
       `exc_page_fault` recursion, tainted by the out-of-tree module) 56 s in,
       the second boot did not: not investigated
@@ -1395,3 +1399,4 @@ Koan layer in Rust, written to yserver's coding rules. Design:
 | 2026-11-30 | (this commit) | M13 P7a: virtual directory windows list their entries again, drops on `.desktop` poses, Desktop Actions in Tracker menus; checked in QEMU (Deskbar menu, context menu action, drag and drop) |
 | 2026-11-30 | (this commit) | M13 P7b: X clients as applications — x_host registers them (desktop entry or WM_CLASS), presents their windows as their teams, Quit/activation/actions from Deskbar; yserver pid from peer credentials (fork `1b3932c3`); checked in QEMU with xterm, xclock, xeyes |
 | 2026-12-02 | (this commit) | M14: smithay-koan inside app_server — `WaylandWindowBridge` ported from Koan `74118dddbf` (`src/servers/app/WaylandWindow.{h,cpp}`), `VOS_WITH_SMITHAY_KOAN` (default OFF). Release ISO with it on, in QEMU: `wl_probe` and `gtk3-widget-factory` without `DISPLAY` connect to app_server's `wayland-0` (no X11 socket), map as native windows, take clicks, keys, zoom, popups and close |
+| 2026-12-02 | (this commit) | M14: janus_session gives session programs `WAYLAND_DISPLAY=wayland-0` when built with `VOS_WITH_SMITHAY_KOAN`; in QEMU a GTK program launched from the session with both `DISPLAY` and `WAYLAND_DISPLAY` uses app_server's Wayland server |
