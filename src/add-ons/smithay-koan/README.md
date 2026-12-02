@@ -12,7 +12,7 @@ Koan's Wayland server on Smithay, inside app_server. Design:
 | C headers (`include/koan_*.h`) | done |
 | Command queue (`queue.rs`), frame pool (`frame.rs`), their C functions (`ffi.rs`) | done, tested |
 | Server, adapter, composition, output (`server.rs`, `adapter.rs`, `compose.rs`, `backend.rs`) | done, tested with wayland-client and GTK 4 on the host |
-| `VOS_WITH_SMITHAY_KOAN`, app_server's Wayland bridge | not started |
+| `VOS_WITH_SMITHAY_KOAN`, app_server's Wayland bridge (`src/servers/app/WaylandWindow.cpp`) | done; checked in QEMU with `wl_probe` and GTK 3 (PORTING.md M14) |
 
 Tests (2026-12-01, host and the `airos-haiku-master_build` container,
 Rust 1.99.1): 5 unit tests (queue order and directions, string copies,
@@ -29,6 +29,11 @@ frame callbacks; pointer, button and keys reach the client; app_server's
 configure and close; state requests; popups as windows (position, pixels,
 unmap); output scale 2 (frame 2x, `preferred_buffer_scale`); disconnect
 destroys the window and the server goes on.
+
+`examples/wl_probe.rs` is a client that can only use Wayland (it links libc
+alone): it opens a window, draws an animated pattern and prints every
+configure, frame, pointer and key event. Built in the build image, it runs in
+the OS to check app_server's server.
 
 `examples/koan_host.rs` runs the server with a stand-in that answers at once
 and can write frames to disk. GNOME Calculator (GTK 4, `GDK_BACKEND=wayland`,

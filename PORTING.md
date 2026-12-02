@@ -1306,10 +1306,33 @@ Koan layer in Rust, written to yserver's coding rules. Design:
       queue and frame pool with a C layout test (2026-12-01): 7 tests pass on the
       host and in the build container, clippy `-D warnings` and nightly fmt clean.
       crates.io dependencies pinned by `Cargo.lock`, not vendored (70 MB; open)
-- [ ] Server, adapter, compose, output; wayland-client tests
-- [ ] `VOS_WITH_SMITHAY_KOAN` (default `OFF`) and app_server's
-      `WaylandWindowBridge` ported from Koan
-- [ ] QEMU: a GTK and a Qt client map, draw, resize, get input, open menus
+- [x] Server, adapter, compose, output; wayland-client tests (`7b35674430`,
+      2026-12-01): 9 client tests; GNOME Calculator (GTK 4) through the example
+      host at 100% and 150% on the build host
+- [x] `VOS_WITH_SMITHAY_KOAN` (default `OFF`) and app_server's
+      `WaylandWindowBridge` ported from Koan (2026-12-02): Release tree and ISO
+      build with it on (`generated.amd64`, yserver on too)
+- [x] QEMU (2026-12-02, Release ISO, 2D framebuffer, 1280x800, yserver and
+      x_host running): app_server listens on `/run/user/995/wayland-0` in the
+      live session. Clients started without `DISPLAY` (`env -u DISPLAY`,
+      `GDK_BACKEND=wayland`); each one's socket is peered with app_server's
+      `wayland-0` (`ss -xp`) and has no X11 socket:
+      - `wl_probe` (smithay-koan example, links libc only): native titled
+        window with its pixels, Deskbar entry, output mode 1280x800@75 from
+        the bridge, click (pointer enter at the right content position,
+        BTN_LEFT), key `a`, zoom (maximized configure 1270x767, redrawn),
+        close button -> `xdg_toplevel.close`, window and Deskbar entry gone
+      - `gtk3-widget-factory` (Debian `gtk-3-examples`, installed in the live
+        session): draws in a native window with the native decorator (GTK
+        takes server-side decorations), the combo box popup opens as a
+        native window and its item is picked, typing into an entry, close
+        button. Evidence: `generated.logs/m14-vm-20261202/`
+- [ ] Open: a Qt client (none in the image); GTK 4; windows bigger than the
+      screen are placed partly off it (gtk3-widget-factory); `WAYLAND_DISPLAY`
+      for session programs (they keep using X until it is set); the first
+      boot of the new ISO hit a guest kernel double fault (idle task,
+      `exc_page_fault` recursion, tainted by the out-of-tree module) 56 s in,
+      the second boot did not: not investigated
 
 ### Not started (later milestones)
 - Kits (`libbe`) and `input_server` on CMake, needed before M5 can link
@@ -1371,3 +1394,4 @@ Koan layer in Rust, written to yserver's coding rules. Design:
 | 2026-11-30 | (this commit) | M13: native `.desktop` support — `DesktopEntry` in libbe, registrar `DesktopEntryManager`, roster launches Exec lines, Tracker/Deskbar names, icons and Applications mount; SVG icons beside HVIF in libbe; `vos-desktop-sync` removed. Full Release build, ctest 22 passed + 5 skipped; QEMU tests above |
 | 2026-11-30 | (this commit) | M13 P7a: virtual directory windows list their entries again, drops on `.desktop` poses, Desktop Actions in Tracker menus; checked in QEMU (Deskbar menu, context menu action, drag and drop) |
 | 2026-11-30 | (this commit) | M13 P7b: X clients as applications — x_host registers them (desktop entry or WM_CLASS), presents their windows as their teams, Quit/activation/actions from Deskbar; yserver pid from peer credentials (fork `1b3932c3`); checked in QEMU with xterm, xclock, xeyes |
+| 2026-12-02 | (this commit) | M14: smithay-koan inside app_server — `WaylandWindowBridge` ported from Koan `74118dddbf` (`src/servers/app/WaylandWindow.{h,cpp}`), `VOS_WITH_SMITHAY_KOAN` (default OFF). Release ISO with it on, in QEMU: `wl_probe` and `gtk3-widget-factory` without `DISPLAY` connect to app_server's `wayland-0` (no X11 socket), map as native windows, take clicks, keys, zoom, popups and close |
