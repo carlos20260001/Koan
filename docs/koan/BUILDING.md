@@ -150,6 +150,20 @@ run.
 
 ## Wayland server
 
+The Wayland server is smithay-koan (`src/add-ons/smithay-koan`, PORTING.md
+M14), built into app_server with `-DVOS_WITH_SMITHAY_KOAN=ON` (default
+`OFF`). It needs cargo (in the build image) and, until its crates are
+vendored, network access for the first build:
+
+```sh
+VOS_CMAKE_EXTRA_OPTS="-DVOS_WITH_SMITHAY_KOAN=ON" VOS_BUILD_TYPE=Release \
+    ./podman-compose run --rm build ./docker/build.sh
+```
+
+app_server then listens on `$XDG_RUNTIME_DIR/wayland-0` (the first free
+`wayland-N`). Session programs do not get `WAYLAND_DISPLAY` yet; set it to
+start a client on it.
+
 `VOS_WITH_WLROOTS` and `--with-wlroots` are kept from Koan but do nothing
 here: `src/add-ons/wlroots-koan` is not in this tree. `docker/build.sh`
 notes that it ignores the variable and does not pass it to CMake.

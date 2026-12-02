@@ -240,6 +240,23 @@ endif()
 
 UsePrivateHeaders(app_server app interface graphics graphics/common input kernel support system)
 
+# The Wayland server inside app_server (src/add-ons/smithay-koan, PORTING.md
+# M14): Wayland clients become native windows through WaylandWindow.cpp.
+# Off by default: it needs cargo, which the build image has but a plain host
+# build may not.
+option(VOS_WITH_SMITHAY_KOAN
+	"Build the Wayland server (smithay-koan) into app_server" OFF)
+if(VOS_WITH_SMITHAY_KOAN)
+	add_subdirectory("${PROJECT_SOURCE_DIR}/src/add-ons/smithay-koan"
+		"${CMAKE_BINARY_DIR}/src/add-ons/smithay-koan")
+	target_sources(app_server PRIVATE WaylandWindow.cpp)
+	target_compile_definitions(app_server PRIVATE VOS_WITH_SMITHAY_KOAN)
+	target_link_libraries(app_server PRIVATE smithay_koan)
+	message(STATUS "Wayland server (smithay-koan in app_server): ON")
+else()
+	message(STATUS "Wayland server (smithay-koan in app_server): OFF")
+endif()
+
 # Decorator add-ons subclass app_server classes and resolve them here.
 set_target_properties(app_server PROPERTIES ENABLE_EXPORTS ON)
 

@@ -78,6 +78,10 @@
 #include "Workspace.h"
 #include "WorkspacesView.h"
 
+#ifdef VOS_WITH_SMITHAY_KOAN
+#	include "WaylandWindow.h"
+#endif
+
 #include <LaunchDaemonDefs.h>
 #include <kernel/util/KMessage.h>
 #include <PanelOrientationTransform.h>
@@ -4975,6 +4979,12 @@ Desktop::_ScreenChanged(Screen* screen)
 	update.AddFloat("device scale", fServerReadOnlyMemory->device_scale);
 
 	fVirtualScreen.UpdateFrame();
+
+#ifdef VOS_WITH_SMITHAY_KOAN
+	// Wayland clients see the first screen as the Koan wl_output.
+	if (gWaylandWindowBridge != NULL && screenIndex == 0)
+		gWaylandWindowBridge->ScreenChanged(screen);
+#endif
 
 	for (Window* window = fAllWindows.FirstWindow(); window != NULL;
 			window = window->NextWindow(kAllWindowList)) {

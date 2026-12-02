@@ -76,7 +76,7 @@ public:
 									{ return fHandlerMessenger; }
 
 			void				ScreenChanged(const BMessage* message);
-			status_t			SendMessageToClient(const BMessage* message,
+	virtual	status_t			SendMessageToClient(const BMessage* message,
 									int32 target = B_NULL_TOKEN) const;
 
 	virtual	::Window*			MakeWindow(BRect frame, const char* name,
@@ -113,6 +113,13 @@ public:
 						// TODO: Change this
 	inline	void				UpdateCurrentDrawingRegion()
 									{ _UpdateCurrentDrawingRegion(); };
+
+protected:
+			// The team the window is shown as (window lists, Deskbar),
+			// for windows whose client is not their ServerApp's team, as
+			// AS_SET_WINDOW_TEAM sets it.
+			void				_SetPresentedTeam(team_id team)
+									{ if (team > 0) fPresentedTeam = team; }
 
 private:
 			View*				_CreateView(BPrivate::LinkReceiver &link,

@@ -31,6 +31,13 @@
 #include "ScreenManager.h"
 #include "ServerProtocol.h"
 
+#ifdef VOS_WITH_SMITHAY_KOAN
+#	include <new>
+#	include <stdio.h>
+
+#	include "WaylandWindow.h"
+#endif
+
 
 //#define DEBUG_SERVER
 #ifdef DEBUG_SERVER
@@ -85,6 +92,29 @@ AppServer::AppServer(status_t* status)
 	// Create the bitmap allocator. Object declared in BitmapManager.cpp
 	gBitmapManager = new BitmapManager();
 
+#ifdef VOS_WITH_SMITHAY_KOAN
+	// The Wayland server (src/add-ons/smithay-koan): its windows are
+	// native windows of the first desktop. Its thread wakes this looper,
+	// whose messages reach MessageReceived(); a BMessenger, because a
+	// BLooper drops port writes that are not flattened BMessages.
+	gWaylandWindowBridge = new(std::nothrow) WaylandWindowBridge();
+	if (gWaylandWindowBridge) {
+		status_t status = gWaylandWindowBridge->Init();
+		if (status == B_OK) {
+			BMessenger messenger(this);
+			if (messenger.IsValid())
+				gWaylandWindowBridge->SetWakeTarget(messenger);
+			else
+				status = B_BAD_VALUE;
+		}
+		if (status != B_OK) {
+			delete gWaylandWindowBridge;
+			gWaylandWindowBridge = NULL;
+			fprintf(stderr, "app_server: no Wayland bridge\n");
+		}
+	}
+#endif
+
 #ifndef HAIKU_TARGET_PLATFORM_LIBBE_TEST
 #if 0
 	// This is not presently needed, as app_server is launched from the login session.
@@ -107,6 +137,15 @@ AppServer::AppServer(status_t* status)
 */
 AppServer::~AppServer()
 {
+#ifdef VOS_WITH_SMITHAY_KOAN
+	// Before the bitmap manager: Wayland windows hold its bitmaps.
+	if (gWaylandWindowBridge) {
+		gWaylandWindowBridge->Shutdown();
+		delete gWaylandWindowBridge;
+		gWaylandWindowBridge = NULL;
+	}
+#endif
+
 	delete fLockRequest;
 	delete gBitmapManager;
 
@@ -281,6 +320,13 @@ AppServer::MessageReceived(BMessage* message)
 			break;
 		}
 
+#ifdef VOS_WITH_SMITHAY_KOAN
+		case kMsgWaylandWake:
+			if (gWaylandWindowBridge)
+				gWaylandWindowBridge->WaylandWakeup();
+			break;
+#endif
+
 		default:
 			// We don't allow application scripting
 			STRACE(("AppServer received unexpected code %" B_PRId32 "\n",
@@ -293,6 +339,16 @@ AppServer::MessageReceived(BMessage* message)
 bool
 AppServer::QuitRequested()
 {
+#ifdef VOS_WITH_SMITHAY_KOAN
+	// Remove Wayland windows while their desktop is alive, then stop the
+	// Wayland server.
+	if (gWaylandWindowBridge) {
+		gWaylandWindowBridge->Shutdown();
+		delete gWaylandWindowBridge;
+		gWaylandWindowBridge = NULL;
+	}
+#endif
+
 	// Tear down desktops so the HWInterface destructor drops the DRM
 	// master — otherwise the next app_server hits EACCES on drmSetMaster.
 	while (fDesktops.CountItems() > 0) {
@@ -337,6 +393,11 @@ AppServer::_CreateDesktop(uid_t userID, const char* targetScreen)
 				strerror(status));
 			return NULL;
 		}
+
+#ifdef VOS_WITH_SMITHAY_KOAN
+		if (gWaylandWindowBridge)
+			gWaylandWindowBridge->SetDesktop(desktop.Get());
+#endif
 	} catch (...) {
 		// there is obviously no memory left
 		return NULL;
@@ -397,8 +458,14 @@ main(int argc, char** argv)
 
 	status_t status;
 	AppServer* server = new AppServer(&status);
-	if (status == B_OK)
+	if (status == B_OK) {
+#ifdef VOS_WITH_SMITHAY_KOAN
+		if (gWaylandWindowBridge
+			&& gWaylandWindowBridge->StartDispatchThread() < B_OK)
+			fprintf(stderr, "app_server: the Wayland server did not start\n");
+#endif
 		server->Run();
+	}
 
 	return status == B_OK ? EXIT_SUCCESS : EXIT_FAILURE;
 }
