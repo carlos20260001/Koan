@@ -54,6 +54,7 @@
 #include "LinuxKeycodeMap.h"
 
 #include <DesktopEntry.h>
+#include <Keymap.h>
 
 #include <drm/drm_fourcc.h>
 
@@ -661,6 +662,24 @@ WaylandWindowBridge::SetDesktop(Desktop *desktop)
 }
 
 void
+WaylandWindowBridge::KeyboardLayoutChanged()
+{
+	BString layout, variant, options;
+	get_current_xkb_layout(layout, variant, options);
+
+	/* The queue copies the strings. */
+	union koan_cmd_payload payload = {};
+	payload.keyboard_layout.rules = (char *)"evdev";
+	payload.keyboard_layout.model = (char *)"pc105";
+	payload.keyboard_layout.layout = (char *)layout.String();
+	payload.keyboard_layout.variant = (char *)variant.String();
+	payload.keyboard_layout.options = (char *)options.String();
+	push_to_wayland(KOAN_CMD_KEYBOARD_LAYOUT, payload);
+	bridge_log("Wayland bridge: keyboard layout %s %s %s", layout.String(),
+		variant.String(), options.String());
+}
+
+void
 WaylandWindowBridge::ScreenChanged(::Screen *screen)
 {
 	if (screen == NULL)
@@ -834,6 +853,7 @@ WaylandWindowBridge::StartDispatchThread()
 	 * that could not report its screen. */
 	if (fDesktop != NULL)
 		ScreenChanged(fDesktop->VirtualScreen().ScreenAt(0));
+	KeyboardLayoutChanged();
 
 	if (!koan_server_start()) {
 		bridge_log("Wayland bridge: failed to start backend");

@@ -325,6 +325,13 @@ AppServer::MessageReceived(BMessage* message)
 			if (gWaylandWindowBridge)
 				gWaylandWindowBridge->WaylandWakeup();
 			break;
+
+		case B_KEY_MAP_LOADED:
+			// Keymap preferences switched the keymap: Wayland clients
+			// take its layout.
+			if (gWaylandWindowBridge)
+				gWaylandWindowBridge->KeyboardLayoutChanged();
+			break;
 #endif
 
 		default:

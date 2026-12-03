@@ -131,6 +131,11 @@ public:
 	 * drained. */
 	void QueueNativeAction(void *window, int32 action, int32 arg);
 
+	/* Give Wayland clients the keyboard layout of the keymap in use (Keymap
+	 * preferences): when the server starts and after every
+	 * B_KEY_MAP_LOADED. Any thread. */
+	void KeyboardLayoutChanged();
+
 	/* Ask every toplevel of a client process to close (Quit from Deskbar).
 	 * Any thread. */
 	void CloseClientWindows(int32 pid);

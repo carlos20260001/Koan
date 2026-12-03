@@ -8,8 +8,11 @@
  */
 
 
+#include <FindDirectory.h>
 #include <InterfaceDefs.h>
 #include <Keymap.h>
+#include <Node.h>
+#include <Path.h>
 
 #include <new>
 #include <stdio.h>
@@ -439,6 +442,38 @@ look_up_xkb_modifier_options(const key_map& map)
 	}
 
 	return "";
+}
+
+
+void
+get_current_xkb_layout(BString& layout, BString& variant, BString& options)
+{
+	BString name;
+	BPath path;
+	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) == B_OK
+		&& path.Append("Key_map") == B_OK) {
+		BNode node(path.Path());
+		if (node.InitCheck() != B_OK
+			|| node.ReadAttrString("keymap:name", &name) != B_OK) {
+			name.Truncate(0);
+		}
+	}
+
+	const char* xkbLayout;
+	const char* xkbVariant;
+	look_up_xkb_layout(name.IsEmpty() ? NULL : name.String(), xkbLayout,
+		xkbVariant);
+	layout = xkbLayout;
+	variant = xkbVariant;
+
+	options.Truncate(0);
+	key_map* map = NULL;
+	char* chars = NULL;
+	get_key_map(&map, &chars);
+	if (map != NULL)
+		options = look_up_xkb_modifier_options(*map);
+	free(map);
+	free(chars);
 }
 
 

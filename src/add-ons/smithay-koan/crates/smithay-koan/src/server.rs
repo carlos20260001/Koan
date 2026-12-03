@@ -520,6 +520,7 @@ impl KoanState {
                     self.output_changed();
                 }
             }
+            ToWayland::KeyboardLayout(names) => self.set_keyboard_layout(&names),
             // Modifiers follow from the keys; the test fence is not ported.
             ToWayland::KeyboardModifiers | ToWayland::TestFence => {}
         }
@@ -565,6 +566,30 @@ impl KoanState {
         }
         if c.activated == 0 {
             self.dismiss_popups(Some(key));
+        }
+    }
+
+    /// The native keymap changed (or the server started): every client
+    /// gets the new keymap through wl_keyboard.keymap.
+    fn set_keyboard_layout(&mut self, names: &crate::queue::XkbNames) {
+        fn or<'a>(s: &'a str, default: &'a str) -> &'a str {
+            if s.is_empty() { default } else { s }
+        }
+        let config = XkbConfig {
+            rules: or(&names.rules, "evdev"),
+            model: or(&names.model, "pc105"),
+            layout: or(&names.layout, "us"),
+            variant: &names.variant,
+            options: (!names.options.is_empty()).then(|| names.options.clone()),
+        };
+        let keyboard = self.seat.get_keyboard().unwrap();
+        match keyboard.set_xkb_config(self, config) {
+            Ok(()) => log::info!("koan: keyboard layout {} {}", names.layout, names.variant),
+            Err(err) => log::error!(
+                "koan: keyboard layout {} {}: {err:?}",
+                names.layout,
+                names.variant
+            ),
         }
     }
 

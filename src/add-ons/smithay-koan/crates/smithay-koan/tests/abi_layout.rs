@@ -9,9 +9,10 @@ use smithay_koan::{
     frame,
     queue::{
         Command, CreatePopup, CreateWindow, DestroyWindow, KeyboardFocus, KeyboardKey,
-        KeyboardModifiers, KoanList, MovePopup, NativeAction, OutputMode, Payload, PointerAxis,
-        PointerButton, PointerMotion, PopupReady, SetBuffer, SetSize, SetTitle, SetVisibility,
-        TestFence, TestPlace, TestPointer, ToplevelClose, ToplevelConfigure, WindowReady,
+        KeyboardLayout, KeyboardModifiers, KoanList, MovePopup, NativeAction, OutputMode, Payload,
+        PointerAxis, PointerButton, PointerMotion, PopupReady, SetBuffer, SetSize, SetTitle,
+        SetVisibility, TestFence, TestPlace, TestPointer, ToplevelClose, ToplevelConfigure,
+        WindowReady,
     },
 };
 

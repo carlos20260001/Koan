@@ -45,6 +45,7 @@ pub const KOAN_CMD_MOVE_POPUP: c_int = 22;
 pub const KOAN_CMD_POPUP_READY: c_int = 23;
 pub const KOAN_CMD_DISMISS_POPUPS: c_int = 24;
 pub const KOAN_CMD_OUTPUT_MODE: c_int = 25;
+pub const KOAN_CMD_KEYBOARD_LAYOUT: c_int = 26;
 
 // enum koan_queue_direction
 pub const KOAN_QUEUE_TO_APP_SERVER: c_int = 0;
@@ -261,6 +262,16 @@ pub struct OutputMode {
     pub scale: f32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KeyboardLayout {
+    pub rules: *mut c_char,
+    pub model: *mut c_char,
+    pub layout: *mut c_char,
+    pub variant: *mut c_char,
+    pub options: *mut c_char,
+}
+
 /// `union koan_cmd_payload`
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -288,6 +299,7 @@ pub union Payload {
     pub move_popup: MovePopup,
     pub popup_ready: PopupReady,
     pub output_mode: OutputMode,
+    pub keyboard_layout: KeyboardLayout,
 }
 
 impl Payload {
@@ -334,7 +346,8 @@ pub fn direction_for_type(type_: c_int) -> c_int {
         | KOAN_CMD_TEST_FENCE_PART
         | KOAN_CMD_POPUP_READY
         | KOAN_CMD_DISMISS_POPUPS
-        | KOAN_CMD_OUTPUT_MODE => KOAN_QUEUE_TO_WAYLAND,
+        | KOAN_CMD_OUTPUT_MODE
+        | KOAN_CMD_KEYBOARD_LAYOUT => KOAN_QUEUE_TO_WAYLAND,
         _ => KOAN_QUEUE_TO_APP_SERVER,
     }
 }
@@ -359,6 +372,12 @@ impl Drop for Queued {
                     libc::free(cmd.payload.create_window.app_id.cast());
                 }
                 KOAN_CMD_SET_TITLE => libc::free(cmd.payload.set_title.title.cast()),
+                KOAN_CMD_KEYBOARD_LAYOUT => {
+                    let k = cmd.payload.keyboard_layout;
+                    for s in [k.rules, k.model, k.layout, k.variant, k.options] {
+                        libc::free(s.cast());
+                    }
+                }
                 KOAN_CMD_SET_BUFFER => frame::release(cmd.payload.set_buffer.data),
                 _ => {}
             }
@@ -400,6 +419,32 @@ unsafe fn copy_payload(src: &Payload, type_: c_int) -> Result<Payload, ()> {
                 }
             }
             KOAN_CMD_SET_TITLE => dst.set_title.title = c_strdup(src.set_title.title)?,
+            KOAN_CMD_KEYBOARD_LAYOUT => {
+                let k = src.keyboard_layout;
+                let mut copies = [ptr::null_mut(); 5];
+                for (copy, s) in copies
+                    .iter_mut()
+                    .zip([k.rules, k.model, k.layout, k.variant, k.options])
+                {
+                    match c_strdup(s) {
+                        Ok(c) => *copy = c,
+                        Err(()) => {
+                            for c in copies {
+                                libc::free(c.cast());
+                            }
+                            return Err(());
+                        }
+                    }
+                }
+                let [rules, model, layout, variant, options] = copies;
+                dst.keyboard_layout = KeyboardLayout {
+                    rules,
+                    model,
+                    layout,
+                    variant,
+                    options,
+                };
+            }
             _ => {}
         }
     }
@@ -575,7 +620,7 @@ impl Queue {
 
 /// A command for the Wayland thread, read out of its payload. Keys are
 /// the handles the adapter gave app_server.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ToWayland {
     PointerMotion {
         toplevel: usize,
@@ -621,7 +666,33 @@ pub enum ToWayland {
     },
     DismissPopups,
     OutputMode(OutputMode),
+    KeyboardLayout(XkbNames),
     TestFence,
+}
+
+/// xkb rules, model, layout, variant and options (`KOAN_CMD_KEYBOARD_LAYOUT`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct XkbNames {
+    pub rules: String,
+    pub model: String,
+    pub layout: String,
+    pub variant: String,
+    pub options: String,
+}
+
+/// A queue string: null is "".
+///
+/// # Safety
+/// `s` is null or NUL-terminated.
+unsafe fn text(s: *const c_char) -> String {
+    if s.is_null() {
+        String::new()
+    } else {
+        // SAFETY: caller's contract.
+        unsafe { std::ffi::CStr::from_ptr(s) }
+            .to_string_lossy()
+            .into_owned()
+    }
 }
 
 impl PartialEq for ToplevelConfigure {
@@ -723,6 +794,16 @@ impl Command {
                 },
                 KOAN_CMD_DISMISS_POPUPS => ToWayland::DismissPopups,
                 KOAN_CMD_OUTPUT_MODE => ToWayland::OutputMode(p.output_mode),
+                KOAN_CMD_KEYBOARD_LAYOUT => {
+                    let k = p.keyboard_layout;
+                    ToWayland::KeyboardLayout(XkbNames {
+                        rules: text(k.rules),
+                        model: text(k.model),
+                        layout: text(k.layout),
+                        variant: text(k.variant),
+                        options: text(k.options),
+                    })
+                }
                 KOAN_CMD_TEST_FENCE_BEGIN | KOAN_CMD_TEST_FENCE_PART => ToWayland::TestFence,
                 _ => return None,
             })

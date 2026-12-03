@@ -18,10 +18,10 @@ use smithay_koan::{
     ffi::{self, WindowCallbacks},
     frame,
     queue::{
-        KOAN_CMD_KEYBOARD_FOCUS, KOAN_CMD_KEYBOARD_KEY, KOAN_CMD_OUTPUT_MODE,
-        KOAN_CMD_POINTER_BUTTON, KOAN_CMD_POINTER_MOTION, KOAN_CMD_POPUP_READY,
-        KOAN_CMD_TOPLEVEL_CLOSE, KOAN_CMD_TOPLEVEL_CONFIGURE, KOAN_CMD_WINDOW_READY,
-        KOAN_STATE_KEEP, Payload, Queue,
+        KOAN_CMD_KEYBOARD_FOCUS, KOAN_CMD_KEYBOARD_KEY, KOAN_CMD_KEYBOARD_LAYOUT,
+        KOAN_CMD_OUTPUT_MODE, KOAN_CMD_POINTER_BUTTON, KOAN_CMD_POINTER_MOTION,
+        KOAN_CMD_POPUP_READY, KOAN_CMD_TOPLEVEL_CLOSE, KOAN_CMD_TOPLEVEL_CONFIGURE,
+        KOAN_CMD_WINDOW_READY, KOAN_STATE_KEEP, Payload, Queue,
     },
     server,
 };
@@ -407,6 +407,8 @@ struct State {
     popup_configured: Option<(i32, i32, i32, i32)>,
     pointer: Vec<String>,
     keyboard: Vec<String>,
+    /// The text of every wl_keyboard.keymap received, in order.
+    keymaps: Vec<String>,
     preferred_scale: Option<i32>,
 }
 
@@ -671,6 +673,14 @@ impl Dispatch<WlKeyboard, ()> for State {
     ) {
         match event {
             wl_keyboard::Event::Enter { .. } => state.keyboard.push("enter".into()),
+            wl_keyboard::Event::Keymap { fd, size, .. } => {
+                use std::io::Read;
+                let mut text = String::new();
+                let _ = std::fs::File::from(fd)
+                    .take(u64::from(size))
+                    .read_to_string(&mut text);
+                state.keymaps.push(text);
+            }
             wl_keyboard::Event::Key { key, state: s, .. } => {
                 let pressed = matches!(s, WEnum::Value(wl_keyboard::KeyState::Pressed));
                 state.keyboard.push(format!("key {key} {pressed}"))
@@ -1000,4 +1010,37 @@ fn disconnect_destroys_the_window_and_the_server_goes_on() {
             .nth(1)
             .cloned()
     });
+}
+
+#[test]
+fn keyboard_layout_changes_reach_connected_clients() {
+    let fx = Fixture::new();
+    let mut c = fx.client();
+    let (surface, _xdg, _toplevel) = c.toplevel("keys");
+    c.show(&surface, 40, 40, RED);
+    ready_window(&mut c);
+    let first = c.state.keymaps.len();
+    assert!(first >= 1, "no keymap on binding the keyboard");
+
+    let layout = c"de".to_owned();
+    let variant = c"nodeadkeys".to_owned();
+    send(KOAN_CMD_KEYBOARD_LAYOUT, |p| {
+        p.keyboard_layout.layout = layout.as_ptr().cast_mut();
+        p.keyboard_layout.variant = variant.as_ptr().cast_mut();
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while c.state.keymaps.len() == first {
+        assert!(Instant::now() < deadline, "no new keymap");
+        thread::sleep(Duration::from_millis(5));
+        c.roundtrip();
+    }
+    let keymap = c.state.keymaps.last().unwrap();
+    assert!(
+        keymap.contains("de(nodeadkeys)"),
+        "not the German layout: {}",
+        keymap
+            .lines()
+            .find(|l| l.contains("xkb_symbols"))
+            .unwrap_or("")
+    );
 }

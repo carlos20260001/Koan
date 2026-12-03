@@ -131,6 +131,12 @@ int main(void)
 	FIELD(koan_frame_stats, reused);
 	FIELD(koan_frame_stats, cached_bytes);
 	FIELD(koan_frame_stats, cached);
+	SIZE(koan_cmd_keyboard_layout);
+	FIELD(koan_cmd_keyboard_layout, rules);
+	FIELD(koan_cmd_keyboard_layout, model);
+	FIELD(koan_cmd_keyboard_layout, layout);
+	FIELD(koan_cmd_keyboard_layout, variant);
+	FIELD(koan_cmd_keyboard_layout, options);
 	printf("size koan_cmd_payload %zu %zu\n", sizeof(union koan_cmd_payload), _Alignof(union koan_cmd_payload));
 	return 0;
 }

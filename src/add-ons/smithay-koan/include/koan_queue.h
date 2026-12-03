@@ -95,6 +95,9 @@ enum koan_cmd_type {
 	/* app_server -> Wayland: the screen's display mode (at startup and
 	 * after every mode change). */
 	KOAN_CMD_OUTPUT_MODE,
+	/* app_server -> Wayland: the keyboard layout (at startup and after
+	 * every keymap change). smithay-koan only, not in wlroots-koan. */
+	KOAN_CMD_KEYBOARD_LAYOUT,
 };
 
 /* Which thread is the intended consumer of a command. koan_queue_push()
@@ -319,6 +322,17 @@ struct koan_cmd_output_mode {
 	float scale;
 };
 
+/* KOAN_CMD_KEYBOARD_LAYOUT: xkb rules, model, layout, variant and options
+ * (strdup'd by the sender; the queue keeps its own copies; NULL is ""),
+ * for the keymap Wayland clients get. */
+struct koan_cmd_keyboard_layout {
+	char *rules;
+	char *model;
+	char *layout;
+	char *variant;
+	char *options;
+};
+
 union koan_cmd_payload {
 	struct koan_cmd_create_window create_window;
 	struct koan_cmd_destroy_window destroy_window;
@@ -343,6 +357,7 @@ union koan_cmd_payload {
 	struct koan_cmd_move_popup move_popup;
 	struct koan_cmd_popup_ready popup_ready;
 	struct koan_cmd_output_mode output_mode;
+	struct koan_cmd_keyboard_layout keyboard_layout;
 };
 
 struct koan_command {
