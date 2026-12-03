@@ -76,7 +76,7 @@ Application(
 	RDEF Terminal.rdef XColors.rdef
 )
 
-UsePrivateHeaders(Terminal libroot notification shared system textencoding)
+UsePrivateHeaders(Terminal libroot locale notification shared system textencoding)
 target_include_directories(Terminal PRIVATE
 	${CMAKE_CURRENT_SOURCE_DIR}/emulator
 	${CMAKE_CURRENT_SOURCE_DIR}/render

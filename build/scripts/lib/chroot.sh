@@ -1,5 +1,46 @@
 #!/bin/sh
 
+# UTF-8 locales generated in the image: English and the languages of the
+# system's catalogs, so Linux programs can follow the Locale preferences
+# (BRoster and janus_session set LANG, LC_MESSAGES and LANGUAGE from them,
+# src/kits/locale/PosixLocale.cpp). Lines as in /usr/share/i18n/SUPPORTED.
+VOS_LOCALE_GEN="en_US.UTF-8 UTF-8
+be_BY.UTF-8 UTF-8
+ca_ES.UTF-8 UTF-8
+cs_CZ.UTF-8 UTF-8
+da_DK.UTF-8 UTF-8
+de_DE.UTF-8 UTF-8
+el_GR.UTF-8 UTF-8
+en_CA.UTF-8 UTF-8
+en_GB.UTF-8 UTF-8
+eo UTF-8
+es_ES.UTF-8 UTF-8
+fi_FI.UTF-8 UTF-8
+fr_FR.UTF-8 UTF-8
+fur_IT UTF-8
+hr_HR.UTF-8 UTF-8
+hu_HU.UTF-8 UTF-8
+id_ID.UTF-8 UTF-8
+it_IT.UTF-8 UTF-8
+ja_JP.UTF-8 UTF-8
+ko_KR.UTF-8 UTF-8
+lt_LT.UTF-8 UTF-8
+nb_NO.UTF-8 UTF-8
+nl_NL.UTF-8 UTF-8
+pl_PL.UTF-8 UTF-8
+pt_PT.UTF-8 UTF-8
+pt_BR.UTF-8 UTF-8
+ro_RO.UTF-8 UTF-8
+ru_RU.UTF-8 UTF-8
+sk_SK.UTF-8 UTF-8
+sv_SE.UTF-8 UTF-8
+th_TH.UTF-8 UTF-8
+tr_TR.UTF-8 UTF-8
+uk_UA.UTF-8 UTF-8
+zh_CN.UTF-8 UTF-8
+zh_TW.UTF-8 UTF-8
+"
+
 qemu_inject() {
     _chroot_dir="$1"
     _target_arch="$2"
@@ -342,7 +383,7 @@ apt update && apt install -y --download-only --no-install-recommends $_base_pkgs
         if native_pkg_unpack "$_chroot_dir" \
            && chroot_isolated "$_chroot_dir" /usr/bin/env $CHROOT_PROXY DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 /bin/bash -c "\
 dpkg --configure -a && \
-echo 'en_US.UTF-8 UTF-8' > /etc/locale.gen && locale-gen && \
+printf '%s' '$VOS_LOCALE_GEN' > /etc/locale.gen && locale-gen && \
 exit"; then
             _native_ok=1
         else
@@ -352,7 +393,7 @@ exit"; then
     if [ "${_native_ok:-0}" = 0 ]; then
         chroot_isolated "$_chroot_dir" /usr/bin/env $CHROOT_PROXY DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 /bin/bash -c "\
 apt install -y --no-install-recommends $_base_pkgs $_dev_pkgs \$DEBUG_PACKAGES && \
-echo 'en_US.UTF-8 UTF-8' > /etc/locale.gen && locale-gen && \
+printf '%s' '$VOS_LOCALE_GEN' > /etc/locale.gen && locale-gen && \
 exit"
     fi
 
@@ -453,7 +494,7 @@ VOSEOF
     rm -rf "$_tmp_debs"
 
     # Generate locales manually (locale-gen needs chroot)
-    echo 'en_US.UTF-8 UTF-8' > "$_chroot_dir/etc/locale.gen"
+    printf '%s' "$VOS_LOCALE_GEN" > "$_chroot_dir/etc/locale.gen"
     if command -v proot >/dev/null 2>&1; then
         proot -r "$_chroot_dir" locale-gen 2>/dev/null || true
     else

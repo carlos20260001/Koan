@@ -2,7 +2,7 @@
 # Distributed under the terms of the MIT License.
 
 # HOME comes from PAM/login (from /etc/passwd) — do not override.
-export LC_CTYPE="en_US.UTF-8"
+export LC_CTYPE="${LC_CTYPE:-en_US.UTF-8}"
 
 BUILDHOME=/system/develop
 
@@ -54,9 +54,11 @@ fi
 export LC_MESSAGES="${LC_MESSAGES:-en_US.UTF-8}"
 export LC_NUMERIC="${LC_NUMERIC:-en_US.UTF-8}"
 export LC_TIME="${LC_TIME:-en_US.UTF-8}"
-export LC_COLLATE=$LC_MESSAGES
-export LC_CTYPE=$LC_MESSAGES
-export LC_MONETARY=$LC_NUMERIC
+# Kept when set: BRoster and janus_session set them from the Locale
+# preferences.
+export LC_COLLATE="${LC_COLLATE:-$LC_MESSAGES}"
+export LC_CTYPE="${LC_CTYPE:-$LC_MESSAGES}"
+export LC_MONETARY="${LC_MONETARY:-$LC_NUMERIC}"
 
 if [ "$SAFEMODE" != "yes" ]; then
 	if [ -f $HOME/config/settings/boot/UserSetupEnvironment ]; then

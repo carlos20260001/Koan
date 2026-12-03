@@ -47,6 +47,8 @@ extern "C" {
 
 #include <LaunchDaemonDefs.h>
 #include <MessengerPrivate.h>
+#include <PosixLocale.h>
+#include <StringList.h>
 #include <RegistrarDefs.h>
 #include <syscalls.h>
 
@@ -614,6 +616,22 @@ apply_session_env(const char* name)
 	setenv("HOME",    sUserHome, 1);
 	setenv("USER",    sUserName, 1);
 	setenv("LOGNAME", sUserName, 1);
+
+	// Linux programs in the language and formats of the Locale preferences
+	// (the user's settings, found through HOME). BRoster sets them again on
+	// every launch, so later changes reach the programs started after them.
+	BStringList localeEnvironment;
+	if (BPrivate::get_posix_locale_environment(localeEnvironment) == B_OK
+		&& !localeEnvironment.IsEmpty()) {
+		unsetenv("LC_ALL");
+		for (int32 i = 0; i < localeEnvironment.CountStrings(); i++) {
+			BString entry = localeEnvironment.StringAt(i);
+			int32 equals = entry.FindFirst('=');
+			BString name;
+			entry.CopyInto(name, 0, equals);
+			setenv(name.String(), entry.String() + equals + 1, 1);
+		}
+	}
 }
 
 

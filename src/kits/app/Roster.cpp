@@ -48,8 +48,10 @@
 #include <DesktopLink.h>
 #include <LaunchRoster.h>
 #include <MessengerPrivate.h>
+#include <PosixLocale.h>
 #include <PortLink.h>
 #include <RosterPrivate.h>
+#include <StringList.h>
 #include <ServerProtocol.h>
 
 #include <libroot/libroot_private.h>
@@ -329,29 +331,17 @@ compare_queried_apps(const entry_ref* app1, const entry_ref* app2)
 }
 
 
-/*!	Adds the session's X display to a launch environment that has none.
-
-	The session environment is set at login, before x_host knows which
-	display it serves; x_host writes it to $XDG_RUNTIME_DIR/vos-x-display
-	once the X server listens (PORTING.md M12). Programs launched later
-	read it here, as login shells do in profile.d/vos-x-display.sh.
-
-	\param environment The environment the caller asked for.
-	\param storage Holds the DISPLAY entry when one is added.
-	\param entries Holds the extended environment when one is built.
-	\return \a environment, or the extended copy in \a entries.
+/*!	The display of the session's X server, from the file x_host writes to
+	$XDG_RUNTIME_DIR/vos-x-display once the X server listens (PORTING.md
+	M12): the session environment is set at login, before x_host knows the
+	display. Login shells read the same file (profile.d/vos-x-display.sh).
+	Empty when there is none.
 */
-static const char**
-add_session_display(const char** environment, BString& storage,
-	vector<const char*>& entries)
+static BString
+session_x_display(const char** environment)
 {
-	if (environment == NULL)
-		return environment;
-
 	BString path;
 	for (const char** entry = environment; *entry != NULL; entry++) {
-		if (strncmp(*entry, "DISPLAY=", 8) == 0)
-			return environment;
 		if (strncmp(*entry, "XDG_RUNTIME_DIR=", 16) == 0)
 			path = *entry + 16;
 	}
@@ -361,20 +351,66 @@ add_session_display(const char** environment, BString& storage,
 
 	FILE* file = fopen(path.String(), "re");
 	if (file == NULL)
-		return environment;
+		return BString();
 	char display[64];
 	bool valid = fgets(display, sizeof(display), file) != NULL;
 	fclose(file);
 	if (!valid)
-		return environment;
+		return BString();
 	display[strcspn(display, "\n")] = '\0';
 	if (display[0] != ':' || !isdigit((unsigned char)display[1]))
+		return BString();
+	return display;
+}
+
+
+/*!	The environment a launched program gets: the caller's, with
+	- the session's X display when it has no DISPLAY (session_x_display());
+	- the language and formats of the Locale preferences for Linux programs
+	  (LANG, LC_MESSAGES, LANGUAGE; get_posix_locale_environment()), read now,
+	  so a change reaches every program started after it. They replace the
+	  inherited ones, and LC_ALL, which would override them, goes.
+
+	\param environment The environment the caller asked for.
+	\param storage Holds the added entries.
+	\param entries Holds the extended environment when one is built.
+	
+eturn \a environment, or the extended copy in \a entries.
+*/
+static const char**
+launch_environment(const char** environment, BStringList& storage,
+	vector<const char*>& entries)
+{
+	if (environment == NULL)
 		return environment;
 
-	storage.SetToFormat("DISPLAY=%s", display);
-	for (const char** entry = environment; *entry != NULL; entry++)
+	bool hasDisplay = false;
+	for (const char** entry = environment; *entry != NULL; entry++) {
+		if (strncmp(*entry, "DISPLAY=", 8) == 0)
+			hasDisplay = true;
+	}
+	if (!hasDisplay) {
+		BString display = session_x_display(environment);
+		if (!display.IsEmpty())
+			storage.Add(BString("DISPLAY=") << display);
+	}
+
+	BStringList locale;
+	bool replaceLocale = BPrivate::get_posix_locale_environment(locale) == B_OK
+		&& !locale.IsEmpty();
+	if (replaceLocale)
+		storage.Add(locale);
+
+	if (storage.IsEmpty())
+		return environment;
+
+	for (const char** entry = environment; *entry != NULL; entry++) {
+		if (replaceLocale && BPrivate::is_posix_locale_variable(*entry))
+			continue;
 		entries.push_back(*entry);
-	entries.push_back(storage.String());
+	}
+	for (int32 i = 0; i < storage.CountStrings(); i++)
+		entries.push_back(storage.StringAt(i).String());
 	entries.push_back(NULL);
 	return &entries[0];
 }
@@ -2292,11 +2328,11 @@ BRoster::_LaunchApp(const char* mimeType, const entry_ref* ref,
 		if (error == B_OK && !alreadyRunning) {
 			DBG(OUT("  token: %" B_PRIu32 "\n", appToken));
 			// load the app image
-			BString displayEntry;
+			BStringList addedEnvironment;
 			vector<const char*> launchEnvironment;
 			appThread = __load_image_etc_with_status(argVector.Count(),
 				const_cast<const char**>(argVector.Args()),
-				add_session_display(environment, displayEntry,
+				launch_environment(environment, addedEnvironment,
 					launchEnvironment),
 				B_LOAD_IMAGE_DETACHED, &execStatusFd);
 

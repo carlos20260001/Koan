@@ -15,6 +15,7 @@ target_sources(be PRIVATE
 	LocaleRoster.cpp
 	LocaleRosterData.cpp
 	MutableLocaleRoster.cpp
+	PosixLocale.cpp
 	TextEncoding.cpp
 	TimeZone.cpp
 	DateFormat.cpp

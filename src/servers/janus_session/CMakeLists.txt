@@ -23,4 +23,4 @@ if(VOS_WITH_SMITHAY_KOAN)
 	target_compile_definitions(janus_session PRIVATE VOS_WITH_SMITHAY_KOAN)
 endif()
 
-UsePrivateHeaders(janus_session app input kernel system)
+UsePrivateHeaders(janus_session app input kernel locale system)

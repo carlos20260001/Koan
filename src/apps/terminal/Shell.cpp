@@ -38,6 +38,9 @@
 #include <Locale.h>
 #include <OS.h>
 #include <Path.h>
+#include <StringList.h>
+
+#include <PosixLocale.h>
 
 #include <kernel/util/KMessage.h>
 
@@ -398,6 +401,14 @@ Shell::_Spawn(int row, int col, const ShellParameters& parameters)
 	// that the key is this team's)
 	const char* publicKey = TermCrypto::PublicKey();
 
+	// The language and formats of the Locale preferences as they are now,
+	// for the Linux programs started from this shell: a Terminal started
+	// before a change still gives new shells the new ones. Read before
+	// fork(): the child only sets them.
+	BStringList localeEnvironment;
+	if (BPrivate::get_posix_locale_environment(localeEnvironment) != B_OK)
+		localeEnvironment.MakeEmpty();
+
 	fShellInfo.SetProcessID(fork());
 	if (fShellInfo.ProcessID() < 0) {
 		close(master);
@@ -522,6 +533,27 @@ Shell::_Spawn(int row, int col, const ShellParameters& parameters)
 		setenv("TERM", kTerminalType, true);
 		setenv("TTY", ttyName, true);
 		setenv("TTYPE", fShellInfo.EncodingName(), true);
+
+		if (!localeEnvironment.IsEmpty()) {
+			// the inherited ones go (an LC_ALL would override them all)
+			for (char** entry = environ; entry != NULL && *entry != NULL;) {
+				if (!BPrivate::is_posix_locale_variable(*entry)) {
+					entry++;
+					continue;
+				}
+				BString name(*entry);
+				name.Truncate(name.FindFirst('='));
+				unsetenv(name.String());
+					// environ changed: look at the same slot again
+			}
+			for (int32 i = 0; i < localeEnvironment.CountStrings(); i++) {
+				BString entry = localeEnvironment.StringAt(i);
+				int32 equals = entry.FindFirst('=');
+				BString name;
+				entry.CopyInto(name, 0, equals);
+				setenv(name.String(), entry.String() + equals + 1, 1);
+			}
+		}
 
 		// Programs that open a web page, such as a sign-in in the browser,
 		// run $BROWSER; "open" hands the address to the preferred
