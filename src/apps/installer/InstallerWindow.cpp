@@ -1271,11 +1271,23 @@ first_boot_language()
 }
 
 
-// Resolved the same way the keyboard add-on does: input/layout, then the
-// xkb_layout cache, then /etc/default/keyboard.
+// Resolved the same way the keyboard add-on does: the keymap Keymap
+// preferences saved, input/layout, the xkb_layout cache, then
+// /etc/default/keyboard.
 static bool
 current_keyboard_layout(BString& layout, BString& variant, BString& options)
 {
+	BString keymapName;
+	if (get_current_keymap_name(keymapName)) {
+		const char* xkbLayout;
+		const char* xkbVariant;
+		look_up_xkb_layout(keymapName.String(), xkbLayout, xkbVariant);
+		layout = xkbLayout;
+		variant = xkbVariant;
+		options = current_xkb_options();
+		return true;
+	}
+
 	BPath path;
 	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) == B_OK) {
 		BPath namePath(path);

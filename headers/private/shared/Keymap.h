@@ -86,6 +86,11 @@ void			look_up_xkb_layout(const char* keymapName,
 					const char*& layout, const char*& variant);
 const char*		look_up_xkb_modifier_options(const key_map& map);
 
+// The name of the keymap Keymap preferences saved (Key_map's "keymap:name"
+// attribute, e.g. "Spanish" or an "xkb:<layout>[:<variant>]" id); false
+// when there is none.
+bool			get_current_keymap_name(BString& name);
+
 // The xkb layout of the keymap in use, for programs that map keys themselves
 // (Wayland and X clients): the layout of the keymap Keymap preferences saved
 // (Key_map's "keymap:name"), and the xkb options its modifier keys need.

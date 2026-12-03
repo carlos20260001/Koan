@@ -1255,8 +1255,27 @@ KeyboardDevice::_RebuildXkb()
 	bool haveLayout = false;
 	const char* source = "compiled-in default";
 
+	// The keymap Keymap preferences (or the first boot prompt) saved: X and
+	// Wayland clients get the same layout from it.
+	BString keymapName;
+	if (get_current_keymap_name(keymapName)) {
+		const char* derivedLayout;
+		const char* derivedVariant;
+		look_up_xkb_layout(keymapName.String(), derivedLayout, derivedVariant);
+		strlcpy(layout, derivedLayout, sizeof(layout));
+		strlcpy(variant, derivedVariant, sizeof(variant));
+
+		BAutolock lock(fKeymapLock);
+		strlcpy(options, look_up_xkb_modifier_options(fKeymap.Map()),
+			sizeof(options));
+
+		haveLayout = true;
+		source = "Key_map";
+	}
+
 	BPath settingsPath;
-	if (find_directory(B_USER_SETTINGS_DIRECTORY, &settingsPath) == B_OK) {
+	if (!haveLayout
+		&& find_directory(B_USER_SETTINGS_DIRECTORY, &settingsPath) == B_OK) {
 		BPath layoutNamePath(settingsPath);
 		layoutNamePath.Append("input/layout");
 		FILE* f = fopen(layoutNamePath.Path(), "r");

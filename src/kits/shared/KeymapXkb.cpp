@@ -445,19 +445,30 @@ look_up_xkb_modifier_options(const key_map& map)
 }
 
 
+bool
+get_current_keymap_name(BString& name)
+{
+	name.Truncate(0);
+	BPath path;
+	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) != B_OK
+		|| path.Append("Key_map") != B_OK) {
+		return false;
+	}
+	BNode node(path.Path());
+	if (node.InitCheck() != B_OK
+		|| node.ReadAttrString("keymap:name", &name) != B_OK) {
+		name.Truncate(0);
+	}
+	name.Trim();
+	return !name.IsEmpty();
+}
+
+
 void
 get_current_xkb_layout(BString& layout, BString& variant, BString& options)
 {
 	BString name;
-	BPath path;
-	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) == B_OK
-		&& path.Append("Key_map") == B_OK) {
-		BNode node(path.Path());
-		if (node.InitCheck() != B_OK
-			|| node.ReadAttrString("keymap:name", &name) != B_OK) {
-			name.Truncate(0);
-		}
-	}
+	get_current_keymap_name(name);
 
 	const char* xkbLayout;
 	const char* xkbVariant;
