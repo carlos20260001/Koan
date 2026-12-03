@@ -28,12 +28,23 @@ now_ms()
 }
 
 
+// X geometry is in X pixels, the host's coordinates times the scale.
 static BRect
-frame_for(const host_geometry& geometry)
+frame_for(const host_geometry& geometry, float scale)
 {
-	return BRect(geometry.x, geometry.y,
-		geometry.x + (int32)geometry.width - 1,
-		geometry.y + (int32)geometry.height - 1);
+	float left = roundf(geometry.x / scale);
+	float top = roundf(geometry.y / scale);
+	float width = std::max(1.0f, roundf(geometry.width / scale));
+	float height = std::max(1.0f, roundf(geometry.height / scale));
+	return BRect(left, top, left + width - 1, top + height - 1);
+}
+
+
+// A size limit in X pixels (0: none) as BWindow's (width - 1).
+static float
+limit_for(uint32 pixels, float scale, float none)
+{
+	return pixels > 0 ? std::max(0.0f, roundf(pixels / scale) - 1) : none;
 }
 
 
@@ -52,8 +63,12 @@ public:
 
 	virtual void Draw(BRect updateRect)
 	{
-		if (fWindow->fBitmap != NULL)
-			DrawBitmap(fWindow->fBitmap, updateRect, updateRect);
+		// X pixels are the frame buffer's: one to one, not scaled.
+		(void)updateRect;
+		if (fWindow->fBitmap != NULL) {
+			DrawBitmap(fWindow->fBitmap, fWindow->fBitmap->Bounds(), Bounds(),
+				B_DEVICE_PIXEL_BITMAP);
+		}
 	}
 
 	virtual void MouseDown(BPoint where)
@@ -136,8 +151,9 @@ private:
 	{
 		host_pointer pointer = {};
 		pointer.id = kind == HOST_POINTER_LEAVE ? 0 : fWindow->fId;
-		pointer.x = where.x;
-		pointer.y = where.y;
+		float scale = fWindow->fHost->Scale();
+		pointer.x = where.x * scale;
+		pointer.y = where.y * scale;
 		pointer.time = now_ms();
 		pointer.kind = kind;
 		fWindow->fConnection->Send(HOST_POINTER, &pointer, sizeof(pointer));
@@ -189,7 +205,7 @@ private:
 
 XWindow::XWindow(XHost* host, const server_mapped& info, const char* title)
 	:
-	BWindow(frame_for(info.geometry), title,
+	BWindow(frame_for(info.geometry, host->Scale()), title,
 		info.kind == HOST_WINDOW_POPUP
 			? B_NO_BORDER_WINDOW_LOOK : B_TITLED_WINDOW_LOOK,
 		info.kind == HOST_WINDOW_POPUP
@@ -214,7 +230,7 @@ XWindow::XWindow(XHost* host, const server_mapped& info, const char* title)
 	fWidth(0),
 	fHeight(0),
 	fStride(0),
-	fApplied(frame_for(info.geometry)),
+	fApplied(frame_for(info.geometry, host->Scale())),
 	fModifiers(modifiers()),
 	fLastSerial(0),
 	fDrag(kDragNone),
@@ -244,11 +260,11 @@ XWindow::XWindow(XHost* host, const server_mapped& info, const char* title)
 	AddChild(fView);
 	fView->MakeFocus(true);
 
-	float minWidth = info.min_width > 0 ? info.min_width - 1 : 0;
-	float minHeight = info.min_height > 0 ? info.min_height - 1 : 0;
-	float maxWidth = info.max_width > 0 ? info.max_width - 1 : 32767;
-	float maxHeight = info.max_height > 0 ? info.max_height - 1 : 32767;
-	SetSizeLimits(minWidth, maxWidth, minHeight, maxHeight);
+	float scale = fHost->Scale();
+	SetSizeLimits(limit_for(info.min_width, scale, 0),
+		limit_for(info.max_width, scale, 32767),
+		limit_for(info.min_height, scale, 0),
+		limit_for(info.max_height, scale, 32767));
 
 	UpdateCursor();
 	// Hidden until its first frame.
@@ -313,10 +329,12 @@ XWindow::ShowFrame(const server_frame& frame, const host_rect* damage)
 
 	if (frame.damage_count == 0)
 		fView->Invalidate();
+	float scale = fHost->Scale();
 	for (uint32 i = 0; i < frame.damage_count; i++) {
 		const host_rect& r = damage[i];
-		fView->Invalidate(BRect(r.x, r.y, r.x + (int32)r.width - 1,
-			r.y + (int32)r.height - 1));
+		fView->Invalidate(BRect(floorf(r.x / scale), floorf(r.y / scale),
+			ceilf((r.x + (int32)r.width) / scale) - 1,
+			ceilf((r.y + (int32)r.height) / scale) - 1));
 	}
 
 	if (!fShown) {
@@ -335,7 +353,7 @@ XWindow::ApplyGeometry(const host_geometry& geometry, uint64 acked)
 	// has the old size: the later answer follows.
 	if (acked != 0 && acked < fLastSerial)
 		return;
-	BRect frame = frame_for(geometry);
+	BRect frame = frame_for(geometry, fHost->Scale());
 	fApplied = frame;
 	if (Frame().LeftTop() != frame.LeftTop())
 		MoveTo(frame.LeftTop());
@@ -348,11 +366,11 @@ void
 XWindow::ApplyInfo(const server_info& info, const char* title)
 {
 	SetTitle(title);
-	float minWidth = info.min_width > 0 ? info.min_width - 1 : 0;
-	float minHeight = info.min_height > 0 ? info.min_height - 1 : 0;
-	float maxWidth = info.max_width > 0 ? info.max_width - 1 : 32767;
-	float maxHeight = info.max_height > 0 ? info.max_height - 1 : 32767;
-	SetSizeLimits(minWidth, maxWidth, minHeight, maxHeight);
+	float scale = fHost->Scale();
+	SetSizeLimits(limit_for(info.min_width, scale, 0),
+		limit_for(info.max_width, scale, 32767),
+		limit_for(info.min_height, scale, 0),
+		limit_for(info.max_height, scale, 32767));
 }
 
 
@@ -596,6 +614,22 @@ XWindow::SendPosition()
 
 
 void
+XWindow::MessageReceived(BMessage* message)
+{
+	switch (message->what) {
+		case kMsgXWindowResendGeometry:
+			// The scale changed: the same frame is other X pixels.
+			_SendConfigure(HOST_MOVED);
+			_SendConfigure(HOST_RESIZED);
+			break;
+		default:
+			BWindow::MessageReceived(message);
+			break;
+	}
+}
+
+
+void
 XWindow::_SendConfigure(uint16 type)
 {
 	BRect frame = Frame();
@@ -603,10 +637,13 @@ XWindow::_SendConfigure(uint16 type)
 	configure.id = fId;
 	configure.serial = fHost->NextSerial();
 	fLastSerial = configure.serial;
-	configure.geometry.x = (int32)frame.left;
-	configure.geometry.y = (int32)frame.top;
-	configure.geometry.width = (uint16)(frame.IntegerWidth() + 1);
-	configure.geometry.height = (uint16)(frame.IntegerHeight() + 1);
+	float scale = fHost->Scale();
+	configure.geometry.x = (int32)roundf(frame.left * scale);
+	configure.geometry.y = (int32)roundf(frame.top * scale);
+	configure.geometry.width
+		= (uint16)roundf((frame.IntegerWidth() + 1) * scale);
+	configure.geometry.height
+		= (uint16)roundf((frame.IntegerHeight() + 1) * scale);
 	// Only what this message tells yserver: a zoom moves and resizes
 	// before either hook runs, and the resize must still be sent.
 	if (type == HOST_MOVED)

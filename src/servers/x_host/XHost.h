@@ -57,6 +57,12 @@ public:
 			const BCursor*		Cursor() const { return fCursor; }
 
 			uint64				NextSerial();
+			// X pixels per native coordinate unit: the screen's device
+			// scale (BScreen::DeviceScale()), so X programs draw at the
+			// screen's density. Any thread.
+			float				Scale() const
+									{ return atomic_get(
+										(int32*)&fScaleMilli) / 1000.0f; }
 
 private:
 	static	status_t			_ReaderEntry(void* data);
@@ -68,6 +74,10 @@ private:
 			status_t			_StartServer();
 			void				_PublishDisplay(const char* display);
 			void				_SendHello();
+			// The screen's size or scale changed: yserver resizes the root
+			// and tells clients the DPI, the windows send their X geometry
+			// at the new scale.
+			void				_ScreenChanged();
 
 			XWindow*			_Window(uint64 id);
 			void				_RemoveWindow(uint64 id);
@@ -77,6 +87,7 @@ private:
 			void				_Restacked(const server_restacked& restacked);
 
 			void				_SendClipboard();
+			void				_SendKeyboardLayout();
 			void				_ReceiveClipboard(const uint8* body,
 									size_t size, int fd);
 
@@ -94,7 +105,17 @@ private:
 			BCursor*			fCursor;
 			XClients			fClients;
 			uint64				fSerial;
+			int32				fScaleMilli;
+			BRect				fScreenFrame;
+			// A hidden window, for B_SCREEN_CHANGED (applications get none)
+			BWindow*			fScreenWatcher;
 };
+
+
+// What the screen watcher posts to the application.
+static const uint32 kMsgXHostScreenChanged = 'xhSc';
+// What x_host posts a window when the scale changed: send the frame again.
+static const uint32 kMsgXWindowResendGeometry = 'xwRg';
 
 
 #endif	// X_HOST_H

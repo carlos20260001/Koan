@@ -35,6 +35,7 @@ public:
 			// must hear the new position.
 			bool				WasPlaced() const { return fPlaced; }
 			void				SendPosition();
+	virtual	void				MessageReceived(BMessage* message);
 
 	// Called with the window locked, from the connection's reader.
 			void				SetBacking(const server_backing& backing,

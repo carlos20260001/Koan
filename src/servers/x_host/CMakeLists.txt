@@ -80,6 +80,8 @@ Server(
 		XHost.cpp
 		XWindow.cpp
 
+	LIBS shared
+
 	INCLUDES
 		"${PROJECT_SOURCE_DIR}/src/add-ons/input_server/devices/keyboard"
 	RDEF x_host.rdef
@@ -88,4 +90,4 @@ Server(
 add_dependencies(x_host yserver)
 
 message(STATUS "X server (yserver): ON (${_ys_profile})")
-UsePrivateHeaders(x_host app interface)
+UsePrivateHeaders(x_host app interface shared)

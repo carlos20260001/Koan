@@ -4986,10 +4986,14 @@ Desktop::_ScreenChanged(Screen* screen)
 		gWaylandWindowBridge->ScreenChanged(screen);
 #endif
 
+	// A window never shown has no screen yet: it hears about the first one
+	// (x_host watches the screen with a hidden window).
 	for (Window* window = fAllWindows.FirstWindow(); window != NULL;
 			window = window->NextWindow(kAllWindowList)) {
-		if (window->Screen() == screen)
+		if (window->Screen() == screen
+			|| (window->Screen() == NULL && screenIndex == 0)) {
 			window->ServerWindow()->ScreenChanged(&update);
+		}
 	}
 }
 

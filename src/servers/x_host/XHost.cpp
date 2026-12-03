@@ -9,12 +9,14 @@
 #include <Autolock.h>
 #include <Bitmap.h>
 #include <Clipboard.h>
+#include <Keymap.h>
 #include <Roster.h>
 #include <Screen.h>
 
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -92,6 +94,26 @@ HostConnection::Send(uint16 type, const void* body, size_t size, int fd)
 }
 
 
+// A window never shown, there for B_SCREEN_CHANGED, which the Interface Kit
+// gives windows only.
+class ScreenWatcher : public BWindow {
+public:
+	ScreenWatcher()
+		:
+		BWindow(BRect(0, 0, 0, 0), "x_host screen", B_NO_BORDER_WINDOW_LOOK,
+			B_NORMAL_WINDOW_FEEL, B_AVOID_FOCUS | B_NOT_MOVABLE
+				| B_NOT_RESIZABLE)
+	{
+	}
+
+	virtual void ScreenChanged(BRect frame, color_space mode)
+	{
+		BWindow::ScreenChanged(frame, mode);
+		be_app->PostMessage(kMsgXHostScreenChanged);
+	}
+};
+
+
 // #pragma mark - XHost
 
 
@@ -105,7 +127,9 @@ XHost::XHost()
 	fWindowsLock("x_host windows"),
 	fCursor(NULL),
 	fClients(this),
-	fSerial(0)
+	fSerial(0),
+	fScaleMilli(1000),
+	fScreenWatcher(NULL)
 {
 }
 
@@ -157,6 +181,15 @@ XHost::ReadyToRun()
 	// every change.
 	be_clipboard->StartWatching(be_app_messenger);
 	_SendClipboard();
+
+	// The keymap's options (HOST_HELLO has its layout only); every change
+	// comes as B_KEY_MAP_LOADED.
+	_SendKeyboardLayout();
+
+	// Screen changes (size, scale) arrive at windows only.
+	fScreenWatcher = new ScreenWatcher();
+	fScreenWatcher->Hide();
+	fScreenWatcher->Show();
 }
 
 
@@ -166,6 +199,14 @@ XHost::MessageReceived(BMessage* message)
 	switch (message->what) {
 		case B_CLIPBOARD_CHANGED:
 			_SendClipboard();
+			break;
+		case kMsgXHostScreenChanged:
+			_ScreenChanged();
+			break;
+		case B_KEY_MAP_LOADED:
+			// Keymap preferences switched the keymap: X clients take its
+			// layout, as with setxkbmap.
+			_SendKeyboardLayout();
 			break;
 		case B_SOME_APP_QUIT:
 		{
@@ -185,6 +226,10 @@ XHost::MessageReceived(BMessage* message)
 bool
 XHost::QuitRequested()
 {
+	if (fScreenWatcher != NULL && fScreenWatcher->Lock()) {
+		fScreenWatcher->Quit();
+		fScreenWatcher = NULL;
+	}
 	// The windows only ask yserver to close (XWindow::QuitRequested);
 	// x_host itself goes when asked.
 	return true;
@@ -327,16 +372,74 @@ XHost::_SendHello()
 	hello.version = HOST_PROTOCOL_VERSION;
 	BScreen screen;
 	BRect frame = screen.Frame();
-	hello.width = (uint16)(frame.IntegerWidth() + 1);
-	hello.height = (uint16)(frame.IntegerHeight() + 1);
+	float scale = std::max(1.0f, screen.DeviceScale());
+	atomic_set(&fScaleMilli, (int32)roundf(scale * 1000));
+	fScreenFrame = frame;
+	// The X root is the screen in its frame buffer's pixels.
+	hello.width = (uint16)roundf((frame.IntegerWidth() + 1) * scale);
+	hello.height = (uint16)roundf((frame.IntegerHeight() + 1) * scale);
 	display_mode mode;
 	if (screen.GetMode(&mode) == B_OK && mode.timing.h_total > 0
 		&& mode.timing.v_total > 0) {
 		hello.refresh_mhz = (uint32)((uint64)mode.timing.pixel_clock
 			* 1000000 / ((uint64)mode.timing.h_total * mode.timing.v_total));
 	}
-	hello.scale_milli = 1000;
+	hello.scale_milli = (uint32)fScaleMilli;
+	BString layout, variant, options;
+	get_current_xkb_layout(layout, variant, options);
+	strlcpy(hello.layout, layout.String(), sizeof(hello.layout));
+	strlcpy(hello.variant, variant.String(), sizeof(hello.variant));
 	fConnection->Send(HOST_HELLO, &hello, sizeof(hello));
+}
+
+
+void
+XHost::_ScreenChanged()
+{
+	if (fConnection == NULL)
+		return;
+	BScreen screen;
+	BRect frame = screen.Frame();
+	float scale = std::max(1.0f, screen.DeviceScale());
+	int32 scaleMilli = (int32)roundf(scale * 1000);
+	if (frame == fScreenFrame && scaleMilli == atomic_get(&fScaleMilli))
+		return;
+	fScreenFrame = frame;
+	atomic_set(&fScaleMilli, scaleMilli);
+
+	host_screen message = {};
+	message.width = (uint16)roundf((frame.IntegerWidth() + 1) * scale);
+	message.height = (uint16)roundf((frame.IntegerHeight() + 1) * scale);
+	display_mode mode;
+	if (screen.GetMode(&mode) == B_OK && mode.timing.h_total > 0
+		&& mode.timing.v_total > 0) {
+		message.refresh_mhz = (uint32)((uint64)mode.timing.pixel_clock
+			* 1000000 / ((uint64)mode.timing.h_total * mode.timing.v_total));
+	}
+	message.scale_milli = (uint32)scaleMilli;
+	fConnection->Send(HOST_SCREEN_CHANGED, &message, sizeof(message));
+
+	// The windows keep their size on screen: in X pixels at the new scale.
+	BAutolock locker(fWindowsLock);
+	for (std::map<uint64, XWindow*>::iterator it = fWindows.begin();
+			it != fWindows.end(); it++) {
+		it->second->PostMessage(kMsgXWindowResendGeometry);
+	}
+}
+
+
+void
+XHost::_SendKeyboardLayout()
+{
+	if (fConnection == NULL)
+		return;
+	host_keyboard_layout message = {};
+	BString layout, variant, options;
+	get_current_xkb_layout(layout, variant, options);
+	strlcpy(message.layout, layout.String(), sizeof(message.layout));
+	strlcpy(message.variant, variant.String(), sizeof(message.variant));
+	strlcpy(message.options, options.String(), sizeof(message.options));
+	fConnection->Send(HOST_KEYBOARD_LAYOUT, &message, sizeof(message));
 }
 
 

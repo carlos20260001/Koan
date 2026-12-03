@@ -38,7 +38,7 @@
 extern "C" {
 #endif
 
-#define HOST_PROTOCOL_VERSION	1
+#define HOST_PROTOCOL_VERSION	2
 #define HOST_BACKING_SLOTS		2
 #define HOST_MAX_PACKET			65536
 #define HOST_MAX_TEXT			1024
@@ -68,6 +68,7 @@ enum host_message_type {
 	HOST_SCREEN_CHANGED		= 13,
 	HOST_WINDOW_READY		= 14,
 	HOST_CLIPBOARD			= 15,	/* + 1 memfd when size > 0 */
+	HOST_KEYBOARD_LAYOUT	= 16,	/* version 2 */
 
 	/* yserver -> x_host */
 	SERVER_HELLO			= 0x101,
@@ -334,6 +335,16 @@ typedef struct host_clipboard {
 	uint32_t	size;
 	uint32_t	reserved;
 } host_clipboard;
+
+/* HOST_KEYBOARD_LAYOUT: the xkb layout of the host's keymap changed (Keymap
+   preferences); X clients get the new keymap as with setxkbmap. Sent after
+   HOST_HELLO too, for the options HOST_HELLO has no room for. Strings are
+   NUL-terminated; rules and model stay yserver's. */
+typedef struct host_keyboard_layout {
+	char		layout[32];
+	char		variant[32];
+	char		options[128];
+} host_keyboard_layout;
 
 /* HOST_SCREEN_CHANGED: the host's screen changed size or scale. */
 typedef struct host_screen {
