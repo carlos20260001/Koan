@@ -1259,6 +1259,16 @@ TermWindow::WindowActivated(bool activated)
 
 
 void
+TermWindow::ScreenChanged(BRect frame, color_space mode)
+{
+	BWindow::ScreenChanged(frame, mode);
+
+	for (int32 i = 0; i < fTabView->CountTabs(); i++)
+		_TermViewAt(i)->ScreenScaleChanged();
+}
+
+
+void
 TermWindow::_SetTermColors()
 {
 	for (int32 index = fTabView->CountTabs() - 1; index >= 0; index--) {

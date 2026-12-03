@@ -1544,6 +1544,24 @@ TermView::SetTermFont(const BFont *font)
 }
 
 
+void
+TermView::ScreenScaleChanged()
+{
+	if (Window() == NULL || _DeviceScale() == fScale)
+		return;
+
+	_UpdateMetrics();
+
+	// The cells keep about their size: rows and columns follow what fits.
+	BRect bounds = Bounds();
+	int32 columns = (int32)((bounds.Width() + 1) / fFontWidth);
+	int32 rows = (int32)((bounds.Height() + 1) / fFontHeight);
+	if (columns > 0 && rows > 0 && (columns != fColumns || rows != fRows))
+		SetTermSize(rows, columns, true);
+	_InvalidateAll();
+}
+
+
 /*!	The cell size follows the font and the frame buffer's density: glyphs
 	are drawn in frame buffer pixels.
 */

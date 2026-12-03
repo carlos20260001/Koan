@@ -72,6 +72,7 @@ protected:
 	virtual bool				QuitRequested();
 	virtual void				MessageReceived(BMessage* message);
 	virtual void				WindowActivated(bool activated);
+	virtual void				ScreenChanged(BRect frame, color_space mode);
 	virtual void				MenusBeginning();
 	virtual	void				Zoom(BPoint leftTop, float width, float height);
 	virtual void				FrameResized(float newWidth, float newHeight);

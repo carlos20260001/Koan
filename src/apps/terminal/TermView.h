@@ -81,6 +81,9 @@ public:
 
 			void				GetTermFont(BFont* font) const;
 			void				SetTermFont(const BFont* font);
+			// The screen's density changed: glyphs and the bitmap are drawn
+			// at the new one, the view keeps its size.
+			void				ScreenScaleChanged();
 
 			void				GetFontSize(float* width, float* height) const;
 			int					Rows() const;
