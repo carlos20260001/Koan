@@ -611,10 +611,11 @@ KmsHWInterface::_SetMode(const display_mode& mode, bool force)
 	// the outputs show other parts of it now
 	_UpdateFlushTargets();
 	{
-		BAutolock _(fSemaphoreLock);
+		// The outputs are read before fSemaphoreLock is taken: the device
+		// lock is held around KmsRetrace(), which takes fSemaphoreLock.
+		uint32 primary = 0;
 		display_output* outputs = NULL;
 		uint32 count = 0;
-		fPrimaryOutput = 0;
 		if (fDevice->GetDisplayOutputs(&outputs, &count) == B_OK) {
 			int32 best = -1;
 			for (uint32 i = 0; i < count; i++) {
@@ -628,9 +629,11 @@ KmsHWInterface::_SetMode(const display_mode& mode, bool force)
 					best = i;
 			}
 			if (best >= 0)
-				fPrimaryOutput = outputs[best].id;
+				primary = outputs[best].id;
 			free(outputs);
 		}
+		BAutolock _(fSemaphoreLock);
+		fPrimaryOutput = primary;
 	}
 	_NotifyFrameBufferChanged();
 	fDevice->DamageAll();
