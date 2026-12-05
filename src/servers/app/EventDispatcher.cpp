@@ -25,6 +25,7 @@
 #include <TokenSpace.h>
 
 #include <Autolock.h>
+#include <Input.h>
 #include <ToolTipManager.h>
 #include <View.h>
 
@@ -322,6 +323,7 @@ EventDispatcher::_Unset()
 		wait_for_thread(fCursorThread, &status);
 
 	fThread = fCursorThread = -1;
+	fTouchTargets.clear();
 
 	gInputManager->PutStream(fStream);
 	fStream = NULL;
@@ -845,6 +847,23 @@ EventDispatcher::_EventLoop()
 		bool addedTokens = false;
 
 		switch (event->what) {
+			case 'mTFr':
+			{
+				int32 device = event->GetInt32("device", -1);
+				int32 phase = event->GetInt32("phase", 0);
+				if (phase == B_WHEEL_PHASE_BEGAN) {
+					fTouchTargets.erase(device);
+					if (fPreviousMouseTarget != NULL)
+						fTouchTargets[device] = fPreviousMouseTarget->Messenger();
+				}
+				auto target = fTouchTargets.find(device);
+				if (target != fTouchTargets.end()) {
+					if (!_SendMessage(target->second, event, kStandardImportance)
+						|| phase == B_WHEEL_PHASE_ENDED)
+						fTouchTargets.erase(target);
+				}
+				break;
+			}
 			case kFakeMouseMoved:
 				_SendFakeMouseMoved(event);
 				break;

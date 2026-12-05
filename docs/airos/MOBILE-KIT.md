@@ -95,6 +95,7 @@ The built-in glyphs use Material Design Icons 7.4.47 from Pictogrammers. The kit
 | Toolbar buttons | `MetalButton` with `B_PLAIN_BUTTON` is a glyph cut into the bar with no plate, which glows while pressed. `SetGlyphText("3")` writes a short count inside the glyph (the tab count on `B_GLYPH_PAGES`); `SetHighlighted(true)` keeps the glow and tints the glyph for a mode that is on. |
 | Progress | `MetalBar::SetProgress(fraction)` draws a blue loading line along the bar's edge towards the content; below 0 (or 1) hides it. |
 | Titles | `TitleView(name, title)` is a page title engraved into a bar, between its buttons. |
+| Split view | `SplitView(name, master, detail)` shows both columns on a tablet. On a phone, `ShowDetail(true)` opens the detail and `ShowDetail(false)` brings back the list. `SetDetail(view)` replaces the page and keeps the master attached. An omitted or null detail shows the application's icon. |
 | Tables | `TableView` (a `BListView` for `Scroll()`) holds `TableRow`s: a bitmap (copied) or glyph picture, a bold title, an optional detail line and a `B_ROW_CHEVRON`, `B_ROW_CHECK` or `B_ROW_SWITCH` accessory (an ON/OFF switch drawn from `SetSwitch(on)`; a tap sends the row's message and the owner flips the setting). `SetDestructive(true)` centres a red title, for rows such as Clear History. A tap highlights the row blue and sends its message with `"index"` to the table's target (or the window). `SetHeader(true)` makes a section heading. `SetEditing(true)` gives each row with a delete message a red minus; tapping it shows a red **Delete** button that sends that message. `SetEmptyText` is shown while the table is empty. |
 | Card grid | `CardGrid(name, open, close)` lays out cards of open pages: a strip with an icon, a title and ✕ over a picture of the page (both bitmaps copied), two columns on a phone and more on wider screens. A tap opens a card, ✕ closes it, and a finger swiping a card sideways (touch scrolling) slides it off to close it. Messages carry `"id"` and `"index"`. `SetSelected(id)` rings the page on show, `SetAspect(height / width)` matches the pictures, `SetEmptyText(text, glyph)` explains an empty grid (first line as the heading). Without a scroll bar the grid scrolls itself. |
 | Tab row | `TabBar(name, select, close)` is the iPad's row of tabs under a bar: the tab on show is lit with ✕, the others sit back; tabs share the width down to a touch-sized minimum, then the row scrolls sideways. `AddTab(id, title, icon)`, then `SetSelected(id)`. |
@@ -140,13 +141,13 @@ Without a shell, and with a shell or touch filter from before version 4, nothing
 | Popover, menu button | `Popover(owner, content)` with `OpenFrom(view)`, an arrow to the view, `SetContentSize`, `SetDismissMessage`; a tap outside dismisses it (it is a floating window, so the tap also reaches the owner). An anchor scrolled out of the window puts it in the middle. `MenuButton` opens an action sheet of choices and can show the chosen one. |
 | Forms | `FormView`: sections of rounded cards (`AddSection(title, footer)`) with `AddSwitch`, `AddSlider`, `AddChoice` (a menu button), `AddTextField`, `AddValue` (a chevron row), `AddButton` (blue, or red for destructive) and `AddNote`, the iPhone's Settings look; `SetTarget` points every control at one handler. `TouchPresentation` is a functor for `PrepareWindow`. |
 | Share and pictures | `ShareSheet(owner)`: `SetText`, `SetURL`, `AddFile`, then Copy, Mail (mailto:), Open in (up to four programs for the file's type), Show in Files and the application's own activities; the target gets `B_MOBILE_SHARED`. `ImagePicker(target, message, multiple)` opens the file panel on Pictures, showing only pictures (link `tracker`). |
-| Gestures | `view->AddFilter(new GestureFilter(B_GESTURE_TAP \| B_GESTURE_PAN, target))`: tap, double tap, long press (the shell's secondary click counts), pan and swipe from the touch filter's scrolling (`be:wheel_phase`, momentum and lift fields), pinch and rotate where the touch screen reports two fingers (`'mVtc'`, not sent by any driver yet). Messages `B_MOBILE_GESTURE` with `"gesture"`, `"state"`, `"where"` and the gesture's values. |
+| Gestures | `view->AddFilter(new GestureFilter(B_GESTURE_TAP \| B_GESTURE_PAN, target))`: tap, double tap, long press, pan and swipe from the touch filter's scrolling (`be:wheel_phase`, momentum and lift fields), pinch and rotate where the touch screen reports two fingers (`B_MOBILE_TOUCHES`). Messages `B_MOBILE_GESTURE` with `"gesture"`, `"state"`, `"where"` and the gesture's values. Use `AddGesture(view, flags, message, target)` to receive a copy of a custom message. In a window using `PrepareWindow`, a long-press recognizer receives the hold before the shell selects text. The long-press message carries the original row, card, tile or tab index in `"index"`, or -1 when no item was hit. |
 | Device | `WindowIdiom`, `IsPhone`, `IsPortrait`, `CurrentOrientation` (from the screen's shape) and `B_MOBILE_ORIENTATION_CHANGED`; `SetSupportedOrientations` is told to the shell but not acted on yet. |
 | Status bar | `SetStatusBarStyle(window, B_STATUS_BAR_DEFAULT / LIGHT / DARK)` while the window is in front; `SetFullScreen(window, true)` hides the status bar; a tap in the middle of the status bar scrolls the front window's `ScrollView` (with `SetScrollsToTop(true)`) to its top. `SetApplicationBadge(count or word)` draws a red badge on the application's icon on the home screen. |
-| Accessibility | Switches, sliders, steppers, progress views, spinners, page controls, `MetalButton`s and table rows describe themselves (role, value, actions) to the accessibility server, so the screen reader and the agent UI tools can read and press them. `BAccessible::Announce` speaks a line. |
-| Localization | The kit's own words (Cancel, Back, Delete, ON and OFF, Copy...) are in libbe's catalog (`src/kits/interface/MobileKitStrings.cpp`). |
+| Accessibility | Segments, tabs, cards, their close buttons, action-sheet choices and table row editing buttons appear individually in the accessibility tree. The playback scrubber and sliders expose their range and increment/decrement actions. Glyph-only buttons have localized names. Use `MetalButton::SetAccessibleName()` for a more specific action. `BAccessible::Announce` speaks a line. |
+| Localization | The kit's own words (Cancel, Back, Delete, ON and OFF, Copy...) are in libbe's catalog (`src/kits/interface/MobileKitStrings.cpp`). Table rows, their editing actions and section index, segments, browser cards and tabs, and sheet activities follow the language’s reading direction. Applications can override the sheet’s Cancel caption with `ActionSheet::SetCancelLabel()`. |
 
-`tools/mobile-kit/check-vendored.sh` lists the copies of `MobileKit.h` that applications carry and their versions, and checks that every word of the kit is in the catalog list. Not done yet: a multi-touch screen driver that sends two-finger points, turning the screen by 90°, the notification list in the shell's drawer, selection handles and the loupe, keyboard languages, accents and dictation, and moving the preferences panels to `FormView` (the open sub-issues of #297 say what each needs).
+`tools/mobile-kit/check-vendored.sh` lists the copies of `MobileKit.h` that applications carry and their versions, and checks that every word of the kit is in the catalog list. Not done yet: turning the screen by 90°, keyboard languages, accents and dictation, and moving the preferences panels to `FormView` (the open sub-issues of #297 say what each needs).
 
 In gesture navigation, the shell sends B_MOBILE_NAVIGATE_BACK to the front window. A window prepared with PrepareWindow() invokes its visible Back button and returns whether it handled Back. At the root the shell minimizes the window and keeps its task card. Applications built with an older kit receive Escape.
 
@@ -159,3 +160,28 @@ The rows work the panel's desktop controls (or its settings code), so saving, Ap
 ## Try both presentations
 
 Open a document on the desktop, note its frame, then start MobileShell or fold a convertible configured for air/OS Mobile. Select the running window from the switcher. Go home, launch a second supporting application and open the on-screen keyboard in a text field. Quit MobileShell or unfold the convertible. Both apps should show their desktop controls with their document or playback state intact. A desktop-only application should be absent from the launcher and have a labeled, closeable card in the task switcher.
+
+
+A long press in a native text view selects a word. Drag either handle to
+adjust the selection. In editable text, hold and move the finger to place
+the caret under a 2× loupe. The shell checks the focused field before
+offering Cut, Copy, Paste and Select all. An application can call
+`ShowEditMenu(view, selectionRect, menu)` for a picture, a row or another
+selection. The rectangle uses view coordinates. Enabled menu items send
+their messages to the view, and the caller keeps ownership of the menu.
+
+
+HID touchscreens report each complete contact frame with stable IDs.
+Call `SetDirectTouch(view, true, true)` on an attached view to receive
+`B_MOBILE_TOUCHES`. Parallel arrays carry `id`, `where` (screen coordinates),
+`point` (view coordinates) and `contact phase` (began, changed or ended,
+using the wheel phase constants). The first finger chooses the receiving
+view for the sequence. A gesture filter recognizes pinch and rotation from
+the same two IDs until either lifts. Under the shell, tapping with two
+stationary fingers produces a secondary click.
+
+Use `ScrollView::SetZoomLimits(min, max)` to enable pinch zoom. The default
+zoom hook scales the content view's drawing. A subclass that lays out its
+own document can override `Zoomed(scale, center)` and update its preferred
+size. The scroll view keeps the content point under the moving midpoint.
+MobilePlayground's Both ways page demonstrates this on its labeled grid.

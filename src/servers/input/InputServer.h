@@ -203,6 +203,7 @@ class InputServer : public BApplication {
 		static status_t _EventLooper(void *arg);
 
 		void _UpdateMouseAndKeys(EventList& events);
+		BPoint _AbsolutePosition(float x, float y, bool displayDigitizer) const;
 		bool _SanitizeEvents(EventList& events);
 		bool _MethodizeEvents(EventList& events);
 		bool _FilterEvents(EventList& events);

@@ -72,6 +72,9 @@ enum {
 		// screen, or the pen of one): its positions are places on that
 		// display, not on the whole desktop
 
+	MS_READ_TOUCHSCREEN,
+		// NULL buffer queries support. Otherwise reads one complete contact frame.
+
 	IIC_WRITE = B_DEVICE_OP_CODES_END + 200, 
 	RESTART_SYSTEM,
 	SHUTDOWN_SYSTEM
@@ -126,6 +129,20 @@ typedef struct {
 	float		tilt_x;
 	float		tilt_y;
 } tablet_movement;
+
+enum { kMaxTouchscreenContacts = 16 };
+
+struct touchscreen_contact {
+	uint32 id;
+	float x;
+	float y;
+};
+
+struct touchscreen_movement {
+	tablet_movement pointer;
+	uint32 count;
+	touchscreen_contact contacts[kMaxTouchscreenContacts];
+};
 
 
 // TODO: The following constants are not in use by drivers yet
