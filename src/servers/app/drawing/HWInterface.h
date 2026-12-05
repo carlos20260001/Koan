@@ -463,6 +463,7 @@ protected:
 			BReference<ServerBitmap>
 								fDragBitmap;
 			BPoint				fDragBitmapOffset;
+			float				fDragBitmapScale;
 			ServerCursorReference
 								fCursorAndDragBitmap;
 			bool				fCursorVisible;
