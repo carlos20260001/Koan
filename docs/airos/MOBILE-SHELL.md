@@ -7,19 +7,16 @@ buttons along the bottom to go home, switch and close, and a keyboard on the
 screen. It is one program, `MobileShell`, that takes the desktop over while
 it runs and gives it back, as it was, when it quits.
 
-It is experimental: off by default, and only offered on machines that know
-when they are a tablet ([TABLET-MODE.md](TABLET-MODE.md)).
+Automatic switching is experimental and off by default. It uses the tablet sensor ([TABLET-MODE.md](TABLET-MODE.md)).
 
 ## Started by
 
 `tablet_server` ([TABLET-MODE.md](TABLET-MODE.md)) starts `MobileShell`
 when a 2-in-1 laptop is folded into a stand, a tent or a tablet and the
-Screen preferences say **In tablet mode: air/OS Mobile (experimental)**, and
+Mobile preferences select **Open air/OS Mobile (experimental)**, and
 asks it to quit when the machine is a laptop again. A shell that quits while
 it is wanted is started again (three times per folding); after any exit,
-`MobileShell --restore` puts back what a shell that died had changed. Where
-there is no hinge sensor the setting is not shown and nothing starts the
-shell.
+`MobileShell --restore` puts back what a shell that died had changed. Automatic startup needs a tablet sensor. The Mobile preferences can also configure a manually started shell.
 
 By hand, for testing on any machine:
 
@@ -36,19 +33,51 @@ does not list itself among the running applications.
 
 | Part | Source | What it does |
 |---|---|---|
-| Status bar | `Panels.cpp` | Clock, network and battery. Tap it or pull it down for the action drawer. |
-| Navigation panel | `Panels.cpp` | Task switcher, home and close buttons; the keyboard's button on the right. Swiping up from it opens the task switcher. |
-| Home screen | `HomeScreen.cpp` | Clock, favourite applications and a dock over the desktop's own picture. Swipe up (or tap the chevron) for the drawer with every application and preferences panel; flick to scroll it, pull down to close it. |
-| Action drawer | `ActionDrawer.cpp` | Date and time, and quick settings: Network, Keyboard, Screenshot, Settings (the preferences panels). |
-| Task switcher | `TaskSwitcher.cpp` | A card for every open window, with a picture of it: tap to switch, ✕ to close. |
-| Windows | `WindowTracker.cpp` | Every application window loses its border and fills the screen between the panels (above the keyboard while it is up). Windows that cannot be that size keep theirs, centred, with a line around them. |
-| Edit menu | `EditMenu.cpp` | Cut, Copy, Paste, Select all and … over a selection a long press made (see below). The buttons type the shortcuts (Alt-X, -C, -V, -A) through the keyboard add-on, so they work in any application; … clicks the secondary button where the finger was held, for the application's own menu. A finger coming down elsewhere puts it away. |
-| Keyboard | `Keyboard.cpp`, `EmojiPanel.cpp`, `SwipeDecoder.cpp` | Comes up when a text field gets the focus and goes when it loses it. The globe key opens a menu of layouts: English; Terminal, with a row of Esc, Tab, Ctrl, Alt, Home, End and arrows; Corners, with symbols in the corners of the letter keys, typed by flicking a key towards one. Emoji in place of the letters. Swiping across the letters types a word. |
+| Status bar | `Panels.cpp` | Clock, Wi-Fi strength, battery percentage and charging bolt, and a spinner while an application reports network activity. Pull it down, or tap either end, for the action drawer; a tap in the middle scrolls the front window's page to its top. Light or dark as the front window asks; hidden while that window is full screen. |
+| Navigation panel | `Panels.cpp` | Task switcher, home and close buttons; the keyboard's button on the right. Swiping up from the button panel opens the task switcher. Gesture navigation is available in Mobile preferences. |
+| Home screen | `HomeScreen.cpp` | Clock, favourite applications and a dock over the chosen picture or the workspace background, with a **Preferences** folder in the grid. An application's badge (a count or a word) is a red oval on its icon's corner. Swipe up (or tap the chevron) for the drawer with the applications declaring Mobile Kit support and the same folder among them by name; flick to scroll it, pull down to close it. |
+| Preferences folder | `HomeScreen.cpp` | The preferences panels declaring Mobile Kit support, in one place. Mobile preferences also has a shortcut in the default dock. Its tile shows the first nine panels' icons in small. Tapping it opens the folder over the dimmed screen, after iOS: a rounded panel with the name and a grid of the panels (up to six columns, fewer on a phone), scrolled with a finger when they do not fit. A tap outside it, its ✕ or the Home button closes it. |
+| Action drawer | `ActionDrawer.cpp` | Date and time, and quick settings: Network, Keyboard, Screenshot, Settings (opens the Preferences folder). |
+| Task switcher | `TaskSwitcher.cpp` | A card for every open window, with a picture of it: tap to switch, ✕ to close. Desktop-only windows have a labeled card and can be closed. Swipe horizontally for more cards. |
+| Windows | `WindowTracker.cpp` | Each supported application window loses its border and fills the screen between the panels (above the keyboard while it is up). Windows that cannot be that size keep theirs, centred, with a line around them. |
+| Edit menu | `EditMenu.cpp` | Cut, Copy, Paste, Select all, the application's own items for the field and … over a selection a long press made (see below). The buttons type the shortcuts (Alt-X, -C, -V, -A) through the keyboard add-on, so they work in any application; … clicks the secondary button where the finger was held, for the application's own menu. A finger coming down elsewhere puts it away. |
+| Keyboard | `Keyboard.cpp`, `EmojiPanel.cpp`, `SwipeDecoder.cpp` | Comes up when a text field gets the focus and goes when it loses it. The globe key opens a menu of layouts: English; Terminal, with a row of Esc, Tab, Ctrl, Alt, Home, End and arrows; Corners, with symbols in the corners of the letter keys, typed by flicking a key towards one. Emoji in place of the letters. Swiping across the letters types a word. The field in front chooses the keys (see below). |
+
+### Using the launcher
+
+Open **Mobile** in the dock to choose what happens when tablet mode starts, change the wallpaper or switch from buttons to gestures. In gesture mode, swipe up from the bottom bar to go Home. Hold after swiping up for open applications, or swipe sideways along the bar to switch applications. Swipe inward from a side edge to go back. The keyboard toggle stays at the end of the bar.
+
+Hold an icon and release to organize it. Drag a held shortcut to the side of another tile to reorder it, or onto its center to group the two apps. Drop it onto a folder to add it. The menu also moves shortcuts between Home, folders and the dock, removes shortcuts, and renames folders. Swipe horizontally between home pages when the grid fills up. The shell stores the arrangement in the user's Mobile_layout settings file.
+
+The keyboard offers completions while typing English words. Tap a suggestion to finish the word, double-tap Shift for caps lock, hold Backspace to repeat, or slide a finger along Space to move the cursor. Secure Mobile Kit fields suppress predictions.
 
 Sizes follow the system's font size, so the shell scales with the rest of
 the system (`Theme.h`), and the layout follows the screen: more columns and
 the date beside the time on a wide screen, the phone-like arrangement on a
-tall one. It lays itself out again when the screen changes.
+tall one. It lays itself out again when the screen changes (a tablet
+turned): the panels, home screen and keyboard take the new size, the
+applications' windows are fitted again, and an open drawer, task switcher or
+edit menu is put away, as it shows the screen as it was.
+
+## What applications ask of the shell (Mobile Kit 5)
+
+The shell asks the window in front, and the window answers from what the
+application set with the Mobile Kit (`docs/airos/MOBILE-KIT.md`):
+
+- **Keyboard traits.** When a text field gets the focus the keyboard asks
+  the window (`'mVkq'`, 50 ms to send, 150 ms for the reply) for the field's
+  traits: a number, decimal or phone pad in place of the letters; @ (email)
+  or / (web address) beside the space bar; the return key's word (Go,
+  Search, Send, Done, Next, Join) on an accent-coloured key; shift on for the
+  first letter, each word or every letter, and again after the end of a
+  sentence; buttons such as Previous, Next and Done in the strip above the
+  keys while no word is suggested. A tap on one sends `'mVki'` back to the
+  field. Windows that do not answer get the plain keyboard. The keyboard
+  tells the window in front its frame (`B_MOBILE_KEYBOARD_CHANGED`).
+- **Edit menu items** come the same way, with the edit menu.
+- **Status bar style, full screen** (`'mVsb'`), **network activity**
+  (`'mVna'`, counted per application, so one that quits stops its spinner)
+  and the **badge** (`'mVbd'`, only for the sender's own signature, kept until the shell restarts) are messages to the shell.
 
 ## Taking the desktop over, and giving it back
 
@@ -61,15 +90,18 @@ When it starts it
 
 - hides the Deskbar's windows and Tracker's desktop window, and shows its own
   home screen in the desktop's place;
-- takes every normal window of every application that is not a background
-  program: borderless, and sized to the work area.
+- switches supporting applications to their touch layouts and fits their windows to the work area, including dialogs that were prepared for it (`PrepareWindow`) before the shell started;
+- minimizes desktop-only applications and keeps their cards in the switcher.
+
+The capability declaration, window callback and touch controls are described in [Mobile Kit](MOBILE-KIT.md).
 
 Before it changes a window it notes what the window looked like (its look, its
 frame, whether it was minimized). The notes are kept in memory and in
 `/tmp/mobile_shell_state` (`SavedState.cpp`), written whenever they change.
 
 When it is asked to quit (`B_QUIT_REQUESTED`, or `SIGTERM`) it puts every
-window back: look and frame as noted, the windows it minimized for the home
+window back: look and frame as noted (moved onto the screen, and made
+smaller where the application lets it, if the screen changed meanwhile), the windows it minimized for the home
 screen up again in their order, windows that were minimized before still
 minimized; then the Deskbar and the desktop reappear, and the notes are
 deleted.
@@ -114,6 +146,15 @@ Both are in every image and do nothing until a running shell asks
     word by word. When it lifts, the shell shows the edit menu over the
     selection. Over Tracker's windows, whose contents are icons, a long
     press is the secondary click (context menus) instead.
+  - Where an application asked for direct touch (Mobile Kit's
+    `SetDirectTouch()`, a drawing canvas), a finger is a mouse: the press
+    goes out at once, the moves and the release as they come, with no
+    scrolling, axis lock, selection or edit menu. The application sends the
+    shell `'mVdt'` with its window's messenger, the view's rectangle on the
+    screen and the flag, again whenever the rectangle changes; the shell
+    passes the rectangles of the window in front (up to eight, clipped to it
+    and to the work area) to the filter as `kMobileDirectAreas`. A shell or
+    filter from before this ignores the message, and the finger scrolls.
 
 One fix this needed is in the system rather than in the shell: the tablet
 device add-on now sends the pointer's move before a press that lands
@@ -161,11 +202,11 @@ where the previous touch had ended.
   draws them ([COLOR-EMOJI.md](COLOR-EMOJI.md)).
 - No dictation: the microphone key is waiting for the Neural Kit's speech
   recognition ([NEURAL-KIT.md](NEURAL-KIT.md)).
-- The favourites and the dock are fixed lists of what is installed, and the
-  task switcher shows the first six windows (four on a tall screen).
 - No list of notifications in the action drawer.
 - Only applications from the applications and preferences directories are
-  listed (`AppList.cpp` is where another kind of application would be added).
+  listed, including the non-packaged `apps` and `preferences` folders of
+  `/boot/system/non-packaged` and `~/config/non-packaged` (a panel copied to
+  a `preferences` folder there goes in the Preferences folder).
 
 ## Testing
 
