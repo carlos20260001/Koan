@@ -1355,6 +1355,51 @@ Koan layer in Rust, written to yserver's coding rules. Design:
       `exc_page_fault` recursion, tainted by the out-of-tree module) 56 s in,
       the second boot did not: not investigated
 
+### M15 - launch_daemon as init, beside systemd (user, 2026-12-06)
+air/OS's launch_daemon boots the system without systemd from its own GRUB
+entry ("Vitruvian (launch_daemon)", raw image, live ISO and `15_vos`); the
+default entry keeps systemd and janus. Design:
+`launch_init` (`src/servers/launch/linux/launch_init.c`, libc only) is PID 1
+and does what Haiku's kernel does before its first team: API file systems,
+fstab, swap, hostname, `modules-load.d` (Nexus), udev coldplug, the D-Bus
+system bus; then it starts the launch_daemon with `VOS_LAUNCH_INIT=1`,
+reaps orphans, restarts it (shell after 5 failures a minute) and powers off
+or reboots on BusyBox init's signals. It cannot be the launch_daemon: every
+libroot2 program exits in a constructor until `/dev/nexus` exists. The
+launch_daemon reads `data/launch/linux/system` (NetworkManager, udisks,
+polkit, a getty on tty2) and starts the autologin session (janus's rule:
+`/etc/vos/autologin`, else `vos-live`) from `data/launch/linux/user`
+(registrar, app_server, desktop target); the session gets XDG_RUNTIME_DIR,
+a session bus and a master DRM descriptor in `JANUS_DRM_FD`.
+- [x] air/OS's newer launch_daemon commits cherry-picked (`5368071aff`,
+      `cecc15ce6f`, launch part of `d744c6824f`, `f60adf48ee`)
+- [x] libbe: BApplication exempts the launch_daemon signature from
+      registering again; a BServer reads the port its launch job owns
+      (Haiku's `_GetPort`) only under `VOS_LAUNCH_INIT` — without it the
+      registrar listened on one port while clients wrote to another
+- [x] registrar's shutdown handover targets the preferred handler (a
+      BLooper drops untargeted messages; janus reads the port raw);
+      launch_daemon passes it to `_kern_shutdown()`, which signals PID 1
+      when `/run/systemd/system` is missing
+- [x] QEMU (KVM, virtio-vga, `generated.amd64` live ISO of 2026-12-06 with
+      the new binaries layered as `/live/zz-launch.squashfs`, direct kernel
+      boot with `init=/system/servers/launch_init`): Nexus loaded, desktop
+      with Deskbar and Tracker as `vos-live`, input_server started by
+      app_server, the tablet drives the Deskbar menu; Restart reboots
+      (`launch_init: reboot`) and boots again; Shut down powers off
+      (`reboot: Power down`). Same image with the default command line
+      (systemd): first-boot prompt, desktop, Shut down powers off
+- [ ] Not done: the GRUB entries themselves were not booted (the test used
+      `-kernel`; `sh -n`/`bash -n` and a host run of `15_vos` only); no
+      raw/installed image, no real hardware. No logind, so no seat: no VT
+      switching or DRM master handover, no polkit session, no greeter or
+      first-boot prompt (the session starts straight away, without the
+      first-login desktop links); `fsck` of root is left to the initramfs
+- [ ] Open: BRoster appends a signature-less program's path to its
+      arguments (Linux daemons are started through `sh -c "exec ..."`);
+      exec of a script as the program fails with `ETXTBSY` from
+      `load_image` (seen with an overlay-layered script)
+
 ### Not started (later milestones)
 - Kits (`libbe`) and `input_server` on CMake, needed before M5 can link
 - app_server on DRM, registrar, the rest of the VitruvianOS userland
@@ -1419,3 +1464,4 @@ Koan layer in Rust, written to yserver's coding rules. Design:
 | 2026-12-02 | (this commit) | M14: janus_session gives session programs `WAYLAND_DISPLAY=wayland-0` when built with `VOS_WITH_SMITHAY_KOAN`; in QEMU a GTK program launched from the session with both `DISPLAY` and `WAYLAND_DISPLAY` uses app_server's Wayland server |
 | 2026-12-02 | (this commit) | M14: Wayland clients registered with the roster as X clients are (completed pre-registration, desktop entry, Quit); `DesktopEntry::FindForClient()` in libbe shared with x_host; checked in QEMU from Deskbar's menu, the graphical Terminal and a shell |
 | 2026-12-03 | `ca570dd83b`..`021da2a024` | i18n and scale for Linux programs: keyboard layout follows the keymap live on Wayland (smithay-koan `set_xkb_config`) and X (host protocol 2, `HOST_KEYBOARD_LAYOUT`, fork `feat/native-host` `23fd7469`); X screen scale live (X pixels = native × device scale, XSETTINGS + `Xft.dpi`, GTK window scale pinned at the first value); LANG/LC_*/LANGUAGE from the Locale preferences for BRoster launches, the session and each new Terminal shell; KMS mode-set deadlock with timed blanks fixed; never-shown windows get `B_SCREEN_CHANGED`. QEMU: X and Wayland Mousepad switched es→al and es→us without restart; X Mousepad from Terminal in Spanish, then German from a new tab after the change; X Mousepad 640×480 → 960×720 (144 dpi) → 1280×960 (192 dpi) → 640×480 across 150/200/100% |
+| 2026-12-07 | (this commit) | M15: launch_daemon as init beside systemd — `launch_init` PID 1, Linux launch files, autologin session, shutdown/reboot through PID 1, GRUB "launch_daemon" entries; QEMU: desktop, Restart and Shut down; systemd boot unchanged |

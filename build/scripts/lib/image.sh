@@ -240,7 +240,7 @@ ln -sfn boot/initrd.img-\$_kver /initrd.img
 
 mkdir -p /etc/default
 # update-grub's generated entries need rw root, or the installed system hangs at boot.
-# Safe Mode/Debug come from the vos package's /etc/grub.d/15_vos.
+# Safe Mode/Debug/launch_daemon come from the vos package's /etc/grub.d/15_vos.
 if [ ! -f /usr/share/vos/grub/grub ]; then
     echo missing packaged /usr/share/vos/grub/grub >&2
     exit 1
@@ -346,6 +346,10 @@ menuentry "Vitruvian (Safe Mode)" {
 }
 menuentry "Vitruvian (Recovery)" {
     linux (\$root)/vmlinuz root=UUID=$_root_uuid rw console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200 ignore_loglevel vitruvian.recovery systemd.unit=rescue.target
+    initrd (\$root)/initrd.img
+}
+menuentry "Vitruvian (launch_daemon)" {
+    linux (\$root)/vmlinuz root=UUID=$_root_uuid rw init=/system/servers/launch_init console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200
     initrd (\$root)/initrd.img
 }
 $_debug_menuentry
@@ -608,6 +612,10 @@ menuentry "Vitruvian Live (Safe Mode)" {
 }
 menuentry "Vitruvian Live (Recovery)" {
     linux /vmlinuz boot=live noeject console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200 ignore_loglevel vitruvian.recovery systemd.unit=rescue.target
+    initrd /initrd
+}
+menuentry "Vitruvian Live (launch_daemon)" {
+    linux /vmlinuz boot=live noeject init=/system/servers/launch_init console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200
     initrd /initrd
 }
 EOF
