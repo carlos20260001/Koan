@@ -1,0 +1,39 @@
+# Linux system jobs for the launch_daemon, installed as
+# /system/data/launch/system. Only read when the system was booted with
+# launch_init as PID 1 (GRUB's "launch_daemon" entry); a systemd boot does
+# not run the launch_daemon at all, janus answers its port there.
+#
+# launch_init has already mounted the API file systems, loaded the kernel
+# modules (Nexus), run udev and started the D-Bus system bus. The
+# registrar, app_server and the rest belong to the login session
+# (/system/data/user_launch/user): the system launch_daemon starts it for
+# the autologin user once these jobs are launched.
+#
+# Programs without an application signature get their own path appended to
+# their arguments by BRoster, so Linux daemons are started through
+# "sh -c 'exec ...'", where that path lands in $0.
+
+service org.freedesktop.NetworkManager {
+	launch /bin/sh -c "exec /usr/sbin/NetworkManager --no-daemon"
+	legacy
+	no_safemode
+	if file_exists /usr/sbin/NetworkManager
+}
+
+service org.freedesktop.UDisks2 {
+	launch /bin/sh -c "exec /usr/libexec/udisks2/udisksd"
+	legacy
+	no_safemode
+	if file_exists /usr/libexec/udisks2/udisksd
+}
+
+service org.freedesktop.PolicyKit1 {
+	launch /bin/sh -c "exec /usr/lib/polkit-1/polkitd --no-debug"
+	legacy
+	if file_exists /usr/lib/polkit-1/polkitd
+}
+
+service getty-tty2 {
+	launch /bin/sh -c "exec /sbin/agetty tty2 linux"
+	if file_exists /sbin/agetty
+}

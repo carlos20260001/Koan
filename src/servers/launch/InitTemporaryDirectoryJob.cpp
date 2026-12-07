@@ -30,6 +30,11 @@ InitTemporaryDirectoryJob::Execute()
 	if (status == B_OK)
 		status = CreateAndEmpty(path.Path());
 
+#ifdef __VOS__
+	// Linux: /tmp is shared by every user, so it keeps its sticky bit.
+	chmod(path.Path(), 01777);
+#else
 	chmod(path.Path(), 0777);
+#endif
 	return status;
 }

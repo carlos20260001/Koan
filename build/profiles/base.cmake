@@ -14,6 +14,10 @@ set(SYSTEM_SERVERS
 	notifications_bridge
 	# Only with VOS_WITH_YSERVER (src/servers/x_host).
 	x_host
+	# The launch_daemon boot (GRUB entry "launch_daemon", not the
+	# default); a systemd boot does not run them.
+	launch_init
+	launch_daemon
 )
 VosKeepTargets(SYSTEM_SERVERS)
 ImageInclude("/system/servers" ${SYSTEM_SERVERS})

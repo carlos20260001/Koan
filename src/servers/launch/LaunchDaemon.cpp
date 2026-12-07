@@ -10,10 +10,15 @@
 #include <set>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <grp.h>
+#include <pwd.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <Directory.h>
@@ -30,6 +35,7 @@
 #include <LaunchRosterPrivate.h>
 #include <locks.h>
 #include <MessengerPrivate.h>
+#include <RegistrarDefs.h>
 #include <RosterPrivate.h>
 #include <syscalls.h>
 #include <system_info.h>
@@ -226,6 +232,9 @@ private:
 									BMessage* message);
 
 			status_t			_StartSession(const char* login);
+#ifdef __VOS__
+			void				_StartAutologinSession();
+#endif
 
 			void				_RetrieveKernelOptions();
 			void				_SetupEnvironment();
@@ -553,6 +562,10 @@ LaunchDaemon::ReadyToRun()
 
 	if (fUserMode)
 		be_roster->StartWatching(this, B_REQUEST_LAUNCHED);
+#ifdef __VOS__
+	else if (getenv("VOS_LAUNCH_INIT") != NULL)
+		_StartAutologinSession();
+#endif
 }
 
 
@@ -712,6 +725,26 @@ LaunchDaemon::MessageReceived(BMessage* message)
 			}
 			break;
 		}
+
+#ifdef __VOS__
+		case B_REG_SHUTDOWN_FINISHED:
+		{
+			// The registrar's shutdown process ends here (janus takes it
+			// when systemd runs). _kern_shutdown() asks PID 1, launch_init,
+			// to stop everything and power off or reboot.
+			if (fUserMode)
+				break;
+			bool reboot = message->GetBool("reboot", false);
+			debug_printf("launch_daemon: %s requested\n",
+				reboot ? "reboot" : "power off");
+			status_t status = _kern_shutdown(reboot);
+			if (status != B_OK) {
+				debug_printf("launch_daemon: _kern_shutdown: %s\n",
+					strerror(status));
+			}
+			break;
+		}
+#endif
 
 		default:
 			BServer::MessageReceived(message);
@@ -2038,6 +2071,40 @@ LaunchDaemon::_StartSession(const char* login)
 }
 
 
+#ifdef __VOS__
+/*!	Linux boot through launch_init: Haiku's autologin job, done here. The
+	login is the one janus would pick: /etc/vos/autologin, else
+	VOS_DEFAULT_USER, else the live persona.
+*/
+void
+LaunchDaemon::_StartAutologinSession()
+{
+	char login[64] = "";
+	FILE* file = fopen("/etc/vos/autologin", "r");
+	if (file != NULL) {
+		if (fgets(login, sizeof(login), file) == NULL)
+			login[0] = '\0';
+		fclose(file);
+	}
+	login[strcspn(login, " \t\r\n")] = '\0';
+	if (login[0] == '\0' || getpwnam(login) == NULL) {
+		const char* name = getenv("VOS_DEFAULT_USER");
+		strlcpy(login, name != NULL && name[0] != '\0' ? name : "vos-live",
+			sizeof(login));
+	}
+
+	if (getpwnam(login) == NULL) {
+		debug_printf("launch_daemon: no user \"%s\" to log in\n", login);
+		return;
+	}
+
+	status_t status = _StartSession(login);
+	debug_printf("launch_daemon: session for %s: %s\n", login,
+		strerror(status));
+}
+#endif	// __VOS__
+
+
 void
 LaunchDaemon::_RetrieveKernelOptions()
 {
@@ -2110,6 +2177,146 @@ open_stdio(int targetFD, int openMode)
 #endif	// TEST_MODE
 
 
+#ifdef __VOS__
+static bool
+kernel_cmdline_has(const char* option)
+{
+	char cmdline[4096];
+	int fd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	ssize_t bytes = read(fd, cmdline, sizeof(cmdline) - 1);
+	close(fd);
+	if (bytes <= 0)
+		return false;
+	cmdline[bytes] = '\0';
+
+	char* save = NULL;
+	for (char* token = strtok_r(cmdline, " \n", &save); token != NULL;
+			token = strtok_r(NULL, " \n", &save)) {
+		if (strcmp(token, option) == 0)
+			return true;
+	}
+	return false;
+}
+
+
+/*!	Linux, boot through launch_init: what janus_session does for a login
+	under systemd, minus logind. Runs as root, before the session drops to
+	the user. The user needs the video, input, render and nexus groups
+	(the live persona and users made by the installer have them).
+*/
+static bool
+drm_card_is_firmware(int index)
+{
+	char path[128];
+	char target[256];
+	snprintf(path, sizeof(path), "/sys/class/drm/card%d/device/driver", index);
+	ssize_t length = readlink(path, target, sizeof(target) - 1);
+	if (length <= 0)
+		return false;
+	target[length] = '\0';
+	const char* driver = strrchr(target, '/');
+	driver = driver != NULL ? driver + 1 : target;
+	return strcmp(driver, "simple-framebuffer") == 0
+		|| strcmp(driver, "simpledrm") == 0 || strcmp(driver, "efidrm") == 0
+		|| strcmp(driver, "vesadrm") == 0 || strcmp(driver, "ofdrm") == 0;
+}
+
+
+static void
+prepare_linux_session(const struct passwd* passwd)
+{
+	// The session's runtime directory, as pam_systemd would make it.
+	char runtimeDir[64];
+	snprintf(runtimeDir, sizeof(runtimeDir), "/run/user/%u",
+		(unsigned)passwd->pw_uid);
+	mkdir("/run/user", 0755);
+	if (mkdir(runtimeDir, 0700) == 0 || errno == EEXIST) {
+		if (chown(runtimeDir, passwd->pw_uid, passwd->pw_gid) != 0) {
+			debug_printf("launch_daemon: chown %s: %s\n", runtimeDir,
+				strerror(errno));
+		}
+		setenv("XDG_RUNTIME_DIR", runtimeDir, 1);
+	}
+
+	// app_server takes an open, master DRM descriptor (JANUS_DRM_FD), as
+	// janus_session hands it one; the first opener of a card is its master.
+	// Without a GPU driver's card app_server falls back to fbdev.
+	if (!kernel_cmdline_has("nomodeset")) {
+		int fallback = -1;
+		for (int i = 0; i <= 9; i++) {
+			char path[32];
+			snprintf(path, sizeof(path), "/dev/dri/card%d", i);
+			if (access(path, F_OK) != 0)
+				continue;
+			if (drm_card_is_firmware(i)) {
+				if (fallback < 0)
+					fallback = i;
+				continue;
+			}
+			fallback = i;
+			break;
+		}
+		int fd = -1;
+		if (fallback >= 0) {
+			char path[32];
+			snprintf(path, sizeof(path), "/dev/dri/card%d", fallback);
+			// Not O_CLOEXEC: the session's app_server inherits it.
+			fd = open(path, O_RDWR);
+			debug_printf("launch_daemon: DRM %s: %s\n", path,
+				fd >= 0 ? "opened" : strerror(errno));
+		}
+		if (fd >= 0) {
+			char buffer[16];
+			snprintf(buffer, sizeof(buffer), "%d", fd);
+			setenv("JANUS_DRM_FD", buffer, 1);
+		} else
+			setenv("JANUS_FBDEV", "1", 1);
+	} else
+		setenv("JANUS_FBDEV", "1", 1);
+
+	setenv("USER", passwd->pw_name, 1);
+	setenv("LOGNAME", passwd->pw_name, 1);
+	if (passwd->pw_shell != NULL && passwd->pw_shell[0] != '\0')
+		setenv("SHELL", passwd->pw_shell, 1);
+	setenv("XDG_SESSION_TYPE", "vos", 1);
+	setenv("XDG_CURRENT_DESKTOP", "vos", 1);
+	setenv("XDG_SESSION_DESKTOP", "vos", 1);
+	setenv("XDG_DATA_DIRS", "/system/data:/usr/local/share:/usr/share", 0);
+	setenv("XDG_CONFIG_DIRS", "/system/settings:/etc/xdg", 0);
+	setenv("QT_QPA_PLATFORM", "haiku;xcb", 0);
+	setenv("GTK_USE_PORTAL", "0", 0);
+}
+
+
+/*!	The session's D-Bus bus, started as the user. */
+static void
+start_session_bus()
+{
+	const char* runtimeDir = getenv("XDG_RUNTIME_DIR");
+	if (runtimeDir == NULL || access("/usr/bin/dbus-daemon", X_OK) != 0)
+		return;
+
+	char address[128];
+	snprintf(address, sizeof(address), "--address=unix:path=%s/bus",
+		runtimeDir);
+	const char* argv[] = { "/usr/bin/dbus-daemon", "--session", "--fork",
+		address, NULL };
+	pid_t pid = -1;
+	if (posix_spawn(&pid, argv[0], NULL, NULL, (char* const*)argv, environ)
+			!= 0)
+		return;
+	int status;
+	if (waitpid(pid, &status, 0) == pid && WIFEXITED(status)
+		&& WEXITSTATUS(status) == 0) {
+		setenv("DBUS_SESSION_BUS_ADDRESS", address + strlen("--address="),
+			1);
+	}
+}
+#endif	// __VOS__
+
+
 static int
 user_main(const char* login)
 {
@@ -2126,6 +2333,12 @@ user_main(const char* login)
 	if (setsid() < 0)
 		exit(EXIT_FAILURE);
 
+#ifdef __VOS__
+	bool linuxInit = getenv("VOS_LAUNCH_INIT") != NULL;
+	if (linuxInit)
+		prepare_linux_session(passwd);
+#endif
+
 	if (initgroups(login, group) == -1)
 		exit(EXIT_FAILURE);
 	if (setgid(group) != 0)
@@ -2141,6 +2354,11 @@ user_main(const char* login)
 				passwd->pw_dir, strerror(errno));
 		}
 	}
+
+#ifdef __VOS__
+	if (linuxInit)
+		start_session_bus();
+#endif
 
 	// TODO: take over system jobs, and reserve their names? (by asking parent)
 	status_t status;
@@ -2165,10 +2383,13 @@ main(int argc, char* argv[])
 	}
 
 #ifndef TEST_MODE
-	// Make stdin/out/err available
-	open_stdio(STDIN_FILENO, O_RDONLY);
-	open_stdio(STDOUT_FILENO, O_WRONLY);
-	dup2(STDOUT_FILENO, STDERR_FILENO);
+	// Make stdin/out/err available. launch_init (Linux PID 1) already
+	// points them at its log.
+	if (getenv("VOS_LAUNCH_INIT") == NULL) {
+		open_stdio(STDIN_FILENO, O_RDONLY);
+		open_stdio(STDOUT_FILENO, O_WRONLY);
+		dup2(STDOUT_FILENO, STDERR_FILENO);
+	}
 #endif
 
 	status_t status;
