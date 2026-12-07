@@ -7,8 +7,10 @@
 # It is the init daemon of the other boot: GRUB's "launch_daemon" entry
 # runs launch_init as PID 1 (linux/launch_init.c), which prepares the
 # system without systemd and starts the launch_daemon; that one reads
-# data/launch/linux (installed by build/profiles/data.cmake) and starts the
-# login session. systemd stays the default boot.
+# data/launch/linux/system (installed by build/profiles/data.cmake) and
+# starts the system services, janus among them. janus answers the launch
+# daemon port and runs the sessions there too, so the launch_daemon keeps a
+# port of another name. systemd stays the default boot.
 Server(
 	launch_daemon
 

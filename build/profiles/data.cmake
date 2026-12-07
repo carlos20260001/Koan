@@ -18,13 +18,11 @@ set(SYSTEMD_SERVICES
   data/systemd/vos-attrs-sync.service
 )
 
-# Jobs of the launch_daemon boot (src/servers/launch/linux): system jobs and
-# the login session. Haiku's data/launch files name Haiku servers and stay
-# out.
+# System jobs of the launch_daemon boot (src/servers/launch/linux); janus
+# runs the sessions there as under systemd. Haiku's data/launch files name
+# Haiku servers and stay out.
 install(FILES data/launch/linux/system
   DESTINATION /system/data/launch COMPONENT data)
-install(FILES data/launch/linux/user
-  DESTINATION /system/data/user_launch COMPONENT data)
 
 install(FILES data/tmpfiles.d/vos.conf
   DESTINATION /usr/lib/tmpfiles.d/ COMPONENT data)

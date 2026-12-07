@@ -282,7 +282,7 @@ BApplication::BApplication(const char* signature, status_t* _error,
 BApplication::BApplication(const char* signature, const char* looperName,
 	port_id port, bool initGUI, status_t* _error)
 	:
-	BLooper(B_NORMAL_PRIORITY + 1, port < 0 ? _GetPort(signature) : port,
+	BLooper(B_NORMAL_PRIORITY + 1, port /*< 0 ? _GetPort(signature) : port*/,
 		looperName != NULL ? looperName : kDefaultLooperName)
 {
 	_InitData(signature, initGUI, _error);
@@ -583,16 +583,6 @@ DBG(OUT("BApplication::InitData() done\n"));
 port_id
 BApplication::_GetPort(const char* signature)
 {
-#ifdef __VOS__
-	// Under systemd janus answers the launch daemon port and hands out each
-	// server's own looper port, so a server keeps the one BLooper makes.
-	// The launch_daemon boot (launch_init, which sets VOS_LAUNCH_INIT for
-	// everything it starts) works as on Haiku: the launch_daemon creates a
-	// service's port before starting it, gives it to clients, and the
-	// server has to read from it.
-	if (getenv("VOS_LAUNCH_INIT") == NULL)
-		return -1;
-#endif
 	return BLaunchRoster().GetPort(signature, NULL);
 }
 
