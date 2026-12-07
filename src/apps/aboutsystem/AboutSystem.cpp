@@ -111,8 +111,8 @@ static const rgb_color kIdealBeOSRed = { 200, 0, 0, 255 };
 static const rgb_color kIdealAirOSBreeze = { 78, 141, 138, 255 };
 
 static const char* kAirOSWebsite = "https://github.com/airos-works/haiku";
-	// the air/OS logo resources are 64 units wide and this tall
-static const float kAirOSLogoHeight = 21.0f;
+	// height of the Koan wordmark (koan_logo*) for a width of 64
+static const float kLogoHeight = 64.0f * 53.789f / 192.813f;
 static const rgb_color kBlack = { 0, 0, 0, 255 };
 static const rgb_color kWhite = { 255, 255, 255, 255 };
 
@@ -442,16 +442,16 @@ LogoView::LogoView()
 {
 	SetDrawingMode(B_OP_ALPHA);
 
-	// The air/OS logo is vector data: it needs no PNG translator (arm64
-	// has none) and follows the font size.
+	// The Koan wordmark is vector data (SVG, data/artwork/koan_logo): it
+	// needs no PNG translator (arm64 has none) and follows the font size.
 	const char* name = ui_color(B_DOCUMENT_BACKGROUND_COLOR).IsLight()
-		? "airos_logo" : "airos_logo_dark";
+		? "koan_logo" : "koan_logo_dark";
 	size_t size;
 	const void* data = BApplication::AppResources()->LoadResource(
 		B_VECTOR_ICON_TYPE, name, &size);
 	if (data != NULL) {
 		float width = roundf(be_plain_font->Size() * 15);
-		float height = ceilf(width * kAirOSLogoHeight / 64);
+		float height = ceilf(width * kLogoHeight / 64);
 		fLogo = new(std::nothrow) BBitmap(BRect(0, 0, width - 1, height - 1),
 			B_RGBA32);
 		if (fLogo != NULL && (fLogo->InitCheck() != B_OK

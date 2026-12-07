@@ -148,7 +148,7 @@ TBarMenuTitle::DrawContent()
 	float widthOffset = rintf((frame.Width() - iconRect.Width()) / 2);
 	float heightOffset = rintf((frame.Height() - iconRect.Height()) / 2);
 
-	// The air/OS logo is centred; Haiku's leaf was cut off at the bottom.
+	// The logo is centred; Haiku's leaf was cut off at the bottom.
 	iconRect.OffsetBy(widthOffset, heightOffset);
 
 	// clip to menu item frame

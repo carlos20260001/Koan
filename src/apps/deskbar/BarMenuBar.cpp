@@ -139,7 +139,8 @@ TBarMenuBar::~TBarMenuBar()
 /*static*/ BBitmap*
 TBarMenuBar::_LoadLogo(bool forLightMenu)
 {
-	// The air/OS logo's wordmark is dark; use the light one on a dark menu.
+	// The Koan wordmark (SVG, data/artwork/koan_logo) is dark; use the
+	// light one on a dark menu.
 	size_t dataSize;
 	const void* data = AppResSet()->FindResource(B_VECTOR_ICON_TYPE,
 		forLightMenu ? R_LeafLogoBitmap : R_LeafLogoDarkBitmap, &dataSize);
