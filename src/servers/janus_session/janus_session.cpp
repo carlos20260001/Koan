@@ -288,6 +288,158 @@ drop_to_user(const gid_t* groups, int count)
 }
 
 
+// --- Without logind ----------------------------------------------------
+//
+// The launch_daemon boot (src/servers/launch/linux) has no systemd: no
+// pam_systemd to make /run/user/<uid>, no user manager to run the session
+// bus. They are made here; seatd stands in for logind's seat through
+// libseat.
+
+static pid_t sSessionBusPid = -1;
+
+
+static bool
+systemd_is_running()
+{
+	return access("/run/systemd/system", F_OK) == 0;
+}
+
+
+static void
+start_session_bus(const char* runtimeDir)
+{
+	char socketPath[128];
+	snprintf(socketPath, sizeof(socketPath), "%s/bus", runtimeDir);
+	if (access(socketPath, F_OK) == 0
+		|| access("/usr/bin/dbus-daemon", X_OK) != 0)
+		return;
+
+	gid_t* groups = NULL;
+	int groupCount = 0;
+	if (!resolve_user_groups(&groups, &groupCount))
+		return;
+
+	char address[160];
+	snprintf(address, sizeof(address), "--address=unix:path=%s", socketPath);
+
+	pid_t pid = fork();
+	if (pid == 0) {
+		if (!drop_to_user(groups, groupCount))
+			_exit(126);
+		setenv("XDG_RUNTIME_DIR", runtimeDir, 1);
+		execl("/usr/bin/dbus-daemon", "dbus-daemon", "--session", "--nofork",
+			"--nopidfile", address, (char*)NULL);
+		_exit(127);
+	}
+	free(groups);
+	if (pid < 0) {
+		fprintf(stderr, "janus_session: session bus: fork: %s\n",
+			strerror(errno));
+		return;
+	}
+	sSessionBusPid = pid;
+
+	// Session programs connect at once; wait for the socket.
+	for (int i = 0; i < 50 && access(socketPath, F_OK) != 0; i++)
+		usleep(20000);
+	printf("janus_session: session bus for %s at %s (pid %d)\n", sUserName,
+		socketPath, (int)pid);
+}
+
+
+/*!	logind puts each login in a scope of its own; kill_session_cgroup()
+	clears it at logout. Without logind the session makes that cgroup itself
+	and moves into it before it starts anything.
+*/
+static void
+join_own_session_cgroup()
+{
+	char path[128];
+	snprintf(path, sizeof(path), "/sys/fs/cgroup/vos-session.%d",
+		(int)getpid());
+	if (mkdir(path, 0755) != 0 && errno != EEXIST) {
+		fprintf(stderr, "janus_session: mkdir %s: %s\n", path,
+			strerror(errno));
+		return;
+	}
+
+	char procs[160];
+	snprintf(procs, sizeof(procs), "%s/cgroup.procs", path);
+	int fd = open(procs, O_WRONLY | O_CLOEXEC);
+	bool joined = false;
+	if (fd >= 0) {
+		char pid[16];
+		int length = snprintf(pid, sizeof(pid), "%d", (int)getpid());
+		joined = write(fd, pid, length) == length;
+		close(fd);
+	}
+	if (!joined) {
+		fprintf(stderr, "janus_session: cannot join %s: %s\n", path,
+			strerror(errno));
+		rmdir(path);
+	}
+}
+
+
+static void
+remove_own_session_cgroup()
+{
+	if (systemd_is_running())
+		return;
+	char path[128];
+	snprintf(path, sizeof(path), "/sys/fs/cgroup/vos-session.%d",
+		(int)getpid());
+	// janus_session itself still lives in it: back to the parent first.
+	int fd = open("/sys/fs/cgroup/cgroup.procs", O_WRONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		char pid[16];
+		int length = snprintf(pid, sizeof(pid), "%d", (int)getpid());
+		if (write(fd, pid, length) != length) {
+			// rmdir below fails and leaves an empty cgroup behind
+		}
+		close(fd);
+	}
+	rmdir(path);
+}
+
+
+static void
+setup_session_without_logind()
+{
+	if (systemd_is_running())
+		return;
+
+	join_own_session_cgroup();
+
+	char runtimeDir[64];
+	snprintf(runtimeDir, sizeof(runtimeDir), "/run/user/%u",
+		(unsigned)sUserUid);
+	mkdir("/run/user", 0755);
+	if (mkdir(runtimeDir, 0700) != 0 && errno != EEXIST) {
+		fprintf(stderr, "janus_session: mkdir %s: %s\n", runtimeDir,
+			strerror(errno));
+		return;
+	}
+	if (chown(runtimeDir, sUserUid, sUserGid) != 0) {
+		fprintf(stderr, "janus_session: chown %s: %s\n", runtimeDir,
+			strerror(errno));
+		return;
+	}
+	start_session_bus(runtimeDir);
+}
+
+
+static void
+stop_session_bus()
+{
+	if (sSessionBusPid <= 0)
+		return;
+	kill(sSessionBusPid, SIGTERM);
+	waitpid(sSessionBusPid, NULL, 0);
+	sSessionBusPid = -1;
+}
+
+
 // --- App registry / readiness -----------------------------------------
 //
 // Local mirror scoped to this login's own children; each ready app is also
@@ -2023,6 +2175,12 @@ kill_session_cgroup()
 	resolve_session_cgroup();
 	if (sSessionCgroup[0] != '/')
 		return;
+	// The root cgroup holds every process of the system, not a session.
+	if (strcmp(sSessionCgroup, "/") == 0) {
+		fprintf(stderr, "janus_session: session cgroup is the root one; "
+			"not killing its processes\n");
+		return;
+	}
 
 	char procsPath[PATH_MAX + 64];
 	if (snprintf(procsPath, sizeof(procsPath), "/sys/fs/cgroup%s/cgroup.procs",
@@ -2087,7 +2245,9 @@ teardown_and_exit()
 		libseat_close_seat(sSeat);
 		sSeat = NULL;
 	}
+	stop_session_bus();
 	close_pam_session();
+	remove_own_session_cgroup();
 	_exit(0);
 }
 
@@ -2364,6 +2524,10 @@ daemon_loop()
 				sXPid = -1;
 				continue;
 			}
+			if (reaped == sSessionBusPid) {
+				sSessionBusPid = -1;
+				continue;
+			}
 			// A zero exit is the registrar's logout quit dance; only
 			// deaths earn a supervised restart.
 			if (invalidate_app_by_pid(reaped, name, sizeof(name))
@@ -2497,6 +2661,7 @@ main(int argc, char** argv)
 		fprintf(stderr, "janus_session: PAM open failed for %s; exiting\n", sUserName);
 		return 1;
 	}
+	setup_session_without_logind();
 
 	apply_session_proxy_env();
 	x_session_setup();
