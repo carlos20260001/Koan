@@ -60,7 +60,7 @@ menuentry "Vitruvian (Recovery)" {
 }
 menuentry "Vitruvian (launch_daemon)" {
     prepare_grub_to_access_device "${GRUB_DEVICE_BOOT}"
-    linux $_rel_vmlinuz root=UUID=$_root rw $_rf init=/system/servers/launch_init console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200 noresume
+    linux $_rel_vmlinuz root=UUID=$_root rw $_rf init=/system/servers/launch_init quiet splash loglevel=3 console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200 noresume
     initrd $_rel_initrd
 }
 $_debug

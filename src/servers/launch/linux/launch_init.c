@@ -31,6 +31,11 @@
 	  SIGUSR1          halt           (Ctrl-Alt-Del sends SIGINT)
 	libroot2's _kern_shutdown() sends them when systemd is not running.
 
+	The boot splash (src/system/boot_splash) gets the stages systemd's units
+	give it (data/boot_splash/systemd): the initramfs lights 1 and 2, this
+	file 3 to 6, the janus job 7, and app_server ends it after its first
+	mode set. Only with "splash" on the command line, as there.
+
 	Kernel command line:
 	  launch.verbose  launch_daemon output goes to the console, not to
 	                  /var/log/launch_daemon.log
@@ -273,6 +278,38 @@ first_executable(const char* const* candidates)
 			return candidates[i];
 	}
 	return NULL;
+}
+
+
+// #pragma mark - boot splash
+
+
+#define SPLASH_PATH "/usr/libexec/vos-splash"
+
+static bool sSplash = false;
+
+
+static void
+splash(const char* command, const char* argument)
+{
+	if (!sSplash)
+		return;
+	const char* argv[] = { SPLASH_PATH, command, argument, NULL };
+	run(argv);
+}
+
+
+static void
+start_splash(void)
+{
+	sSplash = command_line_has("splash") && !command_line_has("nosplash")
+		&& access(SPLASH_PATH, X_OK) == 0;
+	if (!sSplash)
+		return;
+	// Steps aside when the initramfs's daemon still serves the FIFO; else
+	// draws (a boot whose initramfs had no frame buffer). It forks.
+	const char* argv[] = { SPLASH_PATH, "--daemon", "--lit", "2", NULL };
+	run(argv);
 }
 
 
@@ -562,6 +599,7 @@ shut_down(int how)
 		: how == RB_AUTOBOOT ? "reboot" : "halt";
 	say("%s", what);
 	sShuttingDown = true;
+	splash("--quit", NULL);
 
 	// The launch_daemon first: it stops its jobs, then everyone else.
 	if (sDaemon > 0)
@@ -644,6 +682,11 @@ main(int argc, char** argv)
 
 	load_modules();
 	start_udev();
+	// After udev, as vos-splash.service: the GPU driver's card is there
+	// when the initramfs had no frame buffer to start the splash on.
+	start_splash();
+	splash("--stage", "3");
+	splash("--stage", "4");
 	bool shell = command_line_has("launch.shell");
 	if (!wait_for_nexus()) {
 		say("/dev/nexus is missing (is the nexus module built for this "
@@ -651,6 +694,14 @@ main(int argc, char** argv)
 		shell = true;
 	}
 	start_system_bus();
+	splash("--stage", "5");
+
+	// The rescue shell needs the console; the launch_daemon's jobs come
+	// next (seatd, janus: stage 7 in data/launch/linux/system).
+	if (shell)
+		splash("--quit", NULL);
+	else
+		splash("--stage", "6");
 
 	sDaemon = start_launch_daemon(shell);
 	say("%s started, pid %d", shell ? "shell" : "launch_daemon",
@@ -689,6 +740,7 @@ main(int argc, char** argv)
 						say("launch_daemon keeps failing; see "
 							LAUNCH_DAEMON_LOG);
 						shell = true;
+						splash("--quit", NULL);
 					}
 					sleep(1);
 					sDaemon = start_launch_daemon(shell);

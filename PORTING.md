@@ -1357,48 +1357,57 @@ Koan layer in Rust, written to yserver's coding rules. Design:
 
 ### M15 - launch_daemon as init, beside systemd (user, 2026-12-06)
 air/OS's launch_daemon boots the system without systemd from its own GRUB
-entry ("Vitruvian (launch_daemon)", raw image, live ISO and `15_vos`); the
-default entry keeps systemd and janus. Design:
+entry ("Vitruvian (launch_daemon)", raw image, live ISO and `15_vos`, with
+`quiet splash`); the default entry keeps systemd. Design:
 `launch_init` (`src/servers/launch/linux/launch_init.c`, libc only) is PID 1
 and does what Haiku's kernel does before its first team: API file systems,
 fstab, swap, hostname, `modules-load.d` (Nexus), udev coldplug, the D-Bus
 system bus; then it starts the launch_daemon with `VOS_LAUNCH_INIT=1`,
 reaps orphans, restarts it (shell after 5 failures a minute) and powers off
 or reboots on BusyBox init's signals. It cannot be the launch_daemon: every
-libroot2 program exits in a constructor until `/dev/nexus` exists. The
-launch_daemon reads `data/launch/linux/system` (NetworkManager, udisks,
-polkit, a getty on tty2) and starts the autologin session (janus's rule:
-`/etc/vos/autologin`, else `vos-live`) from `data/launch/linux/user`
-(registrar, app_server, desktop target); the session gets XDG_RUNTIME_DIR,
-a session bus and a master DRM descriptor in `JANUS_DRM_FD`.
+libroot2 program exits in a constructor until `/dev/nexus` exists.
+The launch_daemon reads `data/launch/linux/system`: seatd (`-g video`),
+janus, NetworkManager, udisks, polkit, a getty on tty2. **janus runs the
+sessions as under systemd** (user, 2026-12-07): it answers
+`B_LAUNCH_DAEMON_PORT_NAME`, so the launch_daemon names its own port
+`system:launch_init_jobs`; greeter, PAM login, logout, screen lock and
+shutdown are janus's. Without logind, seatd hands out the seat (libseat
+falls back to it) and janus_session makes what pam_systemd would:
+`/run/user/<uid>`, the session bus, and a cgroup of its own
+(`/sys/fs/cgroup/vos-session.<pid>`) for the logout sweep.
 - [x] air/OS's newer launch_daemon commits cherry-picked (`5368071aff`,
       `cecc15ce6f`, launch part of `d744c6824f`, `f60adf48ee`)
 - [x] libbe: BApplication exempts the launch_daemon signature from
-      registering again; a BServer reads the port its launch job owns
-      (Haiku's `_GetPort`) only under `VOS_LAUNCH_INIT` — without it the
-      registrar listened on one port while clients wrote to another
-- [x] registrar's shutdown handover targets the preferred handler (a
-      BLooper drops untargeted messages; janus reads the port raw);
-      launch_daemon passes it to `_kern_shutdown()`, which signals PID 1
-      when `/run/systemd/system` is missing
+      registering (it starts before any registrar)
+- [x] `_kern_shutdown()` signals PID 1 when `/run/systemd/system` is missing
+- [x] janus_session: `kill_session_cgroup()` refuses the root cgroup. Before
+      the own cgroup, a logout without logind sent SIGTERM to every process
+      of the system (seen in QEMU, fixed)
+- [x] Boot splash: launch_init starts `vos-splash --daemon --lit 2` after
+      udev (as `vos-splash.service`) and lights 3-6, the janus job 7;
+      `--quit` before a rescue shell and at shutdown
 - [x] QEMU (KVM, virtio-vga, `generated.amd64` live ISO of 2026-12-06 with
       the new binaries layered as `/live/zz-launch.squashfs`, direct kernel
-      boot with `init=/system/servers/launch_init`): Nexus loaded, desktop
-      with Deskbar and Tracker as `vos-live`, input_server started by
-      app_server, the tablet drives the Deskbar menu; Restart reboots
-      (`launch_init: reboot`) and boots again; Shut down powers off
-      (`reboot: Power down`). Same image with the default command line
-      (systemd): first-boot prompt, desktop, Shut down powers off
+      boot with `init=/system/servers/launch_init quiet splash`): Koan
+      splash from about 4.5 s, stage 7 lit, app_server takes over at about
+      11 s; first-boot greeter, "Try air/OS" switches to `vos-live`; with a
+      test user (uid 1000, password, `first-boot-done`) the login greeter,
+      PAM login, lock, a wrong password refused, the right one unlocks,
+      logout back to the greeter, Halt powers off; Restart and Shut down
+      from Deskbar; system daemons survive logins and logouts; a killed
+      service is restarted by the launch_daemon. Same image with the
+      default command line (systemd): greeter, PAM login, desktop
 - [ ] Not done: the GRUB entries themselves were not booted (the test used
       `-kernel`; `sh -n`/`bash -n` and a host run of `15_vos` only); no
-      raw/installed image, no real hardware. No logind, so no seat: no VT
-      switching or DRM master handover, no polkit session, no greeter or
-      first-boot prompt (the session starts straight away, without the
-      first-login desktop links); `fsck` of root is left to the initramfs
-- [ ] Open: BRoster appends a signature-less program's path to its
-      arguments (Linux daemons are started through `sh -c "exec ..."`);
-      exec of a script as the program fails with `ETXTBSY` from
-      `load_image` (seen with an overlay-layered script)
+      raw/installed image, no real hardware; `fsck` of root is left to the
+      initramfs; VT switching through seatd not tried. The launch_daemon's
+      own port has no client (`launch_roster` talks to janus)
+- [ ] Open (both boots): app_server cannot write the splash FIFO (mode 0600,
+      root) as the session user (`boot splash FIFO: Permission denied`);
+      the daemon leaves after its 15 s hand-off timeout instead. BRoster
+      appends a signature-less program's path to its arguments (Linux
+      daemons are started through `sh -c "exec ..."`). The login greeter's
+      window title reads "Welcome to Haiku" (vitruvian-login)
 
 ### Not started (later milestones)
 - Kits (`libbe`) and `input_server` on CMake, needed before M5 can link
@@ -1464,4 +1473,5 @@ a session bus and a master DRM descriptor in `JANUS_DRM_FD`.
 | 2026-12-02 | (this commit) | M14: janus_session gives session programs `WAYLAND_DISPLAY=wayland-0` when built with `VOS_WITH_SMITHAY_KOAN`; in QEMU a GTK program launched from the session with both `DISPLAY` and `WAYLAND_DISPLAY` uses app_server's Wayland server |
 | 2026-12-02 | (this commit) | M14: Wayland clients registered with the roster as X clients are (completed pre-registration, desktop entry, Quit); `DesktopEntry::FindForClient()` in libbe shared with x_host; checked in QEMU from Deskbar's menu, the graphical Terminal and a shell |
 | 2026-12-03 | `ca570dd83b`..`021da2a024` | i18n and scale for Linux programs: keyboard layout follows the keymap live on Wayland (smithay-koan `set_xkb_config`) and X (host protocol 2, `HOST_KEYBOARD_LAYOUT`, fork `feat/native-host` `23fd7469`); X screen scale live (X pixels = native × device scale, XSETTINGS + `Xft.dpi`, GTK window scale pinned at the first value); LANG/LC_*/LANGUAGE from the Locale preferences for BRoster launches, the session and each new Terminal shell; KMS mode-set deadlock with timed blanks fixed; never-shown windows get `B_SCREEN_CHANGED`. QEMU: X and Wayland Mousepad switched es→al and es→us without restart; X Mousepad from Terminal in Spanish, then German from a new tab after the change; X Mousepad 640×480 → 960×720 (144 dpi) → 1280×960 (192 dpi) → 640×480 across 150/200/100% |
-| 2026-12-07 | (this commit) | M15: launch_daemon as init beside systemd — `launch_init` PID 1, Linux launch files, autologin session, shutdown/reboot through PID 1, GRUB "launch_daemon" entries; QEMU: desktop, Restart and Shut down; systemd boot unchanged |
+| 2026-12-07 | `d75f7a7100`..`12f238db17` | M15: launch_daemon as init beside systemd — `launch_init` PID 1, shutdown/reboot through PID 1, GRUB "launch_daemon" entries |
+| 2026-12-07 | (this commit) | M15: janus runs the sessions in the launch_daemon boot (seatd, runtime dir, session bus, own cgroup; root-cgroup guard), boot splash stages; QEMU: splash, greeters, PAM login, lock/unlock, logout, Halt; systemd boot unchanged |

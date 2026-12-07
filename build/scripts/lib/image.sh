@@ -349,7 +349,7 @@ menuentry "Vitruvian (Recovery)" {
     initrd (\$root)/initrd.img
 }
 menuentry "Vitruvian (launch_daemon)" {
-    linux (\$root)/vmlinuz root=UUID=$_root_uuid rw init=/system/servers/launch_init console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200
+    linux (\$root)/vmlinuz root=UUID=$_root_uuid rw init=/system/servers/launch_init quiet splash loglevel=3 console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200
     initrd (\$root)/initrd.img
 }
 $_debug_menuentry
@@ -615,7 +615,7 @@ menuentry "Vitruvian Live (Recovery)" {
     initrd /initrd
 }
 menuentry "Vitruvian Live (launch_daemon)" {
-    linux /vmlinuz boot=live noeject init=/system/servers/launch_init console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200
+    linux /vmlinuz boot=live noeject init=/system/servers/launch_init quiet splash loglevel=3 console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200
     initrd /initrd
 }
 EOF
