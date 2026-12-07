@@ -219,10 +219,39 @@ handle_command(splash_state& state, char* line)
 }
 
 
+/*!	app_server sends "quit" on the FIFO after its first mode set, as the
+	session user. The FIFO gets the group of the display device it is
+	handing over (video, by udev's rules) and group write: who may drive the
+	display may end the splash; nobody else may write. A daemon started in
+	the initramfs can see the device still root's; the commands it gets
+	later come from the real root, after udev set the group, so each look
+	at the FIFO applies the group again.
+*/
+static void
+share_fifo_with_display(splash_state& state)
+{
+	struct stat device;
+	if (state.display.fd < 0 || fstat(state.display.fd, &device) != 0
+		|| device.st_gid == 0)
+		return;
+
+	struct stat fifo;
+	if (fstatat(state.runDir, kFifoName, &fifo, 0) != 0)
+		return;
+	if (fifo.st_gid == device.st_gid && (fifo.st_mode & 07777) == 0620)
+		return;
+
+	if (fchownat(state.runDir, kFifoName, (uid_t)-1, device.st_gid, 0) == 0)
+		fchmodat(state.runDir, kFifoName, 0620, 0);
+}
+
+
 static bool
 read_commands(splash_state& state, char* buffer, size_t& used,
 	size_t capacity)
 {
+	share_fifo_with_display(state);
+
 	while (true) {
 		ssize_t length = read(state.fifo, buffer + used, capacity - used);
 		if (length < 0) {
@@ -373,6 +402,7 @@ start_daemon(int lit, int handoffTimeout)
 		// O_RDWR: the FIFO never reports EOF between clients.
 		state.fifo = openat(state.runDir, kFifoName,
 			O_RDWR | O_NONBLOCK | O_CLOEXEC);
+		share_fifo_with_display(state);
 	}
 	if (state.fifo >= 0 && draw(state) == B_OK)
 		status = 0;

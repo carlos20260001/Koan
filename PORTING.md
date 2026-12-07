@@ -1402,9 +1402,12 @@ falls back to it) and janus_session makes what pam_systemd would:
       raw/installed image, no real hardware; `fsck` of root is left to the
       initramfs; VT switching through seatd not tried. The launch_daemon's
       own port has no client (`launch_roster` talks to janus)
-- [ ] Open (both boots): app_server cannot write the splash FIFO (mode 0600,
-      root) as the session user (`boot splash FIFO: Permission denied`);
-      the daemon leaves after its 15 s hand-off timeout instead. BRoster
+- [x] Splash FIFO: app_server writes `quit` as the session user; the FIFO
+      now takes the display device's group (video) with mode 0620, set
+      again when commands arrive (the initramfs daemon may see the device
+      still root's). QEMU: `root:video prw--w----`, daemon gone 6.7 s after
+      stage 7 (it was the 15 s timeout, with `Permission denied`)
+- [ ] Open: BRoster
       appends a signature-less program's path to its arguments (Linux
       daemons are started through `sh -c "exec ..."`). The login greeter's
       window title reads "Welcome to Haiku" (vitruvian-login)
@@ -1475,3 +1478,4 @@ falls back to it) and janus_session makes what pam_systemd would:
 | 2026-12-03 | `ca570dd83b`..`021da2a024` | i18n and scale for Linux programs: keyboard layout follows the keymap live on Wayland (smithay-koan `set_xkb_config`) and X (host protocol 2, `HOST_KEYBOARD_LAYOUT`, fork `feat/native-host` `23fd7469`); X screen scale live (X pixels = native × device scale, XSETTINGS + `Xft.dpi`, GTK window scale pinned at the first value); LANG/LC_*/LANGUAGE from the Locale preferences for BRoster launches, the session and each new Terminal shell; KMS mode-set deadlock with timed blanks fixed; never-shown windows get `B_SCREEN_CHANGED`. QEMU: X and Wayland Mousepad switched es→al and es→us without restart; X Mousepad from Terminal in Spanish, then German from a new tab after the change; X Mousepad 640×480 → 960×720 (144 dpi) → 1280×960 (192 dpi) → 640×480 across 150/200/100% |
 | 2026-12-07 | `d75f7a7100`..`12f238db17` | M15: launch_daemon as init beside systemd — `launch_init` PID 1, shutdown/reboot through PID 1, GRUB "launch_daemon" entries |
 | 2026-12-07 | (this commit) | M15: janus runs the sessions in the launch_daemon boot (seatd, runtime dir, session bus, own cgroup; root-cgroup guard), boot splash stages; QEMU: splash, greeters, PAM login, lock/unlock, logout, Halt; systemd boot unchanged |
+| 2026-12-07 | (this commit) | Boot splash FIFO shared with the display device's group, so app_server ends the splash as the session user |
