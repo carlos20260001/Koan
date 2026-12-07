@@ -3,9 +3,11 @@
 </p>
 
 **Koan Operating System** is a fork of air/OS with patches from VitruvianOS, or **V\OS** focused on freedesktop standards interoperability. It brings the simplicity of a modern BeOS-inspired system and the power of Linux to modern hardware, while speaking the native language of the Linux desktop: D-Bus, Wayland, XDG specs, and the freedesktop ecosystem.You should consider this a linux distribution of VitruvianOS.
+This branch is a prototype for testing Software architecture ideas.
+Future Project may be incompatible with software compiled for this.
+This doesn't represent the future production distro.
 
 #### Goals
-
 * **Freedesktop standards interoperability** — D-Bus services, desktop entries, MIME applications, notifications, system tray, MPRIS, secret storage, trash, and more, working natively alongside the Vitruvian stack.
 * **Fast, reactive, and easy-to-use interface** — Minimal latency from input to response, intuitive navigation, no bloat.
 * **Highly integrated Desktop Environment** — The desktop, applications, and system services work as a coherent whole.
