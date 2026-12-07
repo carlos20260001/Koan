@@ -40,13 +40,13 @@ class MainWorker : public Worker {
 public:
 								MainWorker(JobQueue& queue);
 
+			void				SetMaxWorkerCount(int32 count);
+				// launch.jobs=N on Linux; 1 runs one job at a time
+
 protected:
 	virtual	bigtime_t			Timeout() const;
 	virtual	const char*			Name() const;
 	virtual	status_t			Run(BJob* job);
-
-private:
-			int32				fMaxWorkerCount;
 };
 
 

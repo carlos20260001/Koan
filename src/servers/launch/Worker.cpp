@@ -13,6 +13,28 @@ static const bigtime_t kWorkerTimeout = 1000000;
 static const int32 kWorkerCountPerCPU = 3;
 
 static int32 sWorkerCount;
+	// running workers, the main worker included
+static int32 sMaxWorkerCount = kWorkerCountPerCPU;
+
+
+/*!	A worker about to run a job adds another one while queued jobs
+	outnumber the workers, up to the maximum. Every worker does it, not only
+	the main one: a job may block its worker for long (a service's start),
+	and the others quit after a second without work.
+*/
+static void
+add_worker_if_needed(JobQueue& queue)
+{
+	int32 count = atomic_get(&sWorkerCount);
+	size_t jobCount = queue.CountJobs();
+	if (jobCount > INT_MAX)
+		jobCount = INT_MAX;
+	if ((int32)jobCount > count && count < atomic_get(&sMaxWorkerCount)) {
+		Worker* worker = new Worker(queue);
+		if (worker->Init() != B_OK)
+			delete worker;
+	}
+}
 
 
 Worker::Worker(JobQueue& queue)
@@ -53,6 +75,7 @@ Worker::Process()
 		if (status != B_OK)
 			return status;
 
+		add_worker_if_needed(fJobQueue);
 		status = Run(job);
 		if (status != B_OK) {
 			// TODO: proper error reporting on failed job!
@@ -89,6 +112,7 @@ Worker::_Process(void* _self)
 {
 	Worker* self = (Worker*)_self;
 	status_t status = self->Process();
+	atomic_add(&sWorkerCount, -1);
 	delete self;
 
 	return status;
@@ -100,13 +124,20 @@ Worker::_Process(void* _self)
 
 MainWorker::MainWorker(JobQueue& queue)
 	:
-	Worker(queue),
-	fMaxWorkerCount(kWorkerCountPerCPU)
+	Worker(queue)
 {
 	// TODO: keep track of workers, and quit them on destruction
 	system_info info;
 	if (get_system_info(&info) == B_OK)
-		fMaxWorkerCount = info.cpu_count * kWorkerCountPerCPU;
+		atomic_set(&sMaxWorkerCount, info.cpu_count * kWorkerCountPerCPU);
+}
+
+
+void
+MainWorker::SetMaxWorkerCount(int32 count)
+{
+	if (count > 0)
+		atomic_set(&sMaxWorkerCount, count);
 }
 
 
@@ -127,16 +158,5 @@ MainWorker::Name() const
 status_t
 MainWorker::Run(BJob* job)
 {
-	int32 count = atomic_get(&sWorkerCount);
-
-	size_t jobCount = fJobQueue.CountJobs();
-	if (jobCount > INT_MAX)
-		jobCount = INT_MAX;
-
-	if ((int32)jobCount > count && count < fMaxWorkerCount) {
-		Worker* worker = new Worker(fJobQueue);
-		worker->Init();
-	}
-
 	return Worker::Run(job);
 }
