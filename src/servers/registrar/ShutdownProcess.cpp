@@ -1233,6 +1233,9 @@ ShutdownProcess::_ShutDown()
 	if (janusPort >= 0) {
 		BMessage msg(BPrivate::B_REG_SHUTDOWN_FINISHED);
 		msg.AddBool("reboot", fReboot);
+		// janus reads the port itself; the launch_daemon (launch_init
+		// boot) is a BLooper, which drops messages without a target.
+		BMessage::Private(msg).SetTarget(B_PREFERRED_TOKEN);
 		ssize_t size = msg.FlattenedSize();
 		char* buf = new char[size];
 		status_t flatErr = msg.Flatten(buf, size);

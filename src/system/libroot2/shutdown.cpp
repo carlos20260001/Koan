@@ -7,6 +7,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/wait.h>
@@ -15,15 +16,28 @@
 #include <syscalls.h>
 
 
-// Hand off to systemd. No raw reboot(2) fallback: on ext4 that path
-// skips remount-ro and corrupts the journal — worse than returning
-// B_ERROR to the caller.
+// Hand off to the init system: systemd, or launch_init when the system
+// was booted with the launch_daemon (src/servers/launch/linux). No raw
+// reboot(2) fallback: on ext4 that path skips remount-ro and corrupts the
+// journal — worse than returning B_ERROR to the caller.
 status_t
 _kern_shutdown(bool reb)
 {
 	if (geteuid() != 0) {
 		fprintf(stderr, "_kern_shutdown: not root\n");
 		return B_NOT_ALLOWED;
+	}
+
+	// launch_init takes BusyBox init's signals; it stops every process and
+	// unmounts before reboot(2).
+	if (access("/run/systemd/system", F_OK) != 0
+		&& access("/run/launch_init.pid", F_OK) == 0) {
+		if (kill(1, reb ? SIGTERM : SIGUSR2) != 0) {
+			fprintf(stderr, "_kern_shutdown: signal init: %s\n",
+				strerror(errno));
+			return B_ERROR;
+		}
+		return B_OK;
 	}
 
 	const char* verb = reb ? "reboot" : "poweroff";
