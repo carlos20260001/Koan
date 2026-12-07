@@ -1412,6 +1412,34 @@ falls back to it) and janus_session makes what pam_systemd would:
       daemons are started through `sh -c "exec ..."`). The login greeter's
       window title reads "Welcome to Haiku" (vitruvian-login)
 
+### M16 - systemd unit files in the launch_daemon, started in parallel (user, 2026-12-07)
+Specification: `docs/koan/LAUNCH-DAEMON-UNITS.md` (method of M13: parser,
+loader, manager, host test). The launch_daemon boot starts the units the
+packages install and enable, from `graphical.target`, on the launch_daemon's
+job queue and workers (3 per CPU; `launch.jobs=N` caps them);
+`data/launch/linux/system` lists no daemons any more.
+- [x] P1 `UnitFile`: syntax, values, Exec lines, `$VAR`, specifiers
+- [x] P2 `UnitLoader`: search path, aliases, masks, templates, drop-ins,
+      `.wants/`, transaction from the start target, provided units
+      (`/system/data/launch_units.conf`), ordering, cycle cutting
+- [x] P3 conditions and assertions
+- [x] P4 `ServiceExec` and `UnitManager`: Type= simple/exec/forking/oneshot/
+      notify/notify-reload/dbus/idle, Exec prefixes, environment, user,
+      limits, stdio/tty, directories, a cgroup per unit, notify socket,
+      restarts with start limits, OnFailure=, ordered stop at shutdown
+      (launch_init waits up to 30 s), `/run/launch_daemon/units`
+- [x] Worker pool: every worker grows it, and the count of running workers
+      drops when one quits (it never did, so the pool stopped growing after
+      its first peak)
+- [x] Tests: `launch_unit_test` 197 checks, 0 failed; QEMU: the whole
+      transaction comes up, greeter, ordered stop and power off; timings
+      in the specification (greeter 1.5-2 s before systemd's on 4 CPUs;
+      parallel start no faster than one at a time on this image)
+- [ ] Open (Phase 2-3 of the specification): sandboxing directives are not
+      applied (parsed and logged), `.socket`/`.timer`/`.path` units are not
+      started, `ExecReload=`, a control tool; `Requires=` failure of a unit
+      started in parallel (no `After=`) does not stop the dependant later
+
 ### Not started (later milestones)
 - Kits (`libbe`) and `input_server` on CMake, needed before M5 can link
 - app_server on DRM, registrar, the rest of the VitruvianOS userland
@@ -1479,3 +1507,4 @@ falls back to it) and janus_session makes what pam_systemd would:
 | 2026-12-07 | `d75f7a7100`..`12f238db17` | M15: launch_daemon as init beside systemd — `launch_init` PID 1, shutdown/reboot through PID 1, GRUB "launch_daemon" entries |
 | 2026-12-07 | (this commit) | M15: janus runs the sessions in the launch_daemon boot (seatd, runtime dir, session bus, own cgroup; root-cgroup guard), boot splash stages; QEMU: splash, greeters, PAM login, lock/unlock, logout, Halt; systemd boot unchanged |
 | 2026-12-07 | (this commit) | Boot splash FIFO shared with the display device's group, so app_server ends the splash as the session user |
+| 2026-12-07 | (this commit) | M16: systemd unit files in the launch_daemon (parser, loader, conditions, exec, parallel start on the job queue, ordered stop); worker pool fixes; QEMU: graphical.target from the image's units, timings against systemd |

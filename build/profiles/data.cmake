@@ -23,6 +23,8 @@ set(SYSTEMD_SERVICES
 # Haiku servers and stay out.
 install(FILES data/launch/linux/system
   DESTINATION /system/data/launch COMPONENT data)
+install(FILES data/launch/linux/launch_units.conf
+  DESTINATION /system/data COMPONENT data)
 
 install(FILES data/tmpfiles.d/vos.conf
   DESTINATION /usr/lib/tmpfiles.d/ COMPONENT data)

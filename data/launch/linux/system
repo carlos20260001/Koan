@@ -3,53 +3,11 @@
 # launch_init as PID 1 (GRUB's "launch_daemon" entry); a systemd boot does
 # not run the launch_daemon at all.
 #
-# launch_init has already mounted the API file systems, loaded the kernel
-# modules (Nexus), run udev and started the D-Bus system bus. What
-# systemd's units would start comes here. janus answers the launch daemon
-# port, as under systemd, and runs the greeter or the autologin session,
-# PAM, logout and the screen lock; there is no logind, so seatd hands out
-# the seat (libseat falls back to it).
+# The system's daemons are not listed here: the launch_daemon starts the
+# systemd units the packages install and enable (seatd, janus,
+# NetworkManager, polkit, the getty, ...), in parallel, from
+# graphical.target (docs/koan/LAUNCH-DAEMON-UNITS.md). Units it must leave
+# to launch_init are in /system/data/launch_units.conf.
 #
-# Programs without an application signature get their own path appended to
-# their arguments by BRoster, so they are started through
-# "sh -c 'exec ...'", where that path lands in $0.
-
-service org.freedesktop.seatd {
-	launch /bin/sh -c "exec /usr/sbin/seatd -g video"
-	legacy
-	if file_exists /usr/sbin/seatd
-}
-
-# data/systemd/janus.service minus the logind ordering (sh is dash: -p is
-# its process limit), and boot splash stage 7 as its drop-in lights it
-# (app_server ends the splash).
-service x-vnd.vos-janus {
-	launch /bin/sh -c "mkdir -p /run/vos; ulimit -p 4096; ulimit -n 65536; /usr/libexec/vos-splash --stage 7 2>/dev/null; VOS_DEFAULT_USER=vos-live exec /system/servers/janus"
-	legacy
-	requires org.freedesktop.seatd
-}
-
-service org.freedesktop.NetworkManager {
-	launch /bin/sh -c "exec /usr/sbin/NetworkManager --no-daemon"
-	legacy
-	no_safemode
-	if file_exists /usr/sbin/NetworkManager
-}
-
-service org.freedesktop.UDisks2 {
-	launch /bin/sh -c "exec /usr/libexec/udisks2/udisksd"
-	legacy
-	no_safemode
-	if file_exists /usr/libexec/udisks2/udisksd
-}
-
-service org.freedesktop.PolicyKit1 {
-	launch /bin/sh -c "exec /usr/lib/polkit-1/polkitd --no-debug"
-	legacy
-	if file_exists /usr/lib/polkit-1/polkitd
-}
-
-service getty-tty2 {
-	launch /bin/sh -c "exec /sbin/agetty tty2 linux"
-	if file_exists /sbin/agetty
-}
+# Jobs in the launch daemon's own format can still go here or in
+# /system/settings/launch.

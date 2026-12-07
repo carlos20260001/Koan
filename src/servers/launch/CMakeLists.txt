@@ -30,6 +30,13 @@ Server(
 	VolumeWatcher.cpp
 	Worker.cpp
 
+	# systemd unit files (docs/koan/LAUNCH-DAEMON-UNITS.md)
+	units/ServiceExec.cpp
+	units/UnitConditions.cpp
+	units/UnitFile.cpp
+	units/UnitLoader.cpp
+	units/UnitManager.cpp
+
 	# init jobs
 	AbstractEmptyDirectoryJob.cpp
 	InitRealTimeClockJob.cpp
@@ -41,7 +48,8 @@ Server(
 
 	INCLUDES
 	"${CMAKE_SOURCE_DIR}/src/bin/multiuser"
-	LIBS shared crypt
+	"${CMAKE_CURRENT_SOURCE_DIR}/units"
+	LIBS shared crypt systemd
 	RDEF LaunchDaemon.rdef
 )
 
@@ -52,3 +60,9 @@ UsePrivateHeaders(launch_daemon app libroot shared storage support kernel
 # constructor until the Nexus module it loads is there.
 add_executable(launch_init linux/launch_init.c)
 target_compile_options(launch_init PRIVATE -Wall -Wextra)
+# It has no resources, but SYSTEM_SERVERS packs every server's attribute
+# placeholder (build/profiles/base.cmake), so give it an empty one.
+add_custom_command(TARGET launch_init POST_BUILD
+	COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/apps_attrs_staging"
+	COMMAND ${CMAKE_COMMAND} -E touch "${CMAKE_BINARY_DIR}/apps_attrs_staging/launch_init"
+)

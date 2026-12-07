@@ -601,10 +601,26 @@ shut_down(int how)
 	sShuttingDown = true;
 	splash("--quit", NULL);
 
-	// The launch_daemon first: it stops its jobs, then everyone else.
-	if (sDaemon > 0)
+	// The launch_daemon first: it stops its units in order (each within
+	// 20 s, in parallel where their order allows), then everyone else.
+	if (sDaemon > 0) {
 		kill(sDaemon, SIGTERM);
-	reap_until(time(NULL) + 3);
+		time_t deadline = time(NULL) + 30;
+		while (time(NULL) < deadline) {
+			int status;
+			pid_t pid = waitpid(-1, &status, WNOHANG);
+			if (pid == sDaemon)
+				break;
+			if (pid > 0)
+				continue;
+			sigset_t childSet;
+			sigemptyset(&childSet);
+			sigaddset(&childSet, SIGCHLD);
+			struct timespec timeout = { 0, 200000000 };
+			sigtimedwait(&childSet, NULL, &timeout);
+		}
+		sDaemon = -1;
+	}
 
 	kill(-1, SIGTERM);
 	reap_until(time(NULL) + 5);

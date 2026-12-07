@@ -8,12 +8,16 @@
 
 #include <map>
 #include <set>
+#include <string>
+#include <thread>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <grp.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 #include <Directory.h>
@@ -47,6 +51,12 @@
 #include "Target.h"
 #include "Utility.h"
 #include "Worker.h"
+
+#ifdef __VOS__
+#	include <signal.h>
+
+#	include "units/UnitManager.h"
+#endif
 
 
 #ifdef DEBUG
@@ -227,6 +237,9 @@ private:
 
 			status_t			_StartSession(const char* login);
 
+#ifdef __VOS__
+			void				_StartUnits();
+#endif
 			void				_RetrieveKernelOptions();
 			void				_SetupEnvironment();
 			void				_InitSystem();
@@ -241,6 +254,9 @@ private:
 			JobQueue			fJobQueue;
 			SessionMap			fSessions;
 			MainWorker*			fMainWorker;
+#ifdef __VOS__
+			units::UnitManager*	fUnitManager;
+#endif
 			Target*				fInitTarget;
 			TeamMap				fTeams;
 			mutex				fTeamsLock;
@@ -379,6 +395,9 @@ LaunchDaemon::LaunchDaemon(bool userMode, status_t& error)
 		create_port(B_LOOPER_PORT_DEFAULT_CAPACITY,
 			userMode ? "AppPort" : system_port_name()), false, &error),
 	fJobQueue(false),
+#ifdef __VOS__
+	fUnitManager(NULL),
+#endif
 	fInitTarget(userMode ? NULL : new Target("init")),
 #ifdef TEST_MODE
 	fUserMode(true)
@@ -571,6 +590,10 @@ LaunchDaemon::ReadyToRun()
 
 	if (fUserMode)
 		be_roster->StartWatching(this, B_REQUEST_LAUNCHED);
+#ifdef __VOS__
+	else if (getenv("VOS_LAUNCH_INIT") != NULL)
+		_StartUnits();
+#endif
 }
 
 
@@ -2054,6 +2077,82 @@ LaunchDaemon::_StartSession(const char* login)
 
 	return B_OK;
 }
+
+
+#ifdef __VOS__
+static int sStopPipe[2] = { -1, -1 };
+
+
+static void
+stop_signal_handler(int)
+{
+	char byte = 1;
+	if (write(sStopPipe[1], &byte, 1) < 0) {
+		// a stop is already pending
+	}
+}
+
+
+/*!	Linux boot through launch_init: the system's systemd units
+	(docs/koan/LAUNCH-DAEMON-UNITS.md), on the same queue and workers as
+	the launch files' jobs. launch_init sends SIGTERM to shut down; the
+	units stop in the reverse of their start order before the launch_daemon
+	exits.
+*/
+void
+LaunchDaemon::_StartUnits()
+{
+	std::string commandLine;
+	{
+		FILE* file = fopen("/proc/cmdline", "re");
+		if (file != NULL) {
+			char buffer[4096];
+			if (fgets(buffer, sizeof(buffer), file) != NULL)
+				commandLine = buffer;
+			fclose(file);
+		}
+	}
+
+	const char* jobs = strstr(commandLine.c_str(), "launch.jobs=");
+	if (jobs != NULL) {
+		int count = atoi(jobs + strlen("launch.jobs="));
+		if (count > 0) {
+			fMainWorker->SetMaxWorkerCount(count);
+			debug_printf("launch_daemon: at most %d workers\n", count);
+		}
+	}
+
+	// The init jobs empty /tmp: units start after them.
+	for (int i = 0; i < 500 && fInitTarget != NULL; i++) {
+		BJobState state = fInitTarget->State();
+		if (state == B_JOB_STATE_SUCCEEDED || state == B_JOB_STATE_FAILED
+			|| state == B_JOB_STATE_ABORTED)
+			break;
+		snooze(10000);
+	}
+
+	fUnitManager = new units::UnitManager(fJobQueue);
+	if (!fUnitManager->Start(commandLine))
+		return;
+
+	if (pipe2(sStopPipe, O_CLOEXEC) != 0)
+		return;
+	struct sigaction action;
+	memset(&action, 0, sizeof(action));
+	action.sa_handler = stop_signal_handler;
+	sigaction(SIGTERM, &action, NULL);
+
+	units::UnitManager* manager = fUnitManager;
+	std::thread([manager]() {
+		char byte;
+		while (read(sStopPipe[0], &byte, 1) < 0 && errno == EINTR)
+			;
+		manager->StopAll();
+		fflush(stdout);
+		_exit(0);
+	}).detach();
+}
+#endif	// __VOS__
 
 
 void
