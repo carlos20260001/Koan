@@ -284,7 +284,8 @@ thread polls all pidfds and the notify socket.
   types, exec environment above, parallel start, restart, ordered stop,
   status file, launch_init's longer stop wait; `data/launch/linux/system`
   without its hand-written daemons.
-- **Phase 2**: the cheap sandboxing above; `ExecReload=` on SIGHUP of the
+- **Phase 2**: sandboxing through gVisor for the units that opt in
+  ([LAUNCH-DAEMON-GVISOR.md](LAUNCH-DAEMON-GVISOR.md)); `ExecReload=` on SIGHUP of the
   launch_daemon; timers (`OnCalendar=`, `OnBootSec=`...).
 - **Phase 3**: socket activation (`.socket`, `LISTEN_FDS`), `.path`,
   a control tool (start/stop/status/list through the launch_daemon's port).

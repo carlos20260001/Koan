@@ -1,0 +1,220 @@
+# Unit sandboxing with gVisor (plan)
+
+Status: G1 (build) done; G2-G6 planned. Follows Phase 1 of
+[LAUNCH-DAEMON-UNITS.md](LAUNCH-DAEMON-UNITS.md).
+
+## Goal
+
+Units named in a list run inside gVisor's `runsc`: the service gets
+gVisor's own kernel (the Sentry) instead of the host's, and its isolation
+comes from gVisor rather than from per-directive code in the
+launch_daemon. Every other unit runs as in Phase 1: the sandboxing keys
+are parsed, logged once and not applied.
+
+## gVisor facts this plan relies on
+
+Checked against gVisor's documentation and source on 2026-12-08.
+
+| Fact | Source |
+|------|--------|
+| Apache-2.0; repository github.com/gvisor/gvisor (github.com/google/gvisor serves the same) | README, LICENSE |
+| amd64 and arm64 only (no riscv64); Linux 5.6 or newer | gvisor.dev/docs/user_guide/install |
+| Platforms: systrap (default, works inside a VM), KVM (`/dev/kvm`), ptrace (unsupported) | gvisor.dev/docs/architecture_guide/platforms |
+| `runsc do` is for testing only; services use the OCI commands (`create`/`start`/`run`, `kill`, `delete`, `exec`) | runsc/cmd/do.go |
+| `--pass-fd M:N` passes host fd M as guest fd N (repeatable) | runsc/cmd/create.go |
+| Host Unix sockets: `--host-uds` none (default), open, create, all | runsc/config/flags.go |
+| Network: `sandbox` (netstack, default), `host`, `none` | gvisor.dev/docs/user_guide/networking |
+| No host device nodes beyond emulated ones (GPU/TPU proxies aside); other character devices fail with ENXIO | gvisor.dev/docs/user_guide/compatibility, flags.go |
+| OCI `linux.seccomp` is applied inside the sandbox (`--oci-seccomp`, default on) | flags.go |
+| `linux.resources` go to a host cgroup (fs driver by default); the systemd driver takes a caller-chosen `cgroupsPath`, the fs driver's handling of it is not stated | gvisor.dev/docs/user_guide/systemd |
+| Root filesystem overlay: `--overlay2` (default `root:self`, writes kept in a file; `root:memory` keeps them in RAM) | gvisor.dev/docs/user_guide/filesystem |
+| `runsc do` sets up a veth pair for `sandbox` networking itself; `runsc run` uses the network namespace the OCI spec names | runsc/cmd/do.go, gvisor.dev/docs/user_guide/networking |
+| Release tarballs for x86_64 and aarch64: `releases/release/<name>/<arch>/gvisor.tar.bz2` with a `.sha512` beside it, holding `runsc`, `containerd-shim-runsc-v1` and `gvisor-bin/`; every binary is statically linked | gvisor.dev/docs/user_guide/install, the release bucket |
+| `runsc` finds its helpers in `gvisor-bin/` beside itself and fails without them ("sidecar gvisor_sentry not usable") | measured, G1 |
+| Source builds: Bazel in a build container (`make release-tarball`); the `go` branch builds but is unsupported for runsc | README |
+
+Not stated in the documentation, to be measured before the code relies
+on them:
+
+| Unknown | Measured in |
+|---------|-------------|
+| Whether the fs cgroup driver honours a caller-chosen `linux.cgroupsPath` | G2 |
+| Whether `process.capabilities` is applied to the application | G3 |
+| How a bound `NOTIFY_SOCKET` reaches a service inside the sandbox | G4 |
+| The PID the service has inside the sandbox (expected 1), for `LISTEN_PID` and `$MAINPID` | G2 |
+
+## Which units
+
+`data/launch/linux/launch_units.conf` gets a `[Sandboxed]` section with
+glob patterns, like `[Provided]`. The distro's unit files are not edited.
+A unit matching both sections is provided (not started) and the overlap
+is logged. The list starts empty; units are added one at a time, after
+their acceptance test passes under gVisor.
+
+Good candidates are services that need neither hardware nor the host's
+D-Bus: time sync, small network daemons, file indexers, anything that
+parses untrusted input. Services that talk to devices or the system bus
+(NetworkManager, polkit, bluetooth, cups, udev, logind) stay outside.
+
+## How a sandboxed unit starts
+
+1. **Bundle.** Before `ExecStart=`, the launch_daemon writes an OCI bundle
+   to `/run/launch_daemon/gvisor/<unit>/config.json`. The root is the host
+   `/`, read-only, with gVisor's overlay on top so writes stay in the
+   sandbox unless a path is bound writable. The overlay is kept in RAM
+   (`--overlay2=root:memory`), not in a file (gVisor's default,
+   `root:self`): those writes are scratch data that is thrown away with
+   the sandbox, and a file-backed overlay would turn them into disk
+   writes, wearing SSDs and slowing HDDs. A size cap
+   (`--overlay2=root:memory,size=...`, default 64 MiB, changed per unit
+   with `X-GvisorOverlaySize=` in a drop-in's `[Service]` section; systemd
+   ignores `X-` keys) keeps a unit that writes a lot outside its bound directories
+   from eating the boards' memory; past the cap its writes fail with
+   ENOSPC.
+2. **Run.** `runsc --root /run/launch_daemon/runsc --platform=systrap
+   run --bundle <dir> --pid-file <file> <unit>` replaces the direct
+   `execve()`. The launch_daemon supervises the `runsc` process as the
+   unit's main process; its stdout and stderr go to the unit's log as
+   today.
+3. **Stop.** `KillSignal=` becomes `runsc kill <unit> <signal>`; after
+   `TimeoutStopSec=`, `runsc kill <unit> KILL`; then `runsc delete`.
+4. **Other commands.**
+   - `ExecStartPost=` and `ExecStop=` run in the running sandbox
+     (`runsc exec`), with `$MAINPID` set to the service's PID inside the
+     sandbox, not the host PID of `runsc`.
+   - `ExecReload=` runs the same way. The common
+     `ExecReload=/bin/kill -HUP $MAINPID` (a `kill` with `$MAINPID` and
+     nothing else) becomes `runsc kill <unit> <signal>` instead, which needs
+     no process inside the sandbox.
+   - `ExecStartPre=` and `ExecStopPost=` run in a short-lived sandbox with
+     the same bundle. Only what they write to the writable bind mounts
+     (`StateDirectory=`, `RuntimeDirectory=`, `ReadWritePaths=` ...) is
+     kept; other writes go with that sandbox's overlay. This differs from
+     systemd for units that prepare files elsewhere; such units are not
+     added to `[Sandboxed]`, or get the path in `ReadWritePaths=` through
+     a drop-in.
+5. **Cleanup.** The bundle directory and gVisor's state under
+   `/run/launch_daemon/runsc` are removed when the unit stops.
+
+## Directives mapped into the bundle
+
+| Unit keys | OCI `config.json` |
+|-----------|-------------------|
+| `ExecStart=` arguments, `Environment=`, `EnvironmentFile=`, `WorkingDirectory=`, `UMask=` | `process.args`, `process.env`, `process.cwd`, `process.user.umask` |
+| `User=`, `Group=`, `SupplementaryGroups=` | `process.user` (uid, gid, additionalGids) |
+| `Limit*=` | `process.rlimits` |
+| `NoNewPrivileges=` | `process.noNewPrivileges` |
+| `CapabilityBoundingSet=`, `AmbientCapabilities=` | `process.capabilities` (verify in G3) |
+| `ReadWritePaths=`, `BindPaths=`, `RuntimeDirectory=`, `StateDirectory=`, `CacheDirectory=`, `LogsDirectory=` | writable bind `mounts` |
+| `ReadOnlyPaths=`, `BindReadOnlyPaths=` | read-only bind `mounts` |
+| `InaccessiblePaths=`, `TemporaryFileSystem=`, `PrivateTmp=` | `tmpfs` mounts over the path |
+| `PrivateNetwork=` | `--network=none`; otherwise `--network=host` (see "Network") |
+| `TasksMax=`, `MemoryMax=`, `CPUWeight=`, `CPUQuota=`, `IOWeight=` | `linux.resources`, `linux.cgroupsPath` under `/sys/fs/cgroup/launch_daemon/<unit>` if G2 shows the fs driver honours it; otherwise runsc is started inside that cgroup and its own cgroup handling is turned off (`--ignore-cgroups`), and the launch_daemon writes the limits to that cgroup's files itself |
+| `SystemCallFilter=` | not mapped in the first cut (logged); the Sentry already stands between the service and the host kernel |
+| `ProtectSystem=`, `ProtectHome=`, `ProtectKernel*=`, `PrivateDevices=`, `DeviceAllow=` | covered by the sandbox itself (read-only root, gVisor's own `/proc`, `/sys` and `/dev`); logged as covered |
+
+Keys with no mapping are logged once per unit, as in Phase 1.
+
+## Network
+
+`runsc run` does not build networking for `sandbox` mode: it uses the
+network namespace the OCI spec gives it, and an empty one has only
+loopback. So the modes are:
+
+- `host` (default): the service uses the host's network as it would
+  outside the sandbox. File, process and kernel isolation still come
+  from gVisor; network isolation does not.
+- `none`: for `PrivateNetwork=yes`, loopback only.
+- `sandbox` (gVisor's own network stack): later, not in G2-G6. It needs
+  the launch_daemon to create a network namespace per unit with a veth
+  pair, addresses, routes and NAT on the host side, which is a feature
+  of its own.
+
+## Notify and socket activation
+
+- **`Type=notify`.** Each sandboxed unit gets its own notify socket,
+  `/run/launch_daemon/gvisor/<unit>/notify`, bound into the sandbox at
+  `/run/notify` with `--host-uds=open`, and `NOTIFY_SOCKET` set to it.
+  The socket path identifies the unit, since a sender's PID from inside
+  gVisor is not a host PID. Accepted messages as today: `READY=1`,
+  `STATUS=`, `RELOADING=`, `STOPPING=`, `ERRNO=`; `MAINPID=` is ignored.
+- **Socket activation** (with Phase 3's `.socket` units): the listening
+  sockets go in with `--pass-fd <host>:<3+n>`, with `LISTEN_FDS=n` and
+  `LISTEN_PID` set to the service's PID inside the sandbox. That PID must
+  be known before the service starts; it is expected to be 1 (the first
+  process of the sandbox), which G2 confirms. If it is not fixed, the
+  bundle starts a small wrapper that sets `LISTEN_PID` to its own PID and
+  then executes the service.
+
+## Build: `VOS_GVISOR`
+
+A CMake cache variable chooses where `runsc` comes from:
+
+| `VOS_GVISOR` | What happens |
+|--------------|--------------|
+| `none` (default) | no runsc; `[Sandboxed]` units fail to start with "gVisor not installed" |
+| `prebuilt` | downloads the official release tarball for the target arch, checked against a pinned SHA-512 |
+| `source` | builds runsc from a pinned gVisor commit with `make release-tarball` (needs Docker; meant for CI) |
+
+The pins live in `build/gvisor.cmake`, one place: `VOS_GVISOR_RELEASE`
+(the release name), `VOS_GVISOR_SHA512_AMD64`, `VOS_GVISOR_SHA512_ARM64`,
+and for `source` `VOS_GVISOR_COMMIT` (the release tag's commit) with
+`VOS_GVISOR_SOURCE_SHA256` (its source archive). gVisor's `LICENSE` is
+pinned too (`VOS_GVISOR_LICENSE_SHA256`) and ships as the package's
+`copyright` file. The downloads go to the build tree, never to the image
+unchecked. `runsc` and its `gvisor-bin/` directory install into
+`/usr/libexec/launch_daemon/gvisor/` in their own package component
+(`gvisor`, package `vos-gvisor`), so an image without it is still
+complete. `source` builds for the host's arch only (gVisor's build
+container runs Bazel natively) and needs a `docker` CLI.
+On riscv64 `VOS_GVISOR` is forced to `none` with a configure message.
+
+Local test builds set `-DVOS_GVISOR=prebuilt`.
+
+## Phases
+
+- **G1, build (done).** `build/gvisor.cmake` with the three modes, the
+  pins, the checksum check and the `gvisor` package component. Acceptance:
+  a `prebuilt` configure on amd64 and on arm64 installs a runsc that prints
+  its version; a wrong checksum fails the configure.
+  Results (2026-12-08, release 20261130.0, a harness project including
+  `build/gvisor.cmake` as `CMakeLists.txt` does):
+  - amd64: `vos-gvisor` holds `runsc`, `gvisor-bin/` and the licence; the
+    installed `runsc --version` prints `release-20261130.0`, and
+    `runsc --rootless --network=none do /bin/echo` runs.
+  - arm64: the same package contents, hash checked; not run (no arm64
+    host or user-mode emulator).
+  - A changed hash digit fails the configure ("HASH mismatch").
+  - `none` and riscv64 (`prebuilt` taken as `none`) add nothing; an
+    unknown `VOS_GVISOR` value fails the configure.
+  - `source`: not run (no docker CLI here); to be run in CI.
+  - Not yet run through the full tree's configure and `bake` image.
+- **G2, launch path.** `units/GvisorBundle.cpp` (bundle writer) and the
+  start, stop and cleanup path in `UnitManager.cpp`, for `Type=simple`,
+  `exec` and `oneshot`; the `[Sandboxed]` section in `UnitLoader`.
+  Measures the two unknowns this phase owns: whether the fs cgroup driver
+  honours `cgroupsPath` (which picks the resources row above) and the
+  service's PID inside the sandbox.
+  Acceptance: unit tests compare generated `config.json` files with
+  expected ones; in QEMU a test unit in the list reports gVisor as its
+  kernel (`dmesg` inside the sandbox), cannot see a host path that is not
+  bound, reaches the network with `host` and only loopback with `none`,
+  and its `MemoryMax=` is enforced on the host cgroup.
+- **G3, directives.** The mapping table above, measured one key at a
+  time (including whether capabilities apply). Acceptance: one QEMU test
+  unit per row.
+- **G4, notify.** The per-unit notify socket. Acceptance: a
+  `Type=notify` test unit reaches `active` only after `READY=1`.
+- **G5, sockets.** With Phase 3's `.socket` units, `--pass-fd`.
+  Acceptance: a socket-activated test unit answers on its port.
+- **G6, real units.** Move the first distro units into `[Sandboxed]` one
+  at a time, each with a boot test in QEMU and then on hardware.
+
+## Open questions
+
+- **`sandbox` networking.** Whether to build the per-unit network
+  namespace setup it needs (see "Network"), and for which units.
+- **Platform.** systrap works everywhere, including QEMU; KVM is faster
+  on bare metal with `/dev/kvm`. A per-board default?
+- **Kernel.** The boards' kernels must be 5.6 or newer (to check per
+  board before G6).

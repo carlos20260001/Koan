@@ -39,6 +39,8 @@ enable_testing()
 add_subdirectory(src)
 
 if(NOT BUILDTOOLS_MODE STREQUAL "1")
+	# Before packages.cmake, which includes CPack.
+	include(build/gvisor.cmake)
 	include(build/packages.cmake)
 	set(BUILDTOOLS_MODE "no" )
 endif()
