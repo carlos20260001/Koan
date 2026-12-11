@@ -6,6 +6,7 @@
 
 #include "ServiceExec.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -13,6 +14,7 @@
 #include <pwd.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -54,7 +56,8 @@ ExecRequest::ExecRequest()
 	schedulingPriority(0),
 	noNewPrivileges(false),
 	ttyVHangup(false),
-	ttyForce(false)
+	ttyForce(false),
+	setListenPid(false)
 {
 }
 
@@ -621,6 +624,39 @@ remove_runtime_directories(const Unit& unit, const std::string& root)
 // #pragma mark - running
 
 
+void
+pass_descriptors(ExecRequest& request, const std::vector<int>& fds,
+	const std::vector<std::string>& names)
+{
+	std::vector<std::string>& environment = request.environment;
+	for (size_t i = 0; i < environment.size();) {
+		const std::string& entry = environment[i];
+		if (entry.compare(0, 11, "LISTEN_FDS=") == 0
+			|| entry.compare(0, 15, "LISTEN_FDNAMES=") == 0
+			|| entry.compare(0, 11, "LISTEN_PID=") == 0)
+			environment.erase(environment.begin() + i);
+		else
+			i++;
+	}
+	request.passDescriptors = fds;
+	request.setListenPid = !fds.empty();
+	if (fds.empty())
+		return;
+
+	char count[32];
+	snprintf(count, sizeof(count), "LISTEN_FDS=%zu", fds.size());
+	environment.push_back(count);
+	std::string joined = "LISTEN_FDNAMES=";
+	for (size_t i = 0; i < fds.size(); i++) {
+		if (i > 0)
+			joined += ":";
+		if (i < names.size())
+			joined += names[i];
+	}
+	environment.push_back(joined);
+}
+
+
 static int
 open_stdio(const StdioSpec& spec, int flags)
 {
@@ -649,7 +685,7 @@ open_stdio(const StdioSpec& spec, int flags)
 */
 static void __attribute__((noreturn))
 child_exec(const ExecRequest& request, char* const* argv, char* const* envp,
-	int statusFd)
+	int statusFd, int* moved, char* listenPid)
 {
 	sigset_t all;
 	sigfillset(&all);
@@ -661,6 +697,7 @@ child_exec(const ExecRequest& request, char* const* argv, char* const* envp,
 		sigaction(sig, &action, NULL);
 
 	int failure = 0;
+
 	if (!request.cgroupProcs.empty()) {
 		int fd = open(request.cgroupProcs.c_str(), O_WRONLY | O_CLOEXEC);
 		if (fd >= 0) {
@@ -678,6 +715,44 @@ child_exec(const ExecRequest& request, char* const* argv, char* const* envp,
 		|| request.output.kind == StdioSpec::TTY
 		|| request.error.kind == StdioSpec::TTY;
 	int tty = -1;
+
+	// Socket activation: the descriptors to pass and the status pipe go
+	// above 2 + count first, so placing them at 3, 4, ... (below) cannot
+	// overwrite one that is still to be placed, and the standard
+	// descriptors cannot overwrite them.
+	size_t passCount = request.passDescriptors.size();
+	if (passCount > 0) {
+		int base = 3 + (int)passCount;
+		int status = fcntl(statusFd, F_DUPFD_CLOEXEC, base);
+		if (status < 0) {
+			failure = errno;
+			goto fail;
+		}
+		statusFd = status;
+		for (size_t i = 0; i < passCount; i++) {
+			moved[i] = fcntl(request.passDescriptors[i], F_DUPFD_CLOEXEC,
+				base);
+			if (moved[i] < 0) {
+				failure = errno;
+				goto fail;
+			}
+		}
+	}
+	if (listenPid != NULL) {
+		// "LISTEN_PID=" is followed by room for the digits
+		char digits[16];
+		int length = 0;
+		unsigned long pid = (unsigned long)syscall(SYS_getpid);
+		do {
+			digits[length++] = (char)('0' + pid % 10);
+			pid /= 10;
+		} while (pid != 0 && length < (int)sizeof(digits));
+		char* end = listenPid + 11;
+		while (length > 0)
+			*end++ = digits[--length];
+		*end = '\0';
+	}
+
 	if (needTty) {
 		if (request.ttyVHangup) {
 			// vhangup() hangs up our own new session too: SIGHUP is
@@ -741,6 +816,14 @@ child_exec(const ExecRequest& request, char* const* argv, char* const* envp,
 	// Nothing of the launch_daemon's own leaks into the service. Marked
 	// close-on-exec rather than closed: statusFd must last until execve().
 	syscall(SYS_close_range, 3, ~0U, 4 /* CLOSE_RANGE_CLOEXEC */);
+
+	// dup2(2) clears FD_CLOEXEC of the new descriptor.
+	for (size_t i = 0; i < passCount; i++) {
+		if (dup2(moved[i], 3 + (int)i) < 0) {
+			failure = errno;
+			goto fail;
+		}
+	}
 
 	for (size_t i = 0; i < request.limits.size(); i++)
 		setrlimit(request.limits[i].first, &request.limits[i].second);
@@ -806,7 +889,14 @@ spawn_process(const ExecRequest& request, int* _pidfd, std::string* error)
 	std::vector<char*> envp;
 	for (size_t i = 0; i < request.environment.size(); i++)
 		envp.push_back(const_cast<char*>(request.environment[i].c_str()));
+	// LISTEN_PID: the child writes its PID into this, its own copy
+	char listenPid[32] = "LISTEN_PID=";
+	if (request.setListenPid)
+		envp.push_back(listenPid);
 	envp.push_back(NULL);
+	// room for the passed descriptors' temporary numbers, allocated here:
+	// the child must not allocate
+	std::vector<int> moved(request.passDescriptors.size() + 1, -1);
 
 	int status[2];
 	if (pipe2(status, O_CLOEXEC) != 0) {
@@ -820,7 +910,8 @@ spawn_process(const ExecRequest& request, int* _pidfd, std::string* error)
 	pid_t pid = (pid_t)syscall(SYS_clone, SIGCHLD, 0, NULL, NULL, 0);
 	if (pid == 0) {
 		close(status[0]);
-		child_exec(request, &argv[0], &envp[0], status[1]);
+		child_exec(request, &argv[0], &envp[0], status[1], &moved[0],
+			request.setListenPid ? listenPid : NULL);
 	}
 	close(status[1]);
 	if (pid < 0) {
@@ -910,6 +1001,191 @@ wait_child(int pidfd, pid_t pid, int64_t timeout, int& exitCode,
 	else
 		exitSignal = info.si_status;
 	return true;
+}
+
+
+// #pragma mark - command lists
+
+
+bool
+run_exec_lines(const Unit& unit, const char* key,
+	const std::vector<std::string>& lines, const UserInfo& user,
+	const std::map<std::string, std::string>& environment,
+	const std::string& logPath, const std::string& cgroupProcs,
+	int64_t timeout, int64_t deadline, std::string* failure)
+{
+	std::string error;
+	for (size_t i = 0; i < lines.size(); i++) {
+		ExecCommand command;
+		if (!parse_exec_line(lines[i], command, &error)) {
+			if (failure != NULL)
+				*failure = std::string(key) + ": " + error;
+			return false;
+		}
+		ExecRequest request;
+		if (!prepare_exec(unit, command, user, environment, logPath,
+				cgroupProcs, request, &error)) {
+			if (failure != NULL)
+				*failure = std::string(key) + ": " + error;
+			return false;
+		}
+		int pidfd;
+		pid_t pid = spawn_process(request, &pidfd, &error);
+		if (pid < 0) {
+			if (command.ignoreFailure)
+				continue;
+			if (failure != NULL)
+				*failure = std::string(key) + ": " + error;
+			return false;
+		}
+
+		int64_t wait = timeout;
+		if (deadline != kInfinity) {
+			int64_t left = deadline - monotonic_microseconds();
+			if (left < 0)
+				left = 0;
+			if (wait == kInfinity || left < wait)
+				wait = left;
+		}
+		int exitCode, exitSignal;
+		if (!wait_child(pidfd, pid, wait, exitCode, exitSignal)) {
+			kill(pid, SIGKILL);
+			wait_child(pidfd, pid, kInfinity, exitCode, exitSignal);
+			if (pidfd >= 0)
+				close(pidfd);
+			if (command.ignoreFailure)
+				continue;
+			if (failure != NULL)
+				*failure = std::string(key) + " timed out";
+			return false;
+		}
+		if (pidfd >= 0)
+			close(pidfd);
+		bool success = exitSignal == 0 && exitCode == 0;
+		if (!success && !command.ignoreFailure) {
+			char reason[128];
+			if (exitSignal != 0) {
+				snprintf(reason, sizeof(reason), "%s killed by signal %d",
+					key, exitSignal);
+			} else {
+				snprintf(reason, sizeof(reason), "%s exited %d", key,
+					exitCode);
+			}
+			if (failure != NULL)
+				*failure = reason;
+			return false;
+		}
+	}
+	return true;
+}
+
+
+int
+parse_signal(const std::string& text)
+{
+	static const struct { const char* name; int number; } kSignals[] = {
+		{ "HUP", SIGHUP }, { "INT", SIGINT }, { "QUIT", SIGQUIT },
+		{ "ILL", SIGILL }, { "TRAP", SIGTRAP }, { "ABRT", SIGABRT },
+		{ "IOT", SIGIOT }, { "BUS", SIGBUS }, { "FPE", SIGFPE },
+		{ "KILL", SIGKILL }, { "USR1", SIGUSR1 }, { "SEGV", SIGSEGV },
+		{ "USR2", SIGUSR2 }, { "PIPE", SIGPIPE }, { "ALRM", SIGALRM },
+		{ "TERM", SIGTERM },
+#ifdef SIGSTKFLT
+		{ "STKFLT", SIGSTKFLT },
+#endif
+		{ "CHLD", SIGCHLD }, { "CONT", SIGCONT }, { "STOP", SIGSTOP },
+		{ "TSTP", SIGTSTP }, { "TTIN", SIGTTIN }, { "TTOU", SIGTTOU },
+		{ "URG", SIGURG }, { "XCPU", SIGXCPU }, { "XFSZ", SIGXFSZ },
+		{ "VTALRM", SIGVTALRM }, { "PROF", SIGPROF }, { "WINCH", SIGWINCH },
+		{ "IO", SIGIO }, { "POLL", SIGPOLL },
+#ifdef SIGPWR
+		{ "PWR", SIGPWR },
+#endif
+		{ "SYS", SIGSYS }, { NULL, 0 }
+	};
+
+	std::string name = trim(text);
+	if (name.empty())
+		return -1;
+	if (isdigit((unsigned char)name[0])) {
+		if (name.size() > 3)
+			return -1;
+		for (size_t i = 0; i < name.size(); i++) {
+			if (!isdigit((unsigned char)name[i]))
+				return -1;
+		}
+		int number = atoi(name.c_str());
+		return number >= 1 && number <= SIGRTMAX ? number : -1;
+	}
+	if (name.compare(0, 3, "SIG") == 0)
+		name.erase(0, 3);
+	for (int i = 0; kSignals[i].name != NULL; i++) {
+		if (name == kSignals[i].name)
+			return kSignals[i].number;
+	}
+	// RTMIN, RTMIN+n, RTMAX, RTMAX-n
+	int base;
+	int sign;
+	if (name.compare(0, 5, "RTMIN") == 0) {
+		base = SIGRTMIN;
+		sign = 1;
+	} else if (name.compare(0, 5, "RTMAX") == 0) {
+		base = SIGRTMAX;
+		sign = -1;
+	} else
+		return -1;
+	if (name.size() == 5)
+		return base;
+	if (name[5] != (sign > 0 ? '+' : '-') || name.size() == 6
+		|| name.size() > 8)
+		return -1;
+	for (size_t i = 6; i < name.size(); i++) {
+		if (!isdigit((unsigned char)name[i]))
+			return -1;
+	}
+	int number = base + sign * atoi(name.c_str() + 6);
+	return number >= SIGRTMIN && number <= SIGRTMAX ? number : -1;
+}
+
+
+std::vector<std::string>
+unapplied_keys(const Unit& unit)
+{
+	// sandboxing and resource control (LAUNCH-DAEMON-UNITS.md, "Execution
+	// environment"): parsed, not applied outside a sandbox
+	static const char* const kPrefixes[] = { "Protect", "Private",
+		"Restrict", "SystemCall", "IPAddress", NULL };
+	static const char* const kKeys[] = { "CapabilityBoundingSet",
+		"AmbientCapabilities", "DeviceAllow", "DevicePolicy",
+		"ReadWritePaths", "ReadOnlyPaths", "InaccessiblePaths", "ExecPaths",
+		"NoExecPaths", "BindPaths", "BindReadOnlyPaths",
+		"TemporaryFileSystem", "LockPersonality", "MemoryDenyWriteExecute",
+		"KeyringMode", "RemoveIPC", "MemoryMax", "MemoryHigh", "CPUQuota",
+		"CPUWeight", "IOWeight", "TasksMax", NULL };
+
+	std::vector<std::string> keys;
+	if (!unit.IsService())
+		return keys;
+	std::vector<std::string> present = unit.file.Keys("Service");
+	for (size_t i = 0; i < present.size(); i++) {
+		const std::string& key = present[i];
+		std::vector<std::string> values = unit.file.Values("Service", key);
+		if (values.empty())
+			continue;
+				// reset by an empty assignment
+		bool enabled;
+		if (parse_bool(values.back(), enabled) && !enabled)
+			continue;
+				// "PrivateTmp=no" asks for nothing
+		bool listed = false;
+		for (int p = 0; kPrefixes[p] != NULL && !listed; p++)
+			listed = key.compare(0, strlen(kPrefixes[p]), kPrefixes[p]) == 0;
+		for (int k = 0; kKeys[k] != NULL && !listed; k++)
+			listed = key == kKeys[k];
+		if (listed)
+			keys.push_back(key + "=");
+	}
+	return keys;
 }
 
 

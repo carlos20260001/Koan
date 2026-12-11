@@ -216,6 +216,17 @@ UnitFile::Words(const std::string& section, const std::string& key) const
 }
 
 
+std::vector<std::pair<std::string, std::string> >
+UnitFile::Entries(const std::string& section) const
+{
+	std::map<std::string, Assignments>::const_iterator found
+		= fSections.find(section);
+	if (found == fSections.end())
+		return Assignments();
+	return found->second;
+}
+
+
 std::vector<std::string>
 UnitFile::Keys(const std::string& section) const
 {

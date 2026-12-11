@@ -59,6 +59,15 @@ BinCommands(LIBS shared FILES launch_roster.cpp)
 # catalog stub
 BinCommands(LIBS localestub FILES dstcheck.cpp)
 
+# unitctl: the launch_daemon's units (docs/koan/LAUNCH-DAEMON-TRIGGERS.md);
+# the protocol and the command line are shared with the launch_daemon
+Application(unitctl
+	SOURCES unitctl.cpp
+		${PROJECT_SOURCE_DIR}/src/servers/launch/units/ControlProtocol.cpp
+	INCLUDES ${PROJECT_SOURCE_DIR}/src/servers/launch/units
+	RDEF haiku-utils.rdef
+)
+
 # translation kit
 BinCommands(LIBS translation FILES translate.cpp)
 BinCommands(LIBS translation icon FILES notify.cpp)

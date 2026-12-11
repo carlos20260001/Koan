@@ -61,6 +61,9 @@ public:
 								Keys(const std::string& section) const;
 			std::vector<std::string>
 								Sections() const;
+			std::vector<std::pair<std::string, std::string> >
+								Entries(const std::string& section) const;
+				// every assignment of the section in order, (key, value)
 
 			void				Assign(const std::string& section,
 									const std::string& key,

@@ -115,6 +115,7 @@ set(BIN_COMMANDS
 	setversion
 	setvolume
 	spamdbm
+	unitctl
 	wakeonlan
 )
 VosKeepTargets(BIN_COMMANDS)

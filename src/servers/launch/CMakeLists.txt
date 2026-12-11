@@ -31,7 +31,15 @@ Server(
 	Worker.cpp
 
 	# systemd unit files (docs/koan/LAUNCH-DAEMON-UNITS.md)
+	units/Calendar.cpp
+	units/ControlProtocol.cpp
+	units/ControlServer.cpp
+	units/DBusClient.cpp
+	units/GvisorBundle.cpp
+	units/PathUnit.cpp
 	units/ServiceExec.cpp
+	units/SocketUnit.cpp
+	units/TimerUnit.cpp
 	units/UnitConditions.cpp
 	units/UnitFile.cpp
 	units/UnitLoader.cpp
@@ -49,7 +57,7 @@ Server(
 	INCLUDES
 	"${CMAKE_SOURCE_DIR}/src/bin/multiuser"
 	"${CMAKE_CURRENT_SOURCE_DIR}/units"
-	LIBS shared crypt systemd
+	LIBS shared crypt
 	RDEF LaunchDaemon.rdef
 )
 

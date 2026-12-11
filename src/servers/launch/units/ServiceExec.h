@@ -78,6 +78,12 @@ struct ExecRequest {
 	std::string			cgroupProcs;
 		// cgroup.procs to join before exec, "" for none
 
+	std::vector<int>	passDescriptors;
+		// socket activation: become descriptors 3, 4, ... of the
+		// process, with FD_CLOEXEC clear
+	bool				setListenPid;
+		// adds LISTEN_PID=<the process's own PID> to the environment
+
 						ExecRequest();
 };
 
@@ -115,6 +121,15 @@ bool prepare_exec(const Unit& unit, const ExecCommand& command,
 	const std::string& logPath, const std::string& cgroupProcs,
 	ExecRequest& request, std::string* error);
 
+/*!	Socket activation (docs/koan/LAUNCH-DAEMON-TRIGGERS.md, "Sockets"):
+	\a fds become descriptors 3, 4, ... of the process, and the
+	environment gets LISTEN_FDS, LISTEN_FDNAMES (\a names joined with ':')
+	and LISTEN_PID, replacing any of them it had. Nothing is passed for an
+	empty \a fds; the variables are removed then.
+*/
+void pass_descriptors(ExecRequest& request, const std::vector<int>& fds,
+	const std::vector<std::string>& names);
+
 /*!	Forks and executes. Returns the pid, or -1 with \a error set; an exec
 	failure is reported here (a status pipe), not as an exit. \a _pidfd gets
 	a pidfd of the child (-1 if the kernel has none).
@@ -141,6 +156,27 @@ bool create_unit_directories(const Unit& unit, const UserInfo& user,
 	const std::string& root = "");
 void remove_runtime_directories(const Unit& unit,
 	const std::string& root = "");
+
+/*!	Runs the command lines \a lines of \a unit's \a key (ExecStartPost=,
+	ExecReload=, ...) one after the other, waiting for each: at most
+	\a timeout (microseconds, kInfinity) per command and until \a deadline
+	(monotonic microseconds, kInfinity for none) for all. A command that
+	fails, or is killed when its time is up, ends the run with \a failure
+	("ExecReload exited 1"), unless it has the "-" prefix.
+*/
+bool run_exec_lines(const Unit& unit, const char* key,
+	const std::vector<std::string>& lines, const UserInfo& user,
+	const std::map<std::string, std::string>& environment,
+	const std::string& logPath, const std::string& cgroupProcs,
+	int64_t timeout, int64_t deadline, std::string* failure);
+
+/*!	A signal by name ("SIGHUP", "HUP", "SIGRTMIN+2") or number; -1 when
+	it is none. */
+int parse_signal(const std::string& text);
+
+/*!	The [Service] keys of \a unit that are accepted and not applied
+	outside a sandbox (sandboxing and resource control), as "Key=". */
+std::vector<std::string> unapplied_keys(const Unit& unit);
 
 int64_t monotonic_microseconds();
 

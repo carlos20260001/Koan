@@ -1,6 +1,7 @@
 # Unit sandboxing with gVisor (plan)
 
-Status: G1 (build) done; G2-G6 planned. Follows Phase 1 of
+Status: G1 (build) done; G2 (launch path) implemented and host-tested,
+its QEMU acceptance not run yet; G3-G6 planned. Follows Phase 1 of
 [LAUNCH-DAEMON-UNITS.md](LAUNCH-DAEMON-UNITS.md).
 
 ## Goal
@@ -36,12 +37,12 @@ Checked against gVisor's documentation and source on 2026-12-08.
 Not stated in the documentation, to be measured before the code relies
 on them:
 
-| Unknown | Measured in |
-|---------|-------------|
-| Whether the fs cgroup driver honours a caller-chosen `linux.cgroupsPath` | G2 |
-| Whether `process.capabilities` is applied to the application | G3 |
-| How a bound `NOTIFY_SOCKET` reaches a service inside the sandbox | G4 |
-| The PID the service has inside the sandbox (expected 1), for `LISTEN_PID` and `$MAINPID` | G2 |
+| Unknown | Measured in | Result |
+|---------|-------------|--------|
+| Whether the fs cgroup driver honours a caller-chosen `linux.cgroupsPath` | G2 | Not settled (no root on the test host). Rootless, runsc took the path as given ("Installing cgroup path /sys/fs/cgroup/<cgroupsPath>") and then skipped cgroup setup ("Skipping cgroup configuration in rootless mode"). G2 uses the fallback: runsc joins the unit's cgroup before exec and gets `--ignore-cgroups` (`kRunscManagesCgroup` in `GvisorBundle.cpp`) |
+| Whether `process.capabilities` is applied to the application | G3 | |
+| How a bound `NOTIFY_SOCKET` reaches a service inside the sandbox | G4 | |
+| The PID the service has inside the sandbox (expected 1), for `LISTEN_PID` and `$MAINPID` | G2 | 1 (`echo $$` in the service, and `runsc ps`) |
 
 ## Which units
 
@@ -189,7 +190,8 @@ Local test builds set `-DVOS_GVISOR=prebuilt`.
     unknown `VOS_GVISOR` value fails the configure.
   - `source`: not run (no docker CLI here); to be run in CI.
   - Not yet run through the full tree's configure and `bake` image.
-- **G2, launch path.** `units/GvisorBundle.cpp` (bundle writer) and the
+- **G2, launch path (implemented; QEMU acceptance not run).**
+  `units/GvisorBundle.cpp` (bundle writer) and the
   start, stop and cleanup path in `UnitManager.cpp`, for `Type=simple`,
   `exec` and `oneshot`; the `[Sandboxed]` section in `UnitLoader`.
   Measures the two unknowns this phase owns: whether the fs cgroup driver
@@ -200,6 +202,80 @@ Local test builds set `-DVOS_GVISOR=prebuilt`.
   kernel (`dmesg` inside the sandbox), cannot see a host path that is not
   bound, reaches the network with `host` and only loopback with `none`,
   and its `MemoryMax=` is enforced on the host cgroup.
+  Results (2026-12-09, runsc release-20261130.0 from the pinned amd64
+  tarball, rootless on an amd64 host without root):
+  - Code: `gvisor_prepare()` writes `config.json` for the command's
+    prepared `ExecRequest` and rewrites the request to start
+    `runsc --root=/run/launch_daemon/runsc --platform=systrap
+    --network=host|none --overlay2=root:memory,size=<bytes>
+    --ignore-cgroups run --bundle=<dir> --pid-file=<dir>/runsc.pid <id>`.
+    The bundle carries args, env, cwd, umask, uid, gid, additional gids,
+    rlimits, `noNewPrivileges` and the host name; the host process keeps
+    stdio, nice, OOM score, I/O and CPU scheduling and the unit's cgroup.
+    A missing runsc fails the unit with "gVisor not installed". Other
+    types fail with "Type=... is not supported for [Sandboxed] units
+    yet". `ExecStartPre=`, `ExecStartPost=`, `ExecStop=` and
+    `ExecStopPost=` still run on the host, logged; the keys of later
+    phases are logged per start.
+  - `launch_unit_test`: `[Sandboxed]` parsing and the overlap with
+    `[Provided]`, two golden `config.json` files compared byte for byte,
+    the request rewrite, `X-GvisorOverlaySize=` (`128M`, `64MiB`, bytes;
+    invalid values fail the unit), the missing runsc. 273 checks pass.
+  - End to end (`LAUNCH_UNIT_TEST_RUNSC` set, `--rootless` added): a
+    oneshot bundle exits 7 and runsc returns 7; inside, `$$` is 1, `dmesg`
+    starts "Starting gVisor...", the host name is the one given,
+    `/proc/<test's host PID>` does not exist, a write to `/tmp` succeeds
+    and does not reach the host, a write to the bound `RuntimeDirectory=`
+    does. A running unit stopped with `runsc kill <id> 15` ran its TERM
+    trap and runsc returned its exit status 42; afterwards the container
+    was gone and cleanup left nothing under `--root`. 300 checks pass.
+  - Root filesystem: with `root.readonly` true runsc puts no overlay on
+    the root and every write fails with EROFS; with it false and
+    `--overlay2=root:memory` writes go to the overlay and not to the host.
+    The bundle sets it false. Without a memory overlay (the default
+    `root:self`) rootless runsc failed to create its filestore for a root
+    of `/`.
+  - Overlay size: `--overlay2=root:memory,size=1M` (also `1m`, `1048576`)
+    let 1 MiB be written, then ENOSPC; `df /` showed 1.0M. The bundle
+    passes bytes.
+  - Bind mounts: runsc cannot create a missing mount point in the
+    read-only host root (`mkdir ... permission denied`), so the writable
+    directories are bound at their own path, which exists once the
+    launch_daemon has created them.
+  - Signals: `runsc run` does not forward them. SIGTERM or SIGHUP to it
+    made it exit 255 without the service seeing the signal, and left the
+    container in state "stopped" on disk; SIGINT was ignored. A later
+    `runsc run` with the same ID then fails ("container already exists"),
+    so the launch_daemon runs `runsc delete --force <id>` before each
+    start (it exits 0 when there is no container). `runsc kill <id> <n>`
+    (numbers accepted, `--all` for every process) reaches the service.
+  - Exit and cleanup: `runsc run` exits with the service's status, 128+n
+    when it was killed by signal n (137 after `runsc kill ... KILL`), and
+    deletes its container when the service exits.
+  - `--pid-file` holds the host PID of the sandbox process, not of the
+    service.
+  - Container IDs: runsc refused `a@b.service` ("invalid container id");
+    the ID is the unit name with bytes outside `[A-Za-z0-9.-]` written as
+    `_XX`.
+  - Network: `--network=none` showed only `lo` in `/proc/net/dev`,
+    `--network=host` the host's interfaces.
+  - User settings: uid 1000, gid 1001, additional gids, umask 0077,
+    `RLIMIT_NOFILE` 1024/4096 and `NoNewPrivs: 1` were all in effect inside.
+  - Host name: without the OCI `hostname` field it was empty inside (with
+    or without a uts namespace); the bundle sets the host's.
+  - Known limits:
+    - A service that exits with a status of 129 to 192 itself is taken
+      as killed by signal (status - 128), since `runsc run` reports a
+      signal death that way. This matters for `SuccessExitStatus=` and
+      `Restart=`. Telling them apart needs the container's own exit
+      record (to look at with `runsc wait`/`runsc state` in G3).
+    - Arguments and environment values go into `config.json` as bytes;
+      invalid UTF-8 in them is not rejected and would be altered by the
+      JSON decoder.
+  - Not measured: cgroup placement and limits as root (see the unknowns
+    table), the root-only `/etc` writes through the overlay (rootless,
+    `/etc` was not writable by the sandbox's root), arm64, and the QEMU
+    acceptance above (network reachability, `MemoryMax=`).
 - **G3, directives.** The mapping table above, measured one key at a
   time (including whether capabilities apply). Acceptance: one QEMU test
   unit per row.

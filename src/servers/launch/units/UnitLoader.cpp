@@ -35,6 +35,7 @@ Unit::Unit()
 	found(false),
 	masked(false),
 	provided(false),
+	sandboxed(false),
 	defaultDependencies(true)
 {
 }
@@ -43,7 +44,9 @@ Unit::Unit()
 bool
 Unit::Startable() const
 {
-	return found && !masked && !provided && (IsService() || IsTarget());
+	return found && !masked && !provided
+		&& (IsService() || IsTarget() || IsTimer() || IsSocket()
+			|| IsPath());
 }
 
 
@@ -127,6 +130,13 @@ UnitLoader::SetProvided(const std::vector<std::string>& patterns)
 }
 
 
+void
+UnitLoader::SetSandboxed(const std::vector<std::string>& patterns)
+{
+	fSandboxed = patterns;
+}
+
+
 bool
 UnitLoader::ReadConfiguration(const std::string& path)
 {
@@ -134,19 +144,24 @@ UnitLoader::ReadConfiguration(const std::string& path)
 	if (!stream)
 		return false;
 	std::string line;
-	bool provided = false;
+	std::vector<std::string>* list = NULL;
 	while (std::getline(stream, line)) {
 		line = trim(line);
 		if (line.empty() || line[0] == '#' || line[0] == ';')
 			continue;
 		if (line[0] == '[') {
-			provided = line == "[Provided]";
+			if (line == "[Provided]")
+				list = &fProvided;
+			else if (line == "[Sandboxed]")
+				list = &fSandboxed;
+			else
+				list = NULL;
 			continue;
 		}
-		if (!provided)
+		if (list == NULL)
 			continue;
 		std::vector<std::string> words = split_words(line);
-		fProvided.insert(fProvided.end(), words.begin(), words.end());
+		list->insert(list->end(), words.begin(), words.end());
 	}
 	return true;
 }
@@ -164,6 +179,17 @@ UnitLoader::_IsProvided(const std::string& name) const
 {
 	for (size_t i = 0; i < fProvided.size(); i++) {
 		if (glob_match(fProvided[i], name))
+			return true;
+	}
+	return false;
+}
+
+
+bool
+UnitLoader::_IsSandboxed(const std::string& name) const
+{
+	for (size_t i = 0; i < fSandboxed.size(); i++) {
+		if (glob_match(fSandboxed[i], name))
 			return true;
 	}
 	return false;
@@ -210,6 +236,29 @@ UnitLoader::_FindFragment(const std::string& name, std::string& path,
 		return true;
 	}
 	return false;
+}
+
+
+void
+UnitLoader::Forget(const std::string& name)
+{
+	std::map<std::string, Unit*>::iterator found = fUnits.find(name);
+	if (found == fUnits.end())
+		return;
+	Unit* unit = found->second;
+	for (std::map<std::string, Unit*>::const_iterator iterator
+			= fUnits.begin(); iterator != fUnits.end(); iterator++) {
+		if (iterator->second == unit && iterator->first != name)
+			return;
+				// an alias names it too: kept
+	}
+	fUnits.erase(found);
+	fAliases.erase(name);
+	std::vector<Unit*>::iterator owned = std::find(fOwned.begin(),
+		fOwned.end(), unit);
+	if (owned != fOwned.end())
+		fOwned.erase(owned);
+	delete unit;
 }
 
 
@@ -280,6 +329,8 @@ UnitLoader::Load(const std::string& name)
 	unit->found = found;
 	unit->masked = masked;
 	unit->provided = _IsProvided(name);
+	unit->sandboxed = !unit->provided && _IsSandboxed(name);
+		// a unit in both lists is provided; Transaction() logs it
 	unit->specifiers.unitName = name;
 	unit->specifiers.prefix = prefix;
 	unit->specifiers.instance = instance;
@@ -303,6 +354,35 @@ UnitLoader::Load(const std::string& name)
 
 	unit->defaultDependencies
 		= unit->file.Bool("Unit", "DefaultDependencies", true);
+	if (unit->IsTimer()) {
+		std::string service = unit->file.Value("Timer", "Unit");
+		if (service.empty()) {
+			service = prefix + (instance.empty() ? "" : "@" + instance)
+				+ ".service";
+		}
+		unit->triggers = expand_specifiers(service, unit->specifiers);
+	}
+	if (unit->IsSocket()) {
+		std::string service;
+		if (unit->file.Bool("Socket", "Accept", false))
+			service = prefix + "@.service";
+		else {
+			service = unit->file.Value("Socket", "Service");
+			if (service.empty()) {
+				service = prefix + (instance.empty() ? "" : "@" + instance)
+					+ ".service";
+			}
+		}
+		unit->triggers = expand_specifiers(service, unit->specifiers);
+	}
+	if (unit->IsPath()) {
+		std::string service = unit->file.Value("Path", "Unit");
+		if (service.empty()) {
+			service = prefix + (instance.empty() ? "" : "@" + instance)
+				+ ".service";
+		}
+		unit->triggers = expand_specifiers(service, unit->specifiers);
+	}
 	_ReadDependencies(unit);
 	return unit;
 }
@@ -407,6 +487,22 @@ UnitLoader::_ReadDependencies(Unit* unit)
 			unit->after.insert("sysinit.target");
 			unit->after.insert("basic.target");
 		}
+		if (unit->IsTimer()) {
+			// docs/koan/LAUNCH-DAEMON-TRIGGERS.md: before timers.target
+			// (which wants it, see Transaction()), after sysinit.target
+			unit->before.insert("timers.target");
+			unit->after.insert("sysinit.target");
+		}
+		if (unit->IsSocket()) {
+			// the same with sockets.target
+			unit->before.insert("sockets.target");
+			unit->after.insert("sysinit.target");
+		}
+		if (unit->IsPath()) {
+			// and with paths.target
+			unit->before.insert("paths.target");
+			unit->after.insert("sysinit.target");
+		}
 		unit->conflicts.insert("shutdown.target");
 		unit->before.insert("shutdown.target");
 	}
@@ -481,8 +577,13 @@ UnitLoader::Transaction(const std::string& start,
 			continue;
 		}
 		units.push_back(unit);
-		if (unit->provided)
+		if (unit->provided) {
+			if (log != NULL && _IsSandboxed(unit->name)) {
+				log->push_back(unit->name
+					+ ": in [Provided] and [Sandboxed], taken as provided");
+			}
 			continue;
+		}
 
 		std::set<std::string> pulled(unit->wants);
 		pulled.insert(unit->requirements.begin(), unit->requirements.end());
@@ -492,11 +593,54 @@ UnitLoader::Transaction(const std::string& start,
 		}
 	}
 
-	// A target waits for the units it pulls in, unless they opt out of
-	// default dependencies (systemd.target(5)).
 	std::set<std::string> inTransaction;
 	for (size_t i = 0; i < units.size(); i++)
 		inTransaction.insert(units[i]->name);
+
+	// A timer with default dependencies is wanted by timers.target: when
+	// both are in the transaction, the target wants the timer (and so
+	// waits for it below).
+	Unit* timers = Find("timers.target");
+	if (timers != NULL
+		&& inTransaction.find(timers->name) != inTransaction.end()) {
+		for (size_t i = 0; i < units.size(); i++) {
+			if (units[i]->IsTimer() && units[i]->defaultDependencies
+				&& !units[i]->provided)
+				timers->wants.insert(units[i]->name);
+		}
+	}
+	// The same for path units and paths.target.
+	Unit* paths = Find("paths.target");
+	if (paths != NULL
+		&& inTransaction.find(paths->name) != inTransaction.end()) {
+		for (size_t i = 0; i < units.size(); i++) {
+			if (units[i]->IsPath() && units[i]->defaultDependencies
+				&& !units[i]->provided)
+				paths->wants.insert(units[i]->name);
+		}
+	}
+	// The same for sockets and sockets.target. A service that one of the
+	// transaction's Accept=no socket units starts is ordered after it: its
+	// sockets are bound before it runs.
+	Unit* sockets = Find("sockets.target");
+	bool socketsTarget = sockets != NULL
+		&& inTransaction.find(sockets->name) != inTransaction.end();
+	for (size_t i = 0; i < units.size(); i++) {
+		Unit* socket = units[i];
+		if (!socket->IsSocket() || socket->provided)
+			continue;
+		if (socketsTarget && socket->defaultDependencies)
+			sockets->wants.insert(socket->name);
+		if (socket->file.Bool("Socket", "Accept", false))
+			continue;
+		Unit* service = Find(socket->triggers);
+		if (service != NULL && service != socket
+			&& inTransaction.find(service->name) != inTransaction.end())
+			service->after.insert(socket->name);
+	}
+
+	// A target waits for the units it pulls in, unless they opt out of
+	// default dependencies (systemd.target(5)).
 	for (size_t i = 0; i < units.size(); i++) {
 		Unit* target = units[i];
 		if (!target->IsTarget() || !target->defaultDependencies)

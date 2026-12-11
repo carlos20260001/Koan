@@ -28,7 +28,16 @@ struct Unit {
 	bool				found;
 	bool				masked;
 	bool				provided;
+	bool				sandboxed;
+		// in [Sandboxed] and not provided: runs inside gVisor's runsc
+		// (docs/koan/LAUNCH-DAEMON-GVISOR.md)
 	bool				defaultDependencies;
+	std::string			triggers;
+		// for a .timer: the service it starts (Unit=, or the timer's
+		// name with .service); for a .socket: Service=, or the socket's
+		// name with .service, or with Accept=yes the template
+		// "<prefix>@.service"; for a .path: Unit=, or the path unit's
+		// name with .service
 
 	UnitFile			file;
 	Specifiers			specifiers;
@@ -46,8 +55,12 @@ struct Unit {
 
 			bool		IsService() const { return type == "service"; }
 			bool		IsTarget() const { return type == "target"; }
+			bool		IsTimer() const { return type == "timer"; }
+			bool		IsSocket() const { return type == "socket"; }
+			bool		IsPath() const { return type == "path"; }
 			bool		Startable() const;
-				// in the transaction and run by us (service or target)
+				// in the transaction and run by us (service, target,
+				// timer, socket or path)
 };
 
 
@@ -64,8 +77,11 @@ public:
 				// relative to the root, first match wins
 			void				SetProvided(
 									const std::vector<std::string>& patterns);
+			void				SetSandboxed(
+									const std::vector<std::string>& patterns);
 			bool				ReadConfiguration(const std::string& path);
-				// [Provided] patterns, one per line or several per line
+				// [Provided] and [Sandboxed] patterns, one per line or
+				// several per line
 
 			Unit*				Load(const std::string& name);
 			Unit*				Find(const std::string& name) const;
@@ -92,6 +108,12 @@ public:
 
 			std::string			Canonical(const std::string& name) const;
 
+			/*!	Drops a unit loaded by its own name (no alias points to
+				it), such as an Accept=yes instance that stopped. Pointers
+				to it become invalid.
+			*/
+			void				Forget(const std::string& name);
+
 private:
 			std::string			_Path(const std::string& relative) const;
 			bool				_FindFragment(const std::string& name,
@@ -102,10 +124,12 @@ private:
 			void				_ReadDirectoryDependencies(Unit* unit,
 									const std::string& name);
 			bool				_IsProvided(const std::string& name) const;
+			bool				_IsSandboxed(const std::string& name) const;
 
 			std::string			fRoot;
 			std::vector<std::string> fSearchPath;
 			std::vector<std::string> fProvided;
+			std::vector<std::string> fSandboxed;
 			std::map<std::string, Unit*> fUnits;
 				// every name, aliases too
 			std::map<std::string, std::string> fAliases;

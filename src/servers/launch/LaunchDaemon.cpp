@@ -2081,14 +2081,27 @@ LaunchDaemon::_StartSession(const char* login)
 
 #ifdef __VOS__
 static int sStopPipe[2] = { -1, -1 };
+	// SIGTERM writes kStopByte, SIGHUP kReloadByte
+static const char kStopByte = 1;
+static const char kReloadByte = 2;
 
 
 static void
 stop_signal_handler(int)
 {
-	char byte = 1;
+	char byte = kStopByte;
 	if (write(sStopPipe[1], &byte, 1) < 0) {
 		// a stop is already pending
+	}
+}
+
+
+static void
+reload_signal_handler(int)
+{
+	char byte = kReloadByte;
+	if (write(sStopPipe[1], &byte, 1) < 0) {
+		// the pipe is full: reloads are pending
 	}
 }
 
@@ -2097,7 +2110,8 @@ stop_signal_handler(int)
 	(docs/koan/LAUNCH-DAEMON-UNITS.md), on the same queue and workers as
 	the launch files' jobs. launch_init sends SIGTERM to shut down; the
 	units stop in the reverse of their start order before the launch_daemon
-	exits.
+	exits. SIGHUP reads the unit files again (daemon-reload,
+	docs/koan/LAUNCH-DAEMON-TRIGGERS.md, "Reload").
 */
 void
 LaunchDaemon::_StartUnits()
@@ -2137,16 +2151,28 @@ LaunchDaemon::_StartUnits()
 
 	if (pipe2(sStopPipe, O_CLOEXEC) != 0)
 		return;
+	// the handlers never block on a full pipe
+	fcntl(sStopPipe[1], F_SETFL, O_NONBLOCK);
 	struct sigaction action;
 	memset(&action, 0, sizeof(action));
 	action.sa_handler = stop_signal_handler;
 	sigaction(SIGTERM, &action, NULL);
+	action.sa_handler = reload_signal_handler;
+	sigaction(SIGHUP, &action, NULL);
 
 	units::UnitManager* manager = fUnitManager;
 	std::thread([manager]() {
-		char byte;
-		while (read(sStopPipe[0], &byte, 1) < 0 && errno == EINTR)
-			;
+		while (true) {
+			char byte;
+			ssize_t bytes = read(sStopPipe[0], &byte, 1);
+			if (bytes < 0 && errno == EINTR)
+				continue;
+			if (bytes == 1 && byte == kReloadByte) {
+				manager->DaemonReload();
+				continue;
+			}
+			break;
+		}
 		manager->StopAll();
 		fflush(stdout);
 		_exit(0);

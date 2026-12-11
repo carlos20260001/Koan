@@ -9,6 +9,14 @@ set(_UNITS "${CMAKE_SOURCE_DIR}/src/servers/launch/units")
 
 add_executable(launch_unit_test
 	units/launch_unit_test.cpp
+	"${_UNITS}/Calendar.cpp"
+	"${_UNITS}/ControlProtocol.cpp"
+	"${_UNITS}/ControlServer.cpp"
+	"${_UNITS}/DBusClient.cpp"
+	"${_UNITS}/GvisorBundle.cpp"
+	"${_UNITS}/PathUnit.cpp"
+	"${_UNITS}/SocketUnit.cpp"
+	"${_UNITS}/TimerUnit.cpp"
 	"${_UNITS}/UnitFile.cpp"
 	"${_UNITS}/UnitLoader.cpp"
 	"${_UNITS}/UnitConditions.cpp"
