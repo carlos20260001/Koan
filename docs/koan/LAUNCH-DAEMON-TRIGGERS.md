@@ -185,7 +185,7 @@ launch_daemon were not run (no QEMU run).
 | `RemoveOnStop=` | remove the socket files and FIFOs when the unit stops (default no) |
 | `Symlinks=` | symbolic links to the first Unix socket path, created at start, removed at stop |
 | `Backlog=` | listen backlog (default `SOMAXCONN`) |
-| `BindIPv6Only=` | `default`, `both`, `ipv6-only` for port-only addresses |
+| `BindIPv6Only=` | `default`, `both`, `ipv6-only` for port-only addresses; a boolean is accepted too, as unit files in the wild use it (`BindIPv6Only=yes`): true (`yes`, `true`, `on`, `1`) means `ipv6-only`, false (`no`, `false`, `off`, `0`) means `both` |
 | `ReusePort=`, `FreeBind=`, `Transparent=`, `Broadcast=`, `KeepAlive=`, `NoDelay=`, `PassCredentials=`, `PassSecurity=`, `ReceiveBuffer=`, `SendBuffer=`, `Mark=`, `IPTOS=`, `IPTTL=`, `Priority=` | the matching socket options |
 | `FileDescriptorName=` | the name of this unit's descriptors (default the unit's name) |
 | `BindToDevice=` | bind to that network interface |
@@ -232,7 +232,8 @@ Implementation (`src/servers/launch/units/`):
   after the bind (before `listen()`); without `SocketGroup=` the group is
   left as created. `BindIPv6Only=default` leaves the kernel's setting
   (`net.ipv6.bindv6only`), `both` and `ipv6-only` set `IPV6_V6ONLY`; a
-  port alone falls back to IPv4 any when the system has no IPv6.
+  boolean (the words `parse_bool()` accepts) is stored as `ipv6-only`
+  when true and `both` when false; a port alone falls back to IPv4 any when the system has no IPv6.
   `BindToDevice=` and `BindIPv6Only=` that the kernel refuses fail the
   unit like a bind failure; the other socket options are logged when
   refused. IP stream sockets get `SO_REUSEADDR`. FIFOs are opened read

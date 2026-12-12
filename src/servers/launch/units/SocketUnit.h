@@ -107,6 +107,9 @@ public:
 									{ return fMaxConnections; }
 			const std::string&	DescriptorName() const
 									{ return fDescriptorName; }
+			const std::string&	BindIPv6Only() const
+									{ return fBindIPv6Only; }
+				// "default", "both" or "ipv6-only"
 			const std::vector<ListenAddress>& Addresses() const
 									{ return fAddresses; }
 

@@ -417,11 +417,17 @@ SocketUnit::Configure(const Unit& unit, std::string* error,
 		}
 	}
 
+	// default, both or ipv6-only; a boolean is accepted too: true means
+	// ipv6-only, false means both (LAUNCH-DAEMON-TRIGGERS.md, [Socket])
 	fBindIPv6Only = file.Value("Socket", "BindIPv6Only", "default");
 	if (fBindIPv6Only != "default" && fBindIPv6Only != "both"
-		&& fBindIPv6Only != "ipv6-only")
-		return fail(error, "invalid BindIPv6Only= value '" + fBindIPv6Only
-			+ "'");
+		&& fBindIPv6Only != "ipv6-only") {
+		bool only;
+		if (!parse_bool(fBindIPv6Only, only))
+			return fail(error, "invalid BindIPv6Only= value '"
+				+ fBindIPv6Only + "'");
+		fBindIPv6Only = only ? "ipv6-only" : "both";
+	}
 
 	fBindToDevice = expand_specifiers(file.Value("Socket", "BindToDevice"),
 		unit.specifiers);

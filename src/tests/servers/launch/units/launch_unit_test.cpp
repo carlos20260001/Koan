@@ -2494,6 +2494,10 @@ test_socket_configure()
 			"Symlinks=: not an absolute path" },
 		{ "[Socket]\nListenStream=80\nBindIPv6Only=sometimes\n",
 			"invalid BindIPv6Only=" },
+		{ "[Socket]\nListenStream=80\nBindIPv6Only=ipv4-only\n",
+			"invalid BindIPv6Only=" },
+		{ "[Socket]\nListenStream=80\nBindIPv6Only=yes please\n",
+			"invalid BindIPv6Only=" },
 		{ "[Socket]\nListenStream=80\nBindToDevice=averyveryverylongname\n",
 			"invalid BindToDevice=" },
 		{ "[Socket]\nListenStream=80\nKeepAlive=perhaps\n",
@@ -2533,6 +2537,39 @@ test_socket_configure()
 	CHECK(socket.Configure(unit, &error, &notes));
 	CHECK(notes.size() == 1 && notes[0].find("Symlinks= not applied")
 		!= std::string::npos);
+	CHECK(socket.BindIPv6Only() == "ipv6-only");
+
+	// BindIPv6Only=: the three values, and booleans (true means
+	// ipv6-only, false means both)
+	struct BindValue {
+		const char*	value;
+		const char*	result;
+	};
+	static const BindValue kBindValues[] = {
+		{ "default", "default" },
+		{ "both", "both" },
+		{ "ipv6-only", "ipv6-only" },
+		{ "yes", "ipv6-only" },
+		{ "true", "ipv6-only" },
+		{ "on", "ipv6-only" },
+		{ "1", "ipv6-only" },
+		{ "no", "both" },
+		{ "false", "both" },
+		{ "off", "both" },
+		{ "0", "both" },
+	};
+	for (size_t i = 0; i < sizeof(kBindValues) / sizeof(kBindValues[0]);
+			i++) {
+		timer_unit(unit, "bind.socket", std::string("[Socket]\n"
+			"ListenStream=80\nBindIPv6Only=") + kBindValues[i].value + "\n");
+		SocketUnit bind;
+		CHECK(bind.Configure(unit, &error));
+		CHECK(bind.BindIPv6Only() == kBindValues[i].result);
+	}
+	timer_unit(unit, "bind.socket", "[Socket]\nListenStream=80\n");
+	SocketUnit unset;
+	CHECK(unset.Configure(unit, &error));
+	CHECK(unset.BindIPv6Only() == "default");
 
 	// SocketUser= and SocketGroup= resolve names and numbers (applying
 	// another owner needs root; see test_socket_open())
@@ -2750,6 +2787,20 @@ test_socket_open()
 			CHECK(connect_inet(port) < 0);
 		}
 		only.Close();
+
+		// BindIPv6Only=yes is ipv6-only
+		port = free_port(AF_INET6);
+		timer_unit(wrong, "v6yes.socket", "[Socket]\nListenStream="
+			+ number(port) + "\nBindIPv6Only=yes\n");
+		SocketUnit onlyYes;
+		CHECK(onlyYes.Configure(wrong, &error));
+		CHECK(onlyYes.Open(&error));
+		if (onlyYes.IsOpen()) {
+			CHECK(socket_option(onlyYes.Descriptors()[0], IPPROTO_IPV6,
+				IPV6_V6ONLY) == 1);
+			CHECK(connect_inet(port) < 0);
+		}
+		onlyYes.Close();
 
 		// an interface (% is written %% in unit files: specifiers)
 		timer_unit(wrong, "scope.socket",
