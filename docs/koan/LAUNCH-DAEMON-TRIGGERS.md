@@ -464,12 +464,16 @@ equivalent bin directory) that talks to the running launch_daemon:
 | `unitctl restart <unit>` | stop, then start |
 | `unitctl reload <unit>` | reload (above) |
 | `unitctl daemon-reload` | the same as SIGHUP to the launch_daemon |
+| `unitctl security status` | the sandboxes of the machine for `[Sandboxed]` units: runsc and its version, whether KVM is usable (and why not), the mode a start gets now with its label, and the running `[Sandboxed]` units per mode ([LAUNCH-DAEMON-GVISOR.md](LAUNCH-DAEMON-GVISOR.md), "unitctl security") |
+| `unitctl security list` | one line per running `[Sandboxed]` unit: name, mode, label, PID, vPID |
+| `unitctl sc-service <unit>` | one unit's sandbox: whether it is in `[Sandboxed]`; running: mode, label, PID, vPID, since when, and the reason of a fallback; otherwise the mode of its next start |
 
 - The launch_daemon listens on a Unix stream socket in
   `/run/launch_daemon/` with mode 0600, owned by root; it checks the
   peer's credentials and refuses commands that change units from any
-  user but root. `list` and `status` are allowed to every user only if
-  the socket is made readable to them (it is not by default).
+  user but root. `list`, `status` and the read-only security commands are
+  allowed to every user only if the socket is made readable to them (it
+  is not by default).
 - The protocol is the implementation's; it does not need to stay stable
   between versions of the tree.
 - Exit status: 0 on success, 1 on failure with the reason on stderr, 2
@@ -490,7 +494,10 @@ Implementation:
   (`\\`, `\t`, `\n`, `\xHH` for other control characters): `unit` name
   state pid since next path triggers reason, `note` text (a key not
   applied, of the unit before it), and one final `ok` or `error` line with
-  a message. Fields are cut to fixed limits (reason 1024 bytes, 64 notes
+  a message. The security commands (G7 of LAUNCH-DAEMON-GVISOR.md) are
+  `security-status`, `security-list` and `sc-service` on the wire and add
+  the records `security`, `machine`, `running` and `sandbox`
+  (`ControlProtocol.h`). Fields are cut to fixed limits (reason 1024 bytes, 64 notes
   of 512 bytes), so each line stays under 16 KiB; the client refuses
   replies over 8 MiB. Times are `CLOCK_REALTIME` microseconds and are
   printed in UTC.

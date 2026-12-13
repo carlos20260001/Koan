@@ -8,7 +8,8 @@
 
 //!	Units of the [Sandboxed] list run inside gVisor's runsc
 //!	(docs/koan/LAUNCH-DAEMON-GVISOR.md, phase G2): an OCI bundle per unit,
-//!	and the ExecRequest of a command rewritten to start runsc on it.
+//!	and the ExecRequest of a command rewritten to start runsc on it, with
+//!	the KVM or the systrap platform (phase G7, "Sandbox modes").
 //!	POSIX only: launch_unit_test runs it on the build host.
 
 
@@ -50,10 +51,12 @@ struct GvisorSetup {
 	rewritten request keeps what applies to the sandbox as a whole (stdio,
 	tty, nice, OOM score, I/O and CPU scheduling, the unit's cgroup) and
 	drops the rest, so nothing is applied twice.
-	Fails with "gVisor not installed" when runsc is missing.
+	\a platform: "kvm" or "systrap".
+	Fails with "runsc not installed" when runsc is missing.
 */
 bool gvisor_prepare(const Unit& unit, const GvisorSetup& setup,
-	ExecRequest& request, std::string* error);
+	ExecRequest& request, std::string* error,
+	const char* platform = "systrap");
 
 /*!	The config.json text for \a request (the request before
 	gvisor_prepare() rewrites it). */
@@ -62,7 +65,8 @@ std::string gvisor_bundle_json(const Unit& unit, const ExecRequest& request);
 /*!	runsc's command line for \a unit, without the command
 	("run --bundle ..."). */
 std::vector<std::string> gvisor_global_flags(const Unit& unit,
-	const GvisorSetup& setup, uint64_t overlaySize);
+	const GvisorSetup& setup, uint64_t overlaySize,
+	const char* platform = "systrap");
 
 /*!	X-GvisorOverlaySize= of [Service] (bytes, or with a K, M, G or T
 	suffix, base 1024), kDefaultOverlaySize without it. */
@@ -100,6 +104,25 @@ void gvisor_exit_status(int& exitCode, int& exitSignal);
 /*!	Log lines for the unit's [Service] keys that G2 does not map into the
 	bundle (applied by later phases or covered by the sandbox). */
 std::vector<std::string> gvisor_unmapped_keys(const Unit& unit);
+
+/*!	Whether a "runsc run" started with --platform=kvm failed before the
+	service ran, so that the start is retried once with systrap. \a exitCode
+	and \a exitSignal: runsc's own exit (before gvisor_exit_status());
+	\a output: what was written to the service's standard error from the
+	start on (runsc writes its own errors there too). The signal is
+	measured, see kRunscOwnFailureStatus in GvisorBundle.cpp.
+*/
+bool gvisor_kvm_start_failed(int exitCode, int exitSignal,
+	const std::string& output);
+
+/*!	runsc's own error line in \a output (for the log), "" without one. */
+std::string gvisor_run_error(const std::string& output);
+
+/*!	"runsc --version"'s version ("release-20261130.0"), "" when runsc
+	cannot be run. Runs runsc once per change of its modification time;
+	its output goes through a file in \a setup.stateRoot.
+*/
+std::string gvisor_version(const GvisorSetup& setup);
 
 /*!	A JSON string literal, quotes included. */
 std::string json_quote(const std::string& text);

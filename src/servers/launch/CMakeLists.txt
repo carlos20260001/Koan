@@ -37,6 +37,7 @@ Server(
 	units/DBusClient.cpp
 	units/GvisorBundle.cpp
 	units/PathUnit.cpp
+	units/SandboxMode.cpp
 	units/ServiceExec.cpp
 	units/SocketUnit.cpp
 	units/TimerUnit.cpp

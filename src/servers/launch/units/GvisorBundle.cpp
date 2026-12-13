@@ -16,6 +16,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <mutex>
+
 
 namespace units {
 
@@ -495,12 +497,12 @@ gvisor_bundle_json(const Unit& unit, const ExecRequest& request)
 
 std::vector<std::string>
 gvisor_global_flags(const Unit& unit, const GvisorSetup& setup,
-	uint64_t overlaySize)
+	uint64_t overlaySize, const char* platform)
 {
 	std::vector<std::string> flags;
 	flags.push_back(setup.runsc);
 	flags.push_back("--root=" + setup.stateRoot);
-	flags.push_back("--platform=systrap");
+	flags.push_back(std::string("--platform=") + platform);
 	flags.push_back(unit.file.Bool("Service", "PrivateNetwork", false)
 		? "--network=none" : "--network=host");
 	char overlay[64];
@@ -562,11 +564,11 @@ write_text(const std::string& path, const std::string& text,
 
 bool
 gvisor_prepare(const Unit& unit, const GvisorSetup& setup,
-	ExecRequest& request, std::string* error)
+	ExecRequest& request, std::string* error, const char* platform)
 {
 	if (access(setup.runsc.c_str(), X_OK) != 0) {
 		if (error != NULL)
-			*error = "gVisor not installed (" + setup.runsc + ")";
+			*error = "runsc not installed (" + setup.runsc + ")";
 		return false;
 	}
 	uint64_t overlaySize;
@@ -586,7 +588,8 @@ gvisor_prepare(const Unit& unit, const GvisorSetup& setup,
 
 	// From here on the request starts runsc; what config.json carries is
 	// not applied to runsc as well.
-	request.arguments = gvisor_global_flags(unit, setup, overlaySize);
+	request.arguments = gvisor_global_flags(unit, setup, overlaySize,
+		platform);
 	request.arguments.push_back("run");
 	request.arguments.push_back("--bundle=" + directory);
 	request.arguments.push_back("--pid-file=" + directory + "/runsc.pid");
@@ -692,6 +695,132 @@ gvisor_cleanup(const Unit& unit, const GvisorSetup& setup)
 	unlink((directory + "/config.json.tmp").c_str());
 	unlink((directory + "/runsc.pid").c_str());
 	rmdir(directory.c_str());
+}
+
+
+// #pragma mark - KVM start failures
+
+
+/*!	How a "runsc run" with --platform=kvm that failed before the service
+	ran is told from a service that ran and failed (G7, measured with runsc
+	release-20261130.0, rootless, KVM_CREATE_VM or KVM_GET_API_VERSION made
+	to fail with EPERM by a seccomp filter around runsc):
+
+	- runsc exited with status 128 (not by a signal), and
+	- its standard error, which is also the service's, has a line that
+	  starts with "running container: ", runsc's own error for "run"
+	  (with --network=none: "running container: starting container:
+	  setting up network: ... the sandbox exited before the container
+	  started", with host: "running container: starting container:
+	  starting root container: ... the sandbox exited before the container
+	  started").
+
+	Neither alone is enough: a service can exit 128 itself (runsc then
+	exits 128 and writes nothing), and runsc's pid file is written in both
+	cases. A service that cannot be executed in the sandbox at all
+	("running container: ... failed to load <path>") meets the signal too;
+	its one retry with systrap then fails the same way.
+*/
+static const int kRunscOwnFailureStatus = 128;
+static const char* const kRunscRunErrorPrefix = "running container: ";
+
+
+std::string
+gvisor_run_error(const std::string& output)
+{
+	size_t prefix = strlen(kRunscRunErrorPrefix);
+	size_t start = 0;
+	std::string found;
+	while (start < output.size()) {
+		size_t end = output.find('\n', start);
+		if (end == std::string::npos)
+			end = output.size();
+		if (output.compare(start, prefix, kRunscRunErrorPrefix) == 0)
+			found = output.substr(start, end - start);
+		start = end + 1;
+	}
+	return found;
+}
+
+
+bool
+gvisor_kvm_start_failed(int exitCode, int exitSignal,
+	const std::string& output)
+{
+	return exitSignal == 0 && exitCode == kRunscOwnFailureStatus
+		&& !gvisor_run_error(output).empty();
+}
+
+
+std::string
+gvisor_version(const GvisorSetup& setup)
+{
+	static std::mutex sLock;
+	static std::string sPath;
+	static struct timespec sModified;
+	static std::string sVersion;
+
+	struct stat info;
+	if (stat(setup.runsc.c_str(), &info) != 0
+		|| access(setup.runsc.c_str(), X_OK) != 0)
+		return "";
+	{
+		std::lock_guard<std::mutex> locker(sLock);
+		if (sPath == setup.runsc && sModified.tv_sec == info.st_mtim.tv_sec
+			&& sModified.tv_nsec == info.st_mtim.tv_nsec)
+			return sVersion;
+	}
+
+	if (!make_directories(setup.stateRoot, 0700))
+		return "";
+	char name[64];
+	snprintf(name, sizeof(name), "/version.%d", (int)getpid());
+	std::string file = setup.stateRoot + name;
+	ExecRequest request;
+	request.path = setup.runsc;
+	request.arguments.push_back(setup.runsc);
+	request.arguments.push_back("--version");
+	request.environment.push_back(kRunscPathVariable);
+	request.workingDirectory = "/";
+	request.output.kind = StdioSpec::FILE_TRUNCATE;
+	request.output.path = file;
+	request.error.kind = StdioSpec::NONE;
+
+	std::string version;
+	int pidfd;
+	pid_t pid = spawn_process(request, &pidfd, NULL);
+	if (pid > 0) {
+		int exitCode, exitSignal;
+		bool done = wait_child(pidfd, pid, kRunscCommandTimeout, exitCode,
+			exitSignal);
+		if (!done) {
+			kill(pid, SIGKILL);
+			wait_child(pidfd, pid, kInfinity, exitCode, exitSignal);
+		}
+		if (pidfd >= 0)
+			close(pidfd);
+		// "runsc version release-20261130.0" on the first line
+		char line[256] = "";
+		FILE* stream = fopen(file.c_str(), "re");
+		if (stream != NULL) {
+			if (fgets(line, sizeof(line), stream) == NULL)
+				line[0] = '\0';
+			fclose(stream);
+		}
+		std::string text = line;
+		static const char* const kPrefix = "runsc version ";
+		if (done && exitCode == 0
+			&& text.compare(0, strlen(kPrefix), kPrefix) == 0) {
+			version = trim(text.substr(strlen(kPrefix)));
+		}
+	}
+	unlink(file.c_str());
+
+	std::lock_guard<std::mutex> locker(sLock);
+	sPath = setup.runsc;
+	sModified = info.st_mtim;
+	sVersion = version;
+	return version;
 }
 
 

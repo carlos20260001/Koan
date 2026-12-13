@@ -20,6 +20,13 @@
 //!	characters), each at most kMaxReplyLine bytes:
 //!		"unit" name state pid since next path triggers reason
 //!		"note" text			(a key not applied, of the unit before it)
+//!		"security" mode running	(a [Sandboxed] unit before it: the mode of
+//!							its start, or with running 0 of the next)
+//!		"machine" runsc version kvm kvm-problem mode
+//!		"running" mode count	(running [Sandboxed] units per mode)
+//!		"sandbox" name member state mode pid vpid since fallback
+//!	(security-status, security-list and sc-service, LAUNCH-DAEMON-GVISOR.md
+//!	"unitctl security"; flags are "0" or "1", unknown numbers -1)
 //!	and ends with exactly one result line, after which the server closes:
 //!		"ok" message, or "error" message
 
@@ -27,6 +34,7 @@
 #include <stdint.h>
 #include <string>
 #include <sys/types.h>
+#include <utility>
 #include <vector>
 
 
@@ -54,7 +62,10 @@ enum ControlCommand {
 	CONTROL_STOP,
 	CONTROL_RESTART,
 	CONTROL_RELOAD,
-	CONTROL_DAEMON_RELOAD
+	CONTROL_DAEMON_RELOAD,
+	CONTROL_SECURITY_STATUS,	// "unitctl security status"
+	CONTROL_SECURITY_LIST,		// "unitctl security list"
+	CONTROL_SC_SERVICE
 };
 
 const char* control_command_name(ControlCommand command);
@@ -62,7 +73,7 @@ ControlCommand control_command(const std::string& name);
 	// CONTROL_INVALID for an unknown name
 bool control_command_takes_unit(ControlCommand command);
 bool control_command_changes_units(ControlCommand command);
-	// everything but list and status: root only
+	// everything but list, status and the security commands: root only
 bool control_command_can_wait(ControlCommand command);
 	// start, stop, restart, reload, daemon-reload: --no-block applies
 
@@ -99,8 +110,53 @@ struct UnitStatus {
 	std::string			reason;			// of a failure, or a skip
 	std::vector<std::string> notApplied;
 		// the keys of the unit that are accepted and not applied
+	std::string			securityMode;
+		// [Sandboxed] units: sandbox_mode_name() of the running start, or
+		// of the next start; "" for other units
+	bool				securityRunning;
+		// securityMode is the running start's
 
 						UnitStatus();
+};
+
+
+/*!	The sandbox modes as shown (docs/koan/LAUNCH-DAEMON-GVISOR.md,
+	"Sandbox modes"): "gvisor-kvm" -> "Virtualized (gVisor, KVM): Hardware
+	Secured", and so on; "none" -> refused. */
+std::string sandbox_mode_label(const std::string& mode);
+
+
+/*!	security-status: the machine's sandboxes. */
+struct SecurityStatus {
+	bool				known;			// the reply had a machine record
+	bool				runsc;			// installed
+	std::string			runscVersion;	// "" when unknown
+	bool				kvm;			// usable
+	std::string			kvmProblem;		// why not
+	std::string			mode;			// what a start would get now
+	std::vector<std::pair<std::string, int> > running;
+		// running [Sandboxed] units per mode
+
+						SecurityStatus();
+};
+
+
+/*!	One [Sandboxed] unit for security-list and sc-service. */
+struct SandboxStatus {
+	std::string			name;
+	bool				member;		// in [Sandboxed]
+	std::string			state;		// as UnitStatus::state
+	std::string			mode;
+		// running: the mode of its start; otherwise the mode a start would
+		// get now; "" for a unit that is not a member
+	pid_t				pid;		// host PID it supervises, -1 for none
+	pid_t				vpid;		// the service's PID inside, -1 unknown
+	int64_t				since;
+		// CLOCK_REALTIME microseconds the sandbox started, -1 not running
+	std::string			fallback;
+		// running: why this start got a weaker mode than gvisor-kvm
+
+						SandboxStatus();
 };
 
 
@@ -108,6 +164,8 @@ struct ControlReply {
 	bool				success;
 	std::string			message;
 	std::vector<UnitStatus> units;
+	SecurityStatus		machine;
+	std::vector<SandboxStatus> sandboxes;
 
 						ControlReply();
 	static	ControlReply Ok(const std::string& message);
@@ -158,7 +216,8 @@ std::string unit_name_argument(const std::string& text);
 
 /*!	The exit status of a command whose exchange \a transported (or not)
 	and got \a reply: 0, 1 on failure, 3 for status of a unit that is not
-	active (reloading counts as active).
+	active (reloading counts as active). sc-service of a unit that is not
+	in [Sandboxed] is 0.
 */
 int unitctl_exit_status(const ControlRequest& request, bool transported,
 	const ControlReply& reply);
@@ -170,6 +229,9 @@ std::string format_duration(int64_t microseconds);
 std::string format_unit_list(const std::vector<UnitStatus>& units);
 std::string format_unit_status(const UnitStatus& status, int64_t now);
 	// \a now: CLOCK_REALTIME microseconds
+std::string format_security_status(const SecurityStatus& status);
+std::string format_security_list(const std::vector<SandboxStatus>& units);
+std::string format_sandbox_service(const SandboxStatus& status, int64_t now);
 
 /*!	unitctl: runs the command line \a arguments against \a socketPath and
 	returns the exit status; what it prints goes to \a output and

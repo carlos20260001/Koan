@@ -115,7 +115,10 @@ UnitRuntime::UnitRuntime()
 	nextUnit(NULL),
 	stateSince(0),
 	reloading(false),
-	reloadPhase(kReloadNone)
+	reloadPhase(kReloadNone),
+	sandboxMode(SANDBOX_NONE),
+	sandboxSince(0),
+	sandboxOutputOffset(-1)
 {
 }
 
@@ -839,32 +842,47 @@ UnitManager::_StartService(UnitRuntime* runtime)
 			_SetState(runtime, UNIT_FAILED, "ExecStart: " + error);
 			return false;
 		}
-		if (unit->sandboxed) {
-			// a container of an earlier run makes "runsc run" fail
-			gvisor_delete(*unit, fGvisor);
-			if (!gvisor_prepare(*unit, fGvisor, request, &error)) {
-				_SetState(runtime, UNIT_FAILED, error);
+		const ExecRequest unsandboxed = request;
+		int pidfd = -1;
+		pid_t pid = -1;
+		int exitCode = -1, exitSignal = 0;
+		// a [Sandboxed] oneshot whose KVM start failed runs this once more
+		for (int attempt = 0; attempt < 2; attempt++) {
+			if (unit->sandboxed) {
+				const char* platform;
+				{
+					std::lock_guard<std::mutex> locker(fLock);
+					platform = sandbox_mode_platform(runtime->sandboxMode);
+				}
+				request = unsandboxed;
+				// a container of an earlier run makes "runsc run" fail
+				gvisor_delete(*unit, fGvisor);
+				if (platform == NULL || !gvisor_prepare(*unit, fGvisor,
+						request, &error, platform)) {
+					_SetState(runtime, UNIT_FAILED,
+						platform == NULL ? kNoSandboxError : error.c_str());
+					return false;
+				}
+			}
+			// socket activation: only ExecStart= gets the descriptors
+			std::vector<int> passed;
+			std::vector<std::string> names;
+			_SocketDescriptors(runtime, passed, names);
+			if (!passed.empty())
+				pass_descriptors(request, passed, names);
+
+			if (unit->sandboxed)
+				_SandboxStarted(runtime, request);
+			pid = spawn_process(request, &pidfd, &error);
+			for (size_t p = 0; p < passed.size(); p++)
+				close(passed[p]);
+			if (pid < 0) {
+				_SetState(runtime, UNIT_FAILED, "ExecStart: " + error);
 				return false;
 			}
-		}
-		// socket activation: only ExecStart= gets the descriptors
-		std::vector<int> passed;
-		std::vector<std::string> names;
-		_SocketDescriptors(runtime, passed, names);
-		if (!passed.empty())
-			pass_descriptors(request, passed, names);
+			if (type != "oneshot" && type != "forking")
+				break;
 
-		int pidfd;
-		pid_t pid = spawn_process(request, &pidfd, &error);
-		for (size_t p = 0; p < passed.size(); p++)
-			close(passed[p]);
-		if (pid < 0) {
-			_SetState(runtime, UNIT_FAILED, "ExecStart: " + error);
-			return false;
-		}
-
-		if (type == "oneshot" || type == "forking") {
-			int exitCode, exitSignal;
 			if (!wait_child(pidfd, pid, timeout, exitCode, exitSignal)) {
 				kill(pid, SIGKILL);
 				wait_child(pidfd, pid, kInfinity, exitCode, exitSignal);
@@ -875,6 +893,12 @@ UnitManager::_StartService(UnitRuntime* runtime)
 			}
 			if (pidfd >= 0)
 				close(pidfd);
+			if (!unit->sandboxed || attempt > 0
+				|| !_KvmStartFailed(runtime, exitCode, exitSignal))
+				break;
+		}
+
+		if (type == "oneshot" || type == "forking") {
 			if (unit->sandboxed)
 				gvisor_exit_status(exitCode, exitSignal);
 			if (!exit_is_success(*unit, exitCode, exitSignal, false)
@@ -969,10 +993,36 @@ UnitManager::_CheckSandboxed(UnitRuntime* runtime, const std::string& type)
 			"Type=" + type + " is not supported for [Sandboxed] units yet");
 		return false;
 	}
-	if (access(fGvisor.runsc.c_str(), X_OK) != 0) {
-		_SetState(runtime, UNIT_FAILED, "gVisor not installed");
+
+	// the mode of this start (LAUNCH-DAEMON-GVISOR.md, "Sandbox modes")
+	std::string retry;
+	{
+		std::lock_guard<std::mutex> locker(fLock);
+		retry = runtime->sandboxRetry;
+		runtime->sandboxRetry.clear();
+	}
+	SandboxChoice choice = _ChooseSandbox();
+	if (!retry.empty() && choice.mode == SANDBOX_GVISOR_KVM) {
+		// the one retry of a failed KVM start
+		choice.mode = SANDBOX_GVISOR_SYSTRAP;
+		choice.fallback = retry;
+	}
+	{
+		std::lock_guard<std::mutex> locker(fLock);
+		runtime->sandboxMode = choice.mode;
+		runtime->sandboxFallback = choice.fallback;
+		runtime->sandboxSince = 0;
+	}
+	if (choice.mode == SANDBOX_NONE) {
+		_Log("%s: refused: %s (runsc: %s)", unit->name.c_str(),
+			kNoSandboxError, fGvisor.runsc.c_str());
+		_SetState(runtime, UNIT_FAILED, kNoSandboxError);
 		return false;
 	}
+	_Log("%s: sandbox %s, %s%s%s", unit->name.c_str(),
+		sandbox_mode_name(choice.mode),
+		sandbox_mode_label(sandbox_mode_name(choice.mode)).c_str(),
+		choice.fallback.empty() ? "" : "; ", choice.fallback.c_str());
 
 	std::vector<std::string> lines = gvisor_unmapped_keys(*unit);
 	for (size_t i = 0; i < lines.size(); i++)
@@ -986,6 +1036,135 @@ UnitManager::_CheckSandboxed(UnitRuntime* runtime, const std::string& type)
 		}
 	}
 	return true;
+}
+
+
+SandboxChoice
+UnitManager::_ChooseSandbox() const
+{
+	return choose_sandbox_mode(system_sandbox_probes(fGvisor.runsc));
+}
+
+
+/*!	Before runsc is spawned: where its standard error goes, to find its
+	own error if a KVM start fails (_KvmStartFailed()). */
+void
+UnitManager::_SandboxStarted(UnitRuntime* runtime, const ExecRequest& request)
+{
+	const StdioSpec& error = request.error.kind == StdioSpec::INHERIT
+		? request.output : request.error;
+	std::string path;
+	int64_t offset = -1;
+	if (error.kind == StdioSpec::FILE_APPEND
+		|| error.kind == StdioSpec::FILE_WRITE
+		|| error.kind == StdioSpec::FILE_TRUNCATE) {
+		path = error.path;
+		struct stat info;
+		offset = error.kind == StdioSpec::FILE_APPEND
+			&& stat(path.c_str(), &info) == 0 ? (int64_t)info.st_size : 0;
+	}
+	std::lock_guard<std::mutex> locker(fLock);
+	runtime->sandboxOutput = path;
+	runtime->sandboxOutputOffset = offset;
+	runtime->sandboxSince = monotonic_microseconds();
+}
+
+
+/*!	Whether the runsc of \a runtime, started with --platform=kvm, failed
+	before the service ran (gvisor_kvm_start_failed(), with what runsc's
+	standard error got since the start). If so, the unit's mode becomes
+	gvisor-systrap with the reason, for the one retry.
+*/
+bool
+UnitManager::_KvmStartFailed(UnitRuntime* runtime, int exitCode,
+	int exitSignal)
+{
+	std::string path;
+	int64_t offset;
+	{
+		std::lock_guard<std::mutex> locker(fLock);
+		if (runtime->sandboxMode != SANDBOX_GVISOR_KVM)
+			return false;
+		path = runtime->sandboxOutput;
+		offset = runtime->sandboxOutputOffset;
+	}
+	if (path.empty() || offset < 0) {
+		if (exitSignal == 0 && exitCode == 128) {
+			_Log("%s: runsc exited 128 with --platform=kvm; its standard "
+				"error is not a file, so a KVM failure cannot be told from "
+				"the service's own exit", runtime->unit->name.c_str());
+		}
+		return false;
+	}
+
+	static const size_t kMaxOutput = 65536;
+	std::string output;
+	int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		struct stat info;
+		if (fstat(fd, &info) == 0 && info.st_size > offset) {
+			int64_t start = std::max<int64_t>(offset,
+				(int64_t)info.st_size - (int64_t)kMaxOutput);
+			char buffer[4096];
+			while (output.size() < kMaxOutput) {
+				ssize_t bytes = pread(fd, buffer, sizeof(buffer),
+					start + output.size());
+				if (bytes < 0 && errno == EINTR)
+					continue;
+				if (bytes <= 0)
+					break;
+				output.append(buffer, bytes);
+			}
+		}
+		close(fd);
+	}
+	if (!gvisor_kvm_start_failed(exitCode, exitSignal, output))
+		return false;
+
+	std::string reason = "KVM start failed: " + gvisor_run_error(output);
+	_Log("%s: runsc failed with --platform=kvm before the service ran (%s); "
+		"retrying once with --platform=systrap", runtime->unit->name.c_str(),
+		gvisor_run_error(output).c_str());
+	std::lock_guard<std::mutex> locker(fLock);
+	runtime->sandboxMode = SANDBOX_GVISOR_SYSTRAP;
+	runtime->sandboxFallback = reason;
+	runtime->sandboxRetry = reason;
+	return true;
+}
+
+
+/*!	Whether runsc of \a runtime runs. Called with the lock held. */
+bool
+UnitManager::_SandboxRunning(const UnitRuntime* runtime) const
+{
+	return runtime->unit->sandboxed && runtime->sandboxSince > 0
+		&& runtime->sandboxMode != SANDBOX_NONE && runtime->mainPid > 0
+		&& !runtime->mainExited;
+}
+
+
+/*!	sc-service and security-list of a [Sandboxed] \a runtime. Called with
+	the lock held. */
+SandboxStatus
+UnitManager::_SandboxStatus(const UnitRuntime* runtime, int64_t monotonic,
+	int64_t realtime) const
+{
+	SandboxStatus status;
+	status.name = runtime->unit->name;
+	status.member = runtime->unit->sandboxed;
+	status.state = _StateName(runtime);
+	if (!status.member)
+		return status;
+	if (_SandboxRunning(runtime)) {
+		status.mode = sandbox_mode_name(runtime->sandboxMode);
+		status.pid = runtime->mainPid;
+		status.vpid = 1;
+			// the sandbox's first process (measured in G2)
+		status.since = realtime - (monotonic - runtime->sandboxSince);
+		status.fallback = runtime->sandboxFallback;
+	} else
+		status.mode = sandbox_mode_name(_ChooseSandbox().mode);
+	return status;
 }
 
 
@@ -1097,6 +1276,25 @@ UnitManager::_HandleMainExit(UnitRuntime* runtime)
 		std::lock_guard<std::mutex> locker(fLock);
 		exitCode = runtime->exitCode;
 		exitSignal = runtime->exitSignal;
+	}
+	if (unit->sandboxed && _KvmStartFailed(runtime, exitCode, exitSignal)) {
+		// the one retry of a failed KVM start, with systrap
+		bool stopping;
+		{
+			std::lock_guard<std::mutex> locker(fLock);
+			stopping = fQuitting || runtime->stopRequested;
+			if (stopping)
+				runtime->sandboxRetry.clear();
+		}
+		if (!stopping) {
+			_SetState(runtime, UNIT_STARTING,
+				"KVM start failed, retrying with systrap");
+			if (!_StartService(runtime)) {
+				_Cleanup(runtime);
+				_StartOnFailure(runtime);
+			}
+			return;
+		}
 	}
 	bool success = exit_is_success(*unit, exitCode, exitSignal, true);
 
@@ -1256,8 +1454,11 @@ void
 UnitManager::_Cleanup(UnitRuntime* runtime)
 {
 	// the sandbox goes first: it has the runtime directories bound
-	if (runtime->unit->sandboxed)
+	if (runtime->unit->sandboxed) {
 		gvisor_cleanup(*runtime->unit, fGvisor);
+		std::lock_guard<std::mutex> locker(fLock);
+		runtime->sandboxSince = 0;
+	}
 	remove_runtime_directories(*runtime->unit);
 	if (!runtime->cgroup.empty()) {
 		std::string killMode = runtime->unit->file.Value("Service",
@@ -2406,6 +2607,12 @@ UnitManager::_HandleControl(const ControlRequest& request,
 				return ControlReply::Ok(message);
 			return ControlReply::Error(message);
 		}
+		case CONTROL_SECURITY_STATUS:
+			return _ControlSecurityStatus();
+		case CONTROL_SECURITY_LIST:
+			return _ControlSecurityList();
+		case CONTROL_SC_SERVICE:
+			return _ControlSandboxService(request.unit);
 		case CONTROL_INVALID:
 			break;
 	}
@@ -2457,6 +2664,9 @@ UnitManager::_Status(const UnitRuntime* runtime, int64_t monotonic,
 	status.triggers = unit->triggers;
 
 	if (unit->IsService() && unit->sandboxed) {
+		status.securityRunning = _SandboxRunning(runtime);
+		status.securityMode = sandbox_mode_name(status.securityRunning
+			? runtime->sandboxMode : _ChooseSandbox().mode);
 		std::vector<std::string> lines = gvisor_unmapped_keys(*unit);
 		for (size_t i = 0; i < lines.size(); i++) {
 			if (lines[i].find("not applied") != std::string::npos) {
@@ -2529,7 +2739,98 @@ UnitManager::_ControlStatus(const std::string& name)
 	status.fragmentPath = unit->fragmentPath;
 	status.triggers = unit->triggers;
 	status.notApplied = unapplied_keys(*unit);
+	if (unit->sandboxed && unit->IsService())
+		status.securityMode = sandbox_mode_name(_ChooseSandbox().mode);
 	reply.units.push_back(status);
+	return reply;
+}
+
+
+/*!	unitctl security status: the machine, and the running [Sandboxed]
+	units per mode. */
+ControlReply
+UnitManager::_ControlSecurityStatus()
+{
+	ControlReply reply = ControlReply::Ok("");
+	SecurityStatus& machine = reply.machine;
+	machine.known = true;
+	machine.runscVersion = gvisor_version(fGvisor);
+		// runs runsc: not under the lock
+	SandboxChoice choice = _ChooseSandbox();
+	machine.runsc = choice.runsc;
+	machine.kvm = kvm_usable(kKvmDevice, &machine.kvmProblem);
+	machine.mode = sandbox_mode_name(choice.mode);
+
+	static const SandboxMode kModes[] = { SANDBOX_GVISOR_KVM,
+		SANDBOX_GVISOR_SYSTRAP };
+	std::lock_guard<std::mutex> locker(fLock);
+	for (size_t m = 0; m < sizeof(kModes) / sizeof(kModes[0]); m++) {
+		int count = 0;
+		for (std::map<std::string, UnitRuntime*>::const_iterator iterator
+				= fRuntimes.begin(); iterator != fRuntimes.end(); iterator++) {
+			if (_SandboxRunning(iterator->second)
+				&& iterator->second->sandboxMode == kModes[m])
+				count++;
+		}
+		machine.running.push_back(std::make_pair(
+			std::string(sandbox_mode_name(kModes[m])), count));
+	}
+	return reply;
+}
+
+
+/*!	unitctl security list: the running [Sandboxed] units. */
+ControlReply
+UnitManager::_ControlSecurityList()
+{
+	ControlReply reply = ControlReply::Ok("");
+	std::lock_guard<std::mutex> locker(fLock);
+	int64_t monotonic = monotonic_microseconds();
+	int64_t realtime = TimerClock::Now().realtime;
+	for (std::map<std::string, UnitRuntime*>::const_iterator iterator
+			= fRuntimes.begin(); iterator != fRuntimes.end(); iterator++) {
+		if (_SandboxRunning(iterator->second)) {
+			reply.sandboxes.push_back(_SandboxStatus(iterator->second,
+				monotonic, realtime));
+		}
+	}
+	return reply;
+}
+
+
+/*!	unitctl sc-service: one unit's sandbox. */
+ControlReply
+UnitManager::_ControlSandboxService(const std::string& name)
+{
+	std::lock_guard<std::mutex> locker(fLock);
+	int64_t monotonic = monotonic_microseconds();
+	int64_t realtime = TimerClock::Now().realtime;
+	ControlReply reply = ControlReply::Ok("");
+	std::map<std::string, UnitRuntime*>::const_iterator found
+		= fRuntimes.find(fLoader->Canonical(name));
+	if (found == fRuntimes.end())
+		found = fRuntimes.find(name);
+	if (found != fRuntimes.end()) {
+		reply.sandboxes.push_back(_SandboxStatus(found->second, monotonic,
+			realtime));
+		return reply;
+	}
+
+	// not part of the boot, nor started since
+	Unit* unit = fLoader->Load(name);
+	if (unit == NULL || (!unit->found && !unit->masked)) {
+		if (unit != NULL)
+			fLoader->Forget(name);
+		return ControlReply::Error("unit " + name + " not found");
+	}
+	SandboxStatus status;
+	status.name = unit->name;
+	status.member = unit->sandboxed;
+	status.state = unit->provided ? unit_state_name(UNIT_PROVIDED)
+		: unit_state_name(UNIT_INACTIVE);
+	if (status.member)
+		status.mode = sandbox_mode_name(_ChooseSandbox().mode);
+	reply.sandboxes.push_back(status);
 	return reply;
 }
 

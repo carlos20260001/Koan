@@ -25,6 +25,7 @@
 #include "DBusClient.h"
 #include "GvisorBundle.h"
 #include "PathUnit.h"
+#include "SandboxMode.h"
 #include "SocketUnit.h"
 #include "TimerUnit.h"
 #include "UnitConditions.h"
@@ -118,6 +119,21 @@ struct UnitRuntime {
 	std::vector<std::string> notes;
 		// keys accepted and not applied, of trigger units
 
+	// [Sandboxed] units (docs/koan/LAUNCH-DAEMON-GVISOR.md, "Sandbox modes")
+	SandboxMode			sandboxMode;
+		// of the current or last start
+	std::string			sandboxFallback;
+		// why that start got a weaker mode than gvisor-kvm
+	int64_t				sandboxSince;
+		// CLOCK_MONOTONIC microseconds runsc was started, 0 when not
+	std::string			sandboxRetry;
+		// set: the next start is the retry of a failed KVM start, with
+		// systrap; the reason
+	std::string			sandboxOutput;
+	int64_t				sandboxOutputOffset;
+		// the file runsc's standard error goes to, -1 offset for none, and
+		// its size at the start: where runsc's own error is looked for
+
 						UnitRuntime();
 						~UnitRuntime();
 };
@@ -162,6 +178,15 @@ private:
 			bool				_StartService(UnitRuntime* runtime);
 			bool				_CheckSandboxed(UnitRuntime* runtime,
 									const std::string& type);
+			void				_SandboxStarted(UnitRuntime* runtime,
+									const ExecRequest& request);
+			bool				_KvmStartFailed(UnitRuntime* runtime,
+									int exitCode, int exitSignal);
+			SandboxChoice		_ChooseSandbox() const;
+			bool				_SandboxRunning(const UnitRuntime* runtime)
+									const;
+			SandboxStatus		_SandboxStatus(const UnitRuntime* runtime,
+									int64_t monotonic, int64_t realtime) const;
 			bool				_RunSynchronous(UnitRuntime* runtime,
 									const char* key, bool stopping = false);
 			void				_WatchMain(UnitRuntime* runtime, pid_t pid,
@@ -224,6 +249,10 @@ private:
 									bool noBlock);
 			ControlReply		_ControlReload(const std::string& name,
 									bool noBlock);
+			ControlReply		_ControlSecurityStatus();
+			ControlReply		_ControlSecurityList();
+			ControlReply		_ControlSandboxService(
+									const std::string& name);
 			UnitRuntime*		_PrepareStart(const std::string& name,
 									std::vector<std::string>& names,
 									std::map<std::string,

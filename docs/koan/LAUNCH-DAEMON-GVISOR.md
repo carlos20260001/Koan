@@ -1,7 +1,8 @@
 # Unit sandboxing with gVisor (plan)
 
-Status: G1 (build) done; G2 (launch path) implemented and host-tested,
-its QEMU acceptance not run yet; G3-G6 planned. Follows Phase 1 of
+Status: G1 (build) done; G2 (launch path) and G7 (sandbox modes)
+implemented and host-tested, their QEMU acceptance not run yet; G3-G6
+planned. Follows Phase 1 of
 [LAUNCH-DAEMON-UNITS.md](LAUNCH-DAEMON-UNITS.md).
 
 ## Goal
@@ -153,7 +154,7 @@ A CMake cache variable chooses where `runsc` comes from:
 
 | `VOS_GVISOR` | What happens |
 |--------------|--------------|
-| `none` (default) | no runsc; `[Sandboxed]` units fail to start with "gVisor not installed" |
+| `none` (default) | no runsc; `[Sandboxed]` units fail to start with "no sandbox available" (G7; "gVisor not installed" before it) |
 | `prebuilt` | downloads the official release tarball for the target arch, checked against a pinned SHA-512 |
 | `source` | builds runsc from a pinned gVisor commit with `make release-tarball` (needs Docker; meant for CI) |
 
@@ -171,6 +172,48 @@ container runs Bazel natively) and needs a `docker` CLI.
 On riscv64 `VOS_GVISOR` is forced to `none` with a configure message.
 
 Local test builds set `-DVOS_GVISOR=prebuilt`.
+
+## Sandbox modes
+
+Each start of a `[Sandboxed]` unit picks the strongest mode the machine
+offers, in this order, and records which one it used:
+
+| Mode | Used when | Label |
+|------|-----------|-------|
+| `gvisor-kvm` | runsc is installed and `/dev/kvm` can be opened read-write by the launch_daemon and answers the KVM API version query (`KVM_GET_API_VERSION`, see the kernel's Documentation/virt/kvm/api.rst) | Virtualized (gVisor, KVM): Hardware Secured |
+| `gvisor-systrap` | runsc is installed, KVM is not usable | Sandboxed (gVisor, systrap): Software Secured |
+| none | runsc is not installed | the unit is refused: it fails with "no sandbox available", and is never run unsandboxed |
+
+- **gVisor modes:** as in "How a sandboxed unit starts", with
+  `--platform=kvm` or `--platform=systrap`. The check runs at each start,
+  so a machine that gains or loses `/dev/kvm` changes mode at the next
+  start. If runsc fails to start the sandbox with `--platform=kvm` before
+  the service runs (runsc exits with an error and the service never
+  started), that start is retried once with `--platform=systrap` and the
+  unit is recorded as `gvisor-systrap`, with the reason in the log.
+  How a failed KVM start is told from a service that ran and failed is
+  measured (G7): runsc exits 128 and its standard error, which is also
+  the service's, has a line starting `running container: `
+  (`kRunscOwnFailureStatus` in `GvisorBundle.cpp`).
+- **PID and vPID:** for every running `[Sandboxed]` unit the launch_daemon
+  knows the host PID of the process it supervises (runsc's) and the vPID,
+  the service's main PID inside its own PID namespace (`1` in both gVisor
+  modes, measured in G2).
+
+### unitctl security
+
+| Command | Shows |
+|---------|-------|
+| `unitctl security status` | the machine: whether runsc is installed (and its version), whether KVM is usable (and why not, if not), and the mode new `[Sandboxed]` starts would get now, with its label; plus how many `[Sandboxed]` units are running in each mode |
+| `unitctl security list` | one line per running `[Sandboxed]` unit: name, mode, label, PID, vPID |
+| `unitctl sc-service <unit>` | one unit: whether it is in `[Sandboxed]`; if running, its mode, label, PID, vPID, since when, and whether this start fell back (KVM not usable, or the KVM start failed) and why; if not running, the mode it would get now |
+
+- These commands only read, so every user may run them where the control
+  socket is readable to them (as `list` and `status`).
+- Exit status as for the other commands; `sc-service` on a unit that is
+  not in `[Sandboxed]` prints that and exits 0.
+- `unitctl status <unit>` of a `[Sandboxed]` unit also gets one
+  `Security:` line with the mode and label.
 
 ## Phases
 
@@ -285,12 +328,75 @@ Local test builds set `-DVOS_GVISOR=prebuilt`.
   Acceptance: a socket-activated test unit answers on its port.
 - **G6, real units.** Move the first distro units into `[Sandboxed]` one
   at a time, each with a boot test in QEMU and then on hardware.
+- **G7, sandbox modes (implemented; QEMU acceptance not run).** The mode
+  choice with fallback, PID/vPID, and `unitctl security status|list`,
+  `unitctl sc-service` ("Sandbox modes" above). Acceptance: host tests for
+  the choice (KVM usable or not, runsc present or not, the KVM start
+  failure falling back) and for the three commands' output; in QEMU
+  without nested KVM a unit runs as `gvisor-systrap`, and on a host with
+  `/dev/kvm` as `gvisor-kvm`.
+  Results (2026-12-13, runsc release-20261130.0 from the pinned amd64
+  tarball, hash checked, rootless on an amd64 host with a usable
+  `/dev/kvm`, without root):
+  - Code: `units/SandboxMode.cpp` holds the choice,
+    `choose_sandbox_mode()`, which takes the probes as functions (runsc
+    installed; KVM usable, with the reason when not; KVM is asked only
+    with runsc installed), and `kvm_usable()`, which opens the device
+    read-write and asks `KVM_GET_API_VERSION` for `KVM_API_VERSION` (12).
+    `UnitManager` chooses at each start in `_CheckSandboxed()`, logs the
+    mode, label and reason, and fails the unit with "no sandbox available"
+    without runsc; `gvisor_prepare()` takes the platform. `unitctl`
+    gets the commands `security-status`, `security-list` and `sc-service`
+    on the wire with the records `security`, `machine`, `running` and
+    `sandbox` (`ControlProtocol.h`); they only read, so the control
+    server lets every user run them.
+  - The KVM failure signal, measured by running runsc under a seccomp
+    filter that makes `KVM_CREATE_VM` or `KVM_GET_API_VERSION` fail with
+    EPERM: runsc exits 128 and writes one line to its standard error,
+    `running container: starting container: ... the sandbox exited before
+    the container started (see the sandbox logs)` (through
+    `setting up network` with `--network=none`, through `starting root
+    container` with `host`); the service writes nothing. A service that
+    exits 128 itself also makes runsc exit 128, without that line. The
+    pid file is written in both cases, so it is no signal. The check is
+    `gvisor_kvm_start_failed()`; the launch_daemon reads what was
+    written to the unit's standard error file since the start. A oneshot
+    is retried within its start; for `simple` and `exec` the exit is
+    seen after the unit became active, and `_HandleMainExit()` runs the
+    start again with systrap (`ExecStartPre=` included).
+  - `launch_unit_test`: every probe combination, `kvm_usable()` on a
+    missing path and on `/dev/null` (`KVM_GET_API_VERSION: Inappropriate
+    ioctl for device`), the platform in runsc's command line, the measured
+    runsc messages against the signal, the retry through a stand-in runsc
+    that fails with `--platform=kvm`, the protocol records, command line,
+    exit statuses and output of the three commands and the `Security:`
+    line, and the client against the fake server. 1868 checks pass (1921
+    with `LAUNCH_UNIT_TEST_RUNSC`), also with
+    `-fsanitize=address,undefined`.
+  - End to end with runsc (`LAUNCH_UNIT_TEST_RUNSC`, `--rootless`):
+    with `--platform=kvm` a oneshot exits 7, `$$` is 1 and `dmesg` starts
+    "Starting gVisor..."; the same bundle with KVM refused by the seccomp
+    filter (the test runs itself with `--kvm-block`) gives the failure
+    signal, and then runs with systrap. A running service under KVM
+    stopped through `runsc kill`, given `--platform=systrap` like every
+    `runsc kill`, ran its TERM trap and runsc returned 42.
+    `runsc --version` printed `runsc version release-20261130.0`.
+  - Known limits:
+    - The signal needs the unit's standard error to be a file (the
+      default, the unit's log); with a terminal or `null` a KVM failure
+      is logged and handled as the service's exit.
+    - runsc's own errors after the service started (a sandbox that dies
+      later) would meet the signal too and restart the unit with systrap
+      once.
+    - A oneshot is not listed by `security list` while it runs: only
+      units with a watched main process count as running.
+  - Not measured: a machine without `/dev/kvm` or without access to it
+    (the probe's reason was checked on stand-in paths only), runsc as
+    root, arm64, and the QEMU acceptance above.
 
 ## Open questions
 
 - **`sandbox` networking.** Whether to build the per-unit network
   namespace setup it needs (see "Network"), and for which units.
-- **Platform.** systrap works everywhere, including QEMU; KVM is faster
-  on bare metal with `/dev/kvm`. A per-board default?
 - **Kernel.** The boards' kernels must be 5.6 or newer (to check per
   board before G6).

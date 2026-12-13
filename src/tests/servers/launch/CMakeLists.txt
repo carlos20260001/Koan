@@ -15,6 +15,7 @@ add_executable(launch_unit_test
 	"${_UNITS}/DBusClient.cpp"
 	"${_UNITS}/GvisorBundle.cpp"
 	"${_UNITS}/PathUnit.cpp"
+	"${_UNITS}/SandboxMode.cpp"
 	"${_UNITS}/SocketUnit.cpp"
 	"${_UNITS}/TimerUnit.cpp"
 	"${_UNITS}/UnitFile.cpp"

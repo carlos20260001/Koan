@@ -22,6 +22,10 @@
 #include <fstream>
 #include <grp.h>
 #include <limits.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/kvm.h>
+#include <linux/seccomp.h>
 #include <map>
 #include <mutex>
 #include <net/if.h>
@@ -36,8 +40,10 @@
 #include <string>
 #include <string.h>
 #include <signal.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
@@ -52,6 +58,7 @@
 #include "DBusClient.h"
 #include "GvisorBundle.h"
 #include "PathUnit.h"
+#include "SandboxMode.h"
 #include "TimerUnit.h"
 #include "UnitConditions.h"
 #include "UnitFile.h"
@@ -79,6 +86,8 @@ static int sFailures = 0;
 
 
 static std::string sRoot;
+static std::string sSelf;
+	// this program, run again as a socket-activated service or a helper
 
 
 static void
@@ -1098,7 +1107,7 @@ test_gvisor_bundle()
 	request = original;
 	error.clear();
 	CHECK(!gvisor_prepare(worker, setup, request, &error));
-	CHECK(error.compare(0, 20, "gVisor not installed") == 0);
+	CHECK(error.compare(0, 19, "runsc not installed") == 0);
 	CHECK(request.path == original.path
 		&& request.arguments == original.arguments);
 	CHECK(access(bundle.c_str(), F_OK) != 0);
@@ -1272,6 +1281,386 @@ test_gvisor_end_to_end()
 
 	remove_runtime_directories(unit);
 	CHECK(access(bound.c_str(), F_OK) != 0);
+}
+
+
+// #pragma mark - sandbox modes (G7)
+
+
+/*!	The mode choice with every combination of the probes: KVM is asked
+	only with runsc installed, and nothing runs unsandboxed. */
+static void
+test_sandbox_mode()
+{
+	CHECK(std::string(sandbox_mode_name(SANDBOX_GVISOR_KVM)) == "gvisor-kvm");
+	CHECK(std::string(sandbox_mode_name(SANDBOX_GVISOR_SYSTRAP))
+		== "gvisor-systrap");
+	CHECK(std::string(sandbox_mode_name(SANDBOX_NONE)) == "none");
+	CHECK(sandbox_mode("gvisor-kvm") == SANDBOX_GVISOR_KVM);
+	CHECK(sandbox_mode("gvisor-systrap") == SANDBOX_GVISOR_SYSTRAP);
+	CHECK(sandbox_mode("other") == SANDBOX_NONE);
+	CHECK(std::string(sandbox_mode_platform(SANDBOX_GVISOR_KVM)) == "kvm");
+	CHECK(std::string(sandbox_mode_platform(SANDBOX_GVISOR_SYSTRAP))
+		== "systrap");
+	CHECK(sandbox_mode_platform(SANDBOX_NONE) == NULL);
+	CHECK(std::string(kNoSandboxError) == "no sandbox available");
+
+	for (int runsc = 0; runsc < 2; runsc++) {
+		for (int kvm = 0; kvm < 2; kvm++) {
+			int runscCalls = 0;
+			int kvmCalls = 0;
+			SandboxProbes probes;
+			probes.runscInstalled = [&]() {
+				runscCalls++;
+				return runsc != 0;
+			};
+			probes.kvmUsable = [&](std::string* problem) {
+				kvmCalls++;
+				if (kvm == 0 && problem != NULL)
+					*problem = "/dev/kvm: No such file or directory";
+				return kvm != 0;
+			};
+			SandboxChoice choice = choose_sandbox_mode(probes);
+			CHECK(runscCalls == 1);
+			CHECK(kvmCalls == (runsc ? 1 : 0));
+			CHECK(choice.runsc == (runsc != 0));
+			CHECK(choice.kvmChecked == (runsc != 0));
+			if (runsc && kvm) {
+				CHECK(choice.mode == SANDBOX_GVISOR_KVM);
+				CHECK(choice.fallback.empty() && choice.kvmProblem.empty()
+					&& choice.kvm);
+			} else if (runsc) {
+				CHECK(choice.mode == SANDBOX_GVISOR_SYSTRAP);
+				CHECK(choice.fallback == "KVM not usable: /dev/kvm: No such "
+					"file or directory");
+				CHECK(choice.kvmProblem
+					== "/dev/kvm: No such file or directory" && !choice.kvm);
+			} else {
+				CHECK(choice.mode == SANDBOX_NONE);
+				CHECK(choice.fallback == "no sandbox available");
+				CHECK(!choice.kvm && choice.kvmProblem.empty());
+			}
+		}
+	}
+	// probes left out count as "no"
+	SandboxProbes empty;
+	CHECK(choose_sandbox_mode(empty).mode == SANDBOX_NONE);
+	SandboxProbes noKvm;
+	noKvm.runscInstalled = []() { return true; };
+	SandboxChoice choice = choose_sandbox_mode(noKvm);
+	CHECK(choice.mode == SANDBOX_GVISOR_SYSTRAP
+		&& choice.fallback == "KVM not usable: not checked");
+
+	// the real probes
+	std::string problem;
+	CHECK(!kvm_usable(sRoot + "/no-kvm", &problem));
+	CHECK(problem == sRoot + "/no-kvm: No such file or directory");
+	problem.clear();
+	CHECK(!kvm_usable("/dev/null", &problem));
+	CHECK(problem.compare(0, 21, "KVM_GET_API_VERSION: ") == 0);
+	write_file("/modes/runsc", "#!/bin/sh\nexit 0\n");
+	chmod((sRoot + "/modes/runsc").c_str(), 0755);
+	choice = choose_sandbox_mode(system_sandbox_probes(sRoot + "/modes/runsc",
+		sRoot + "/no-kvm"));
+	CHECK(choice.mode == SANDBOX_GVISOR_SYSTRAP && choice.fallback
+		== "KVM not usable: " + sRoot + "/no-kvm: No such file or directory");
+	choice = choose_sandbox_mode(system_sandbox_probes(sRoot + "/modes/none",
+		sRoot + "/no-kvm"));
+	CHECK(choice.mode == SANDBOX_NONE);
+	problem.clear();
+	bool usable = kvm_usable(kKvmDevice, &problem);
+	printf("launch_unit_test: %s here is %s%s%s\n", kKvmDevice,
+		usable ? "usable" : "not usable", usable ? "" : ": ",
+		problem.c_str());
+	choice = choose_sandbox_mode(system_sandbox_probes(sRoot + "/modes/runsc"));
+	CHECK(choice.mode == (usable ? SANDBOX_GVISOR_KVM : SANDBOX_GVISOR_SYSTRAP));
+
+	// the platform in runsc's command line
+	Unit unit;
+	make_unit(unit, "mode.service", "[Service]\nExecStart=/bin/true\n");
+	GvisorSetup setup;
+	setup.runsc = sRoot + "/modes/runsc";
+	setup.bundleBase = sRoot + "/modes/gvisor";
+	setup.stateRoot = sRoot + "/modes/state";
+	UserInfo root;
+	std::map<std::string, std::string> environment;
+	environment["PATH"] = "/usr/bin:/bin";
+	ExecCommand command;
+	ExecRequest request;
+	std::string error;
+	CHECK(parse_exec_line(unit.file.Value("Service", "ExecStart"), command));
+	CHECK(prepare_exec(unit, command, root, environment, "", "", request,
+		&error));
+	ExecRequest kvmRequest = request;
+	CHECK(gvisor_prepare(unit, setup, kvmRequest, &error, "kvm"));
+	CHECK(kvmRequest.arguments.size() > 2
+		&& kvmRequest.arguments[2] == "--platform=kvm");
+	ExecRequest systrapRequest = request;
+	CHECK(gvisor_prepare(unit, setup, systrapRequest, &error, "systrap"));
+	CHECK(systrapRequest.arguments.size() > 2
+		&& systrapRequest.arguments[2] == "--platform=systrap");
+	gvisor_cleanup(unit, setup);
+}
+
+
+/*!	The KVM start failure: the signal on measured runsc output, and the
+	retry with systrap through a stand-in runsc that fails with
+	--platform=kvm as the real one does. */
+static void
+test_kvm_fallback()
+{
+	// runsc release-20261130.0, KVM_CREATE_VM refused (measured)
+	static const char* const kNone = "running container: starting container: "
+		"setting up network: creating default loopback interface: creating "
+		"loopback link and routes: urpc method "
+		"\"containerManager.SetNetworkArgs\" failed: connection reset by "
+		"peer: the sandbox exited before the container started (see the "
+		"sandbox logs)\n";
+	static const char* const kHost = "running container: starting container: "
+		"starting root container: urpc method \"containerManager.StartRoot\" "
+		"failed: connection reset by peer: the sandbox exited before the "
+		"container started (see the sandbox logs)\n";
+	CHECK(gvisor_kvm_start_failed(128, 0, kNone));
+	CHECK(gvisor_kvm_start_failed(128, 0, std::string("service line\n")
+		+ kHost));
+	CHECK(gvisor_run_error(std::string("a\n") + kHost + "b\n")
+		== std::string(kHost).substr(0, strlen(kHost) - 1));
+	CHECK(gvisor_run_error("no error here\n").empty());
+	// a service that exits 128 itself, or another status with the text
+	CHECK(!gvisor_kvm_start_failed(128, 0, "service output\n"));
+	CHECK(!gvisor_kvm_start_failed(128, 0, ""));
+	CHECK(!gvisor_kvm_start_failed(7, 0, kNone));
+	CHECK(!gvisor_kvm_start_failed(-1, 9, kNone));
+	CHECK(!gvisor_kvm_start_failed(128, 0, std::string("x ") + kNone));
+
+	// the retry, as UnitManager runs it for a oneshot
+	write_file("/fallback/runsc",
+		"#!/bin/sh\n"
+		"for a in \"$@\"; do\n"
+		"  if [ \"$a\" = --platform=kvm ]; then\n"
+		"    printf '%s' '" + std::string(kHost).substr(0, strlen(kHost) - 1)
+			+ "' >&2; echo >&2; exit 128\n"
+		"  fi\n"
+		"done\n"
+		"echo service-ran; exit 0\n");
+	chmod((sRoot + "/fallback/runsc").c_str(), 0755);
+	GvisorSetup setup;
+	setup.runsc = sRoot + "/fallback/runsc";
+	setup.bundleBase = sRoot + "/fallback/gvisor";
+	setup.stateRoot = sRoot + "/fallback/state";
+	Unit unit;
+	make_unit(unit, "fallback.service",
+		"[Service]\nType=oneshot\nExecStart=/bin/true\n");
+	const std::string log = sRoot + "/fallback.log";
+	write_file("/fallback.log", "earlier line\n");
+	UserInfo root;
+	std::map<std::string, std::string> environment;
+	environment["PATH"] = "/usr/bin:/bin";
+	ExecCommand command;
+	ExecRequest original;
+	std::string error;
+	CHECK(parse_exec_line(unit.file.Value("Service", "ExecStart"), command));
+	CHECK(prepare_exec(unit, command, root, environment, log, "", original,
+		&error));
+	CHECK(original.output.kind == StdioSpec::FILE_APPEND
+		&& original.error.kind == StdioSpec::INHERIT);
+
+	const char* platforms[] = { "kvm", "systrap" };
+	int statuses[2] = { -1, -1 };
+	bool failed[2] = { false, false };
+	for (int attempt = 0; attempt < 2; attempt++) {
+		ExecRequest request = original;
+		CHECK(gvisor_prepare(unit, setup, request, &error,
+			platforms[attempt]));
+		size_t offset = read_file(log).size();
+		int pidfd;
+		pid_t pid = spawn_process(request, &pidfd, &error);
+		CHECK(pid > 0);
+		int exitCode = -1, exitSignal = 0;
+		CHECK(pid > 0 && wait_child(pidfd, pid, 10000000, exitCode,
+			exitSignal));
+		if (pidfd >= 0)
+			close(pidfd);
+		statuses[attempt] = exitCode;
+		failed[attempt] = gvisor_kvm_start_failed(exitCode, exitSignal,
+			read_file(log).substr(offset));
+	}
+	CHECK(statuses[0] == 128 && failed[0]);
+	CHECK(statuses[1] == 0 && !failed[1]);
+	CHECK(read_file(log).find("service-ran\n") != std::string::npos);
+	gvisor_cleanup(unit, setup);
+}
+
+
+/*!	Runs runsc (LAUNCH_UNIT_TEST_RUNSC) with --platform=kvm, rootless:
+	the service runs as PID 1 under KVM, "runsc kill" reaches it, and a
+	KVM refused by a seccomp filter around runsc (this program with
+	--kvm-block) gives the failure signal, after which systrap runs. */
+static void
+test_gvisor_kvm_end_to_end()
+{
+	const char* runsc = getenv("LAUNCH_UNIT_TEST_RUNSC");
+	if (runsc == NULL || runsc[0] == '\0') {
+		printf("launch_unit_test: gVisor KVM end-to-end skipped "
+			"(LAUNCH_UNIT_TEST_RUNSC not set)\n");
+		return;
+	}
+	std::string problem;
+	if (!kvm_usable(kKvmDevice, &problem)) {
+		printf("launch_unit_test: gVisor KVM end-to-end skipped (%s)\n",
+			problem.c_str());
+		return;
+	}
+
+	GvisorSetup setup;
+	setup.runsc = runsc;
+	setup.bundleBase = sRoot + "/kvm/gvisor";
+	setup.stateRoot = sRoot + "/kvm/runsc";
+	setup.extraFlags.push_back("--rootless");
+	UserInfo root;
+	std::map<std::string, std::string> environment;
+	environment["PATH"] = "/usr/bin:/bin";
+	std::string error;
+	const std::string log = sRoot + "/kvm.log";
+
+	// a oneshot under KVM
+	Unit unit;
+	make_unit(unit, "kvm-one.service",
+		"[Service]\nType=oneshot\nPrivateNetwork=yes\n"
+		"ExecStart=/bin/sh -c 'echo pid=$$$$; dmesg | head -n 1; exit 7'\n");
+	ExecCommand command;
+	ExecRequest original;
+	CHECK(parse_exec_line(unit.file.Value("Service", "ExecStart"), command));
+	CHECK(prepare_exec(unit, command, root, environment, log, "", original,
+		&error));
+	ExecRequest request = original;
+	CHECK(gvisor_prepare(unit, setup, request, &error, "kvm"));
+	int pidfd;
+	pid_t pid = spawn_process(request, &pidfd, &error);
+	int exitCode = -1, exitSignal = 0;
+	CHECK(pid > 0 && wait_child(pidfd, pid, 60000000, exitCode, exitSignal));
+	if (pidfd >= 0)
+		close(pidfd);
+	CHECK(exitCode == 7 && exitSignal == 0);
+	CHECK(!gvisor_kvm_start_failed(exitCode, exitSignal, read_file(log)));
+	std::string output = read_file(log);
+	CHECK(output.find("pid=1\n") != std::string::npos);
+	CHECK(output.find("gVisor") != std::string::npos);
+	printf("launch_unit_test: KVM sandbox output:\n%s", output.c_str());
+	gvisor_cleanup(unit, setup);
+
+	// KVM refused around runsc: the failure signal, then systrap
+#if defined(__x86_64__) || defined(__aarch64__)
+	size_t offset = read_file(log).size();
+	request = original;
+	CHECK(gvisor_prepare(unit, setup, request, &error, "kvm"));
+	request.arguments.insert(request.arguments.begin(), "--kvm-block");
+	request.arguments.insert(request.arguments.begin(), sSelf);
+	request.path = sSelf;
+	pid = spawn_process(request, &pidfd, &error);
+	CHECK(pid > 0 && wait_child(pidfd, pid, 60000000, exitCode, exitSignal));
+	if (pidfd >= 0)
+		close(pidfd);
+	output = read_file(log).substr(offset);
+	CHECK(exitCode == 128 && exitSignal == 0);
+	CHECK(gvisor_kvm_start_failed(exitCode, exitSignal, output));
+	CHECK(output.find("pid=1") == std::string::npos);
+	printf("launch_unit_test: runsc with KVM refused: %s\n",
+		gvisor_run_error(output).c_str());
+	gvisor_delete(unit, setup);
+	offset = read_file(log).size();
+	request = original;
+	CHECK(gvisor_prepare(unit, setup, request, &error, "systrap"));
+	pid = spawn_process(request, &pidfd, &error);
+	CHECK(pid > 0 && wait_child(pidfd, pid, 60000000, exitCode, exitSignal));
+	if (pidfd >= 0)
+		close(pidfd);
+	CHECK(exitCode == 7 && exitSignal == 0);
+	CHECK(read_file(log).substr(offset).find("pid=1\n") != std::string::npos);
+	gvisor_cleanup(unit, setup);
+#else
+	printf("launch_unit_test: KVM refusal not checked (architecture)\n");
+#endif
+
+	// a running service under KVM stops through "runsc kill" (which is
+	// given the default --platform=systrap)
+	Unit service;
+	make_unit(service, "kvm-stop.service",
+		"[Service]\nPrivateNetwork=yes\n"
+		"ExecStart=/bin/sh -c 'trap \"exit 42\" TERM; echo ready; "
+			"while true; do sleep 0.1; done'\n");
+	CHECK(parse_exec_line(service.file.Value("Service", "ExecStart"),
+		command));
+	CHECK(prepare_exec(service, command, root, environment, log, "", request,
+		&error));
+	gvisor_delete(service, setup);
+	size_t before = read_file(log).size();
+	CHECK(gvisor_prepare(service, setup, request, &error, "kvm"));
+	pid = spawn_process(request, &pidfd, &error);
+	CHECK(pid > 0);
+	for (int i = 0; i < 300 && read_file(log).find("ready\n", before)
+			== std::string::npos; i++)
+		usleep(100000);
+	bool killed = gvisor_kill(service, setup, SIGTERM, false, &error);
+	CHECK(killed);
+	if (!killed && pid > 0) {
+		fprintf(stderr, "runsc kill: %s\n", error.c_str());
+		kill(pid, SIGKILL);
+	}
+	CHECK(pid > 0 && wait_child(pidfd, pid, 30000000, exitCode, exitSignal));
+	if (pidfd >= 0)
+		close(pidfd);
+	gvisor_exit_status(exitCode, exitSignal);
+	CHECK(exitCode == 42 && exitSignal == 0);
+	gvisor_cleanup(service, setup);
+
+	std::string version = gvisor_version(setup);
+	printf("launch_unit_test: runsc version %s\n", version.c_str());
+	CHECK(version.compare(0, 8, "release-") == 0);
+	CHECK(gvisor_version(setup) == version);
+}
+
+
+/*!	--kvm-block <program> <arguments>: runs the program with the ioctls
+	KVM_CREATE_VM and KVM_GET_API_VERSION failing with EPERM (a seccomp
+	filter, seccomp(2)), so that runsc's KVM platform cannot start. */
+static int
+kvm_block(char** argv)
+{
+#if defined(__x86_64__) || defined(__aarch64__)
+#	ifdef __x86_64__
+	const uint32_t arch = AUDIT_ARCH_X86_64;
+#	else
+	const uint32_t arch = AUDIT_ARCH_AARCH64;
+#	endif
+	struct sock_filter filter[] = {
+		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, arch, 1, 0),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_ioctl, 1, 0),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+		BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+			offsetof(struct seccomp_data, args[1])),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, KVM_CREATE_VM, 2, 0),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, KVM_GET_API_VERSION, 1, 0),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+	};
+	struct sock_fprog program = {
+		(unsigned short)(sizeof(filter) / sizeof(filter[0])), filter };
+	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+		|| syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &program) != 0) {
+		perror("seccomp");
+		return 126;
+	}
+	execv(argv[0], argv);
+	perror(argv[0]);
+	return 127;
+#else
+	(void)argv;
+	return 126;
+#endif
 }
 
 
@@ -2072,10 +2461,6 @@ test_timer_starts_service()
 
 
 // #pragma mark - sockets
-
-
-static std::string sSelf;
-	// this program, run again as a socket-activated service
 
 
 static int
@@ -4602,6 +4987,337 @@ test_control_protocol()
 }
 
 
+/*!	unitctl security status, security list and sc-service, and the
+	Security: line of status (docs/koan/LAUNCH-DAEMON-GVISOR.md,
+	"unitctl security"): the wire records, the command line and the
+	output. */
+static void
+test_security_protocol()
+{
+	std::string error;
+	// the commands on the wire
+	static const struct {
+		ControlCommand	command;
+		const char*		name;
+		bool			unit;
+	} kCommands[] = {
+		{ CONTROL_SECURITY_STATUS, "security-status", false },
+		{ CONTROL_SECURITY_LIST, "security-list", false },
+		{ CONTROL_SC_SERVICE, "sc-service", true },
+	};
+	for (size_t i = 0; i < sizeof(kCommands) / sizeof(kCommands[0]); i++) {
+		ControlRequest one;
+		one.command = kCommands[i].command;
+		if (kCommands[i].unit)
+			one.unit = "a.service";
+		CHECK(encode_request(one) == std::string("unitctl1\t")
+			+ kCommands[i].name + "\t" + one.unit + "\t\n");
+		ControlRequest back;
+		CHECK(decode_request(encode_request(one), back, &error));
+		CHECK(back.command == one.command && back.unit == one.unit);
+		CHECK(control_command(kCommands[i].name) == kCommands[i].command);
+		CHECK(control_command_takes_unit(kCommands[i].command)
+			== kCommands[i].unit);
+		CHECK(!control_command_changes_units(kCommands[i].command));
+		CHECK(!control_command_can_wait(kCommands[i].command));
+	}
+	ControlRequest bad;
+	CHECK(!decode_request("unitctl1\tsc-service\t\t\n", bad, &error)
+		&& error == "invalid unit name");
+	CHECK(!decode_request("unitctl1\tsecurity-list\ta.service\t\n", bad,
+		&error) && error == "security-list takes no unit");
+
+	// the command line
+	struct {
+		const char*		arguments[4];
+		bool			valid;
+		ControlCommand	command;
+		const char*		unit;
+		const char*		error;
+	} kLines[] = {
+		{ { "security", "status", NULL }, true, CONTROL_SECURITY_STATUS, "",
+			NULL },
+		{ { "security", "list", NULL }, true, CONTROL_SECURITY_LIST, "",
+			NULL },
+		{ { "sc-service", "ntp", NULL }, true, CONTROL_SC_SERVICE,
+			"ntp.service", NULL },
+		{ { "sc-service", "a.timer", NULL }, true, CONTROL_SC_SERVICE,
+			"a.timer", NULL },
+		{ { "security", NULL }, false, CONTROL_INVALID, "",
+			"security needs status or list" },
+		{ { "security", "show", NULL }, false, CONTROL_INVALID, "",
+			"unknown command security show" },
+		{ { "security", "status", "a", NULL }, false, CONTROL_INVALID, "",
+			"security status takes no unit name" },
+		{ { "--no-block", "security", "list", NULL }, false, CONTROL_INVALID,
+			"", "--no-block does not apply to security" },
+		{ { "sc-service", NULL }, false, CONTROL_INVALID, "",
+			"sc-service needs a unit name" },
+		{ { "sc-service", "a", "b", NULL }, false, CONTROL_INVALID, "",
+			"too many arguments" },
+		{ { "--no-block", "sc-service", "a", NULL }, false, CONTROL_INVALID,
+			"", "--no-block does not apply to sc-service" },
+		{ { "security-status", NULL }, false, CONTROL_INVALID, "",
+			"unknown command security-status" },
+		{ { "security-list", NULL }, false, CONTROL_INVALID, "",
+			"unknown command security-list" },
+	};
+	for (size_t i = 0; i < sizeof(kLines) / sizeof(kLines[0]); i++) {
+		std::vector<std::string> arguments;
+		for (int a = 0; a < 4 && kLines[i].arguments[a] != NULL; a++)
+			arguments.push_back(kLines[i].arguments[a]);
+		ControlRequest request;
+		bool help;
+		error.clear();
+		bool valid = parse_unitctl_arguments(arguments, request, help,
+			&error);
+		CHECK(valid == kLines[i].valid);
+		if (valid) {
+			CHECK(request.command == kLines[i].command
+				&& request.unit == kLines[i].unit && !request.noBlock);
+		} else {
+			CHECK(error == kLines[i].error);
+			if (error != kLines[i].error)
+				fprintf(stderr, "  got \"%s\"\n", error.c_str());
+		}
+	}
+	CHECK(unitctl_usage().find("  security status ") != std::string::npos
+		&& unitctl_usage().find("  security list ") != std::string::npos
+		&& unitctl_usage().find("  sc-service <unit> ") != std::string::npos);
+
+	// labels
+	CHECK(sandbox_mode_label("gvisor-kvm")
+		== "Virtualized (gVisor, KVM): Hardware Secured");
+	CHECK(sandbox_mode_label("gvisor-systrap")
+		== "Sandboxed (gVisor, systrap): Software Secured");
+	CHECK(sandbox_mode_label("none") == "Refused: no sandbox available");
+	CHECK(sandbox_mode_label("other") == "?");
+
+	// the records
+	ControlReply reply = ControlReply::Ok("");
+	UnitStatus unit;
+	unit.name = "a.service";
+	unit.state = "active";
+	unit.mainPid = 1234;
+	unit.securityMode = "gvisor-kvm";
+	unit.securityRunning = true;
+	reply.units.push_back(unit);
+	reply.machine.known = true;
+	reply.machine.runsc = true;
+	reply.machine.runscVersion = "release-20261130.0";
+	reply.machine.kvm = false;
+	reply.machine.kvmProblem = "/dev/kvm: Permission\tdenied";
+	reply.machine.mode = "gvisor-systrap";
+	reply.machine.running.push_back(std::make_pair(std::string("gvisor-kvm"),
+		1));
+	reply.machine.running.push_back(std::make_pair(
+		std::string("gvisor-systrap"), 0));
+	SandboxStatus sandbox;
+	sandbox.name = "a.service";
+	sandbox.member = true;
+	sandbox.state = "active";
+	sandbox.mode = "gvisor-systrap";
+	sandbox.pid = 1234;
+	sandbox.vpid = 1;
+	sandbox.since = 1765300000000000LL;
+	sandbox.fallback = "KVM start failed: running container: x";
+	reply.sandboxes.push_back(sandbox);
+	SandboxStatus outside;
+	outside.name = "b.service";
+	reply.sandboxes.push_back(outside);
+	std::string text = encode_reply(reply);
+	CHECK(text == "unit\ta.service\tactive\t1234\t-1\t-1\t\t\t\n"
+		"security\tgvisor-kvm\t1\n"
+		"machine\t1\trelease-20261130.0\t0\t/dev/kvm: Permission\\tdenied\t"
+			"gvisor-systrap\n"
+		"running\tgvisor-kvm\t1\n"
+		"running\tgvisor-systrap\t0\n"
+		"sandbox\ta.service\t1\tactive\tgvisor-systrap\t1234\t1\t"
+			"1765300000000000\tKVM start failed: running container: x\n"
+		"sandbox\tb.service\t0\t\t\t-1\t-1\t-1\t\n"
+		"ok\t\n");
+	ControlReply back;
+	CHECK(decode_reply(text, back, &error));
+	CHECK(back.units.size() == 1 && back.units[0].securityMode == "gvisor-kvm"
+		&& back.units[0].securityRunning);
+	CHECK(back.machine.known && back.machine.runsc && !back.machine.kvm
+		&& back.machine.runscVersion == "release-20261130.0"
+		&& back.machine.kvmProblem == "/dev/kvm: Permission\tdenied"
+		&& back.machine.mode == "gvisor-systrap"
+		&& back.machine.running == reply.machine.running);
+	CHECK(back.sandboxes.size() == 2);
+	if (back.sandboxes.size() == 2) {
+		const SandboxStatus& first = back.sandboxes[0];
+		CHECK(first.name == "a.service" && first.member
+			&& first.state == "active" && first.mode == "gvisor-systrap"
+			&& first.pid == 1234 && first.vpid == 1
+			&& first.since == 1765300000000000LL
+			&& first.fallback == sandbox.fallback);
+		CHECK(back.sandboxes[1].name == "b.service"
+			&& !back.sandboxes[1].member && back.sandboxes[1].pid == -1
+			&& back.sandboxes[1].since == -1);
+	}
+	// a reply without the new records is unchanged
+	CHECK(encode_reply(ControlReply::Ok("x")) == "ok\tx\n");
+	ControlReply plain;
+	CHECK(decode_reply("ok\tx\n", plain, &error) && !plain.machine.known
+		&& plain.sandboxes.empty());
+
+	static const char* const kBadReplies[] = {
+		"security\tgvisor-kvm\t1\nok\t\n",
+		"unit\ta.service\tactive\t1\t-1\t-1\t\t\t\nsecurity\tgvisor-kvm\t2\n"
+			"ok\t\n",
+		"unit\ta.service\tactive\t1\t-1\t-1\t\t\t\nsecurity\t\t1\nok\t\n",
+		"machine\t2\t\t0\t\tgvisor-kvm\nok\t\n",
+		"machine\t1\t\t0\t\t\nok\t\n",
+		"machine\t1\t\t0\t\tgvisor-kvm\nmachine\t1\t\t0\t\tgvisor-kvm\n"
+			"ok\t\n",
+		"machine\t1\t\t0\tgvisor-kvm\nok\t\n",
+		"running\tgvisor-kvm\t1\nok\t\n",
+		"machine\t1\t\t0\t\tgvisor-kvm\nrunning\tgvisor-kvm\t-1\nok\t\n",
+		"sandbox\t\t1\tactive\tgvisor-kvm\t1\t1\t-1\t\nok\t\n",
+		"sandbox\ta.service\t1\tactive\tgvisor-kvm\t0\t1\t-1\t\nok\t\n",
+		"sandbox\ta.service\t1\tactive\tgvisor-kvm\t1\t0\t-1\t\nok\t\n",
+		"sandbox\ta.service\t3\tactive\tgvisor-kvm\t1\t1\t-1\t\nok\t\n",
+		"sandbox\ta.service\t1\tactive\tgvisor-kvm\t1\t1\t-1\nok\t\n",
+		NULL
+	};
+	for (int i = 0; kBadReplies[i] != NULL; i++) {
+		ControlReply rejected;
+		CHECK(!decode_reply(kBadReplies[i], rejected, &error));
+	}
+
+	// exit statuses
+	ControlRequest securityStatus;
+	securityStatus.command = CONTROL_SECURITY_STATUS;
+	CHECK(unitctl_exit_status(securityStatus, true, reply) == 0);
+	CHECK(unitctl_exit_status(securityStatus, true, ControlReply::Ok(""))
+		== 1);
+	CHECK(unitctl_exit_status(securityStatus, true, ControlReply::Error("x"))
+		== 1);
+	ControlRequest securityList;
+	securityList.command = CONTROL_SECURITY_LIST;
+	CHECK(unitctl_exit_status(securityList, true, ControlReply::Ok("")) == 0);
+	CHECK(unitctl_exit_status(securityList, false, ControlReply::Ok(""))
+		== 1);
+	ControlRequest service;
+	service.command = CONTROL_SC_SERVICE;
+	service.unit = "b.service";
+	ControlReply one = ControlReply::Ok("");
+	one.sandboxes.push_back(outside);
+	CHECK(unitctl_exit_status(service, true, one) == 0);
+		// not in [Sandboxed]: 0
+	one.sandboxes[0] = sandbox;
+	one.sandboxes[0].since = -1;
+	one.sandboxes[0].state = "failed";
+	CHECK(unitctl_exit_status(service, true, one) == 0);
+	CHECK(unitctl_exit_status(service, true, ControlReply::Ok("")) == 1);
+	CHECK(unitctl_exit_status(service, true,
+		ControlReply::Error("unit b.service not found")) == 1);
+
+	// output
+	SecurityStatus machine = reply.machine;
+	machine.kvmProblem = "/dev/kvm: Permission denied";
+	CHECK(format_security_status(machine)
+		== "      runsc: installed (release-20261130.0)\n"
+		   "        KVM: not usable (/dev/kvm: Permission denied)\n"
+		   " New starts: gvisor-systrap (Sandboxed (gVisor, systrap): "
+			"Software Secured)\n"
+		   "    Running: 1 gvisor-kvm, 0 gvisor-systrap\n");
+	SecurityStatus bare;
+	bare.known = true;
+	bare.kvmProblem = "/dev/kvm: No such file or directory";
+	bare.mode = "none";
+	CHECK(format_security_status(bare)
+		== "      runsc: not installed\n"
+		   "        KVM: not usable (/dev/kvm: No such file or directory)\n"
+		   " New starts: none (Refused: no sandbox available)\n"
+		   "    Running: 0\n");
+	machine.kvm = true;
+	machine.mode = "gvisor-kvm";
+	CHECK(format_security_status(machine).find("        KVM: usable\n"
+		" New starts: gvisor-kvm (Virtualized (gVisor, KVM): Hardware "
+		"Secured)\n") != std::string::npos);
+
+	std::vector<SandboxStatus> running;
+	SandboxStatus kvmUnit;
+	kvmUnit.name = "a.service";
+	kvmUnit.member = true;
+	kvmUnit.mode = "gvisor-kvm";
+	kvmUnit.pid = 1234;
+	kvmUnit.vpid = 1;
+	kvmUnit.since = 1765300000000000LL;
+	running.push_back(kvmUnit);
+	SandboxStatus systrapUnit = kvmUnit;
+	systrapUnit.name = "worker@1.service";
+	systrapUnit.mode = "gvisor-systrap";
+	systrapUnit.pid = 77;
+	running.push_back(systrapUnit);
+	CHECK(format_security_list(running)
+		== "UNIT              MODE            LABEL                         "
+			"                 PID      VPID\n"
+		   "a.service         gvisor-kvm      Virtualized (gVisor, KVM): "
+			"Hardware Secured    1234     1\n"
+		   "worker@1.service  gvisor-systrap  Sandboxed (gVisor, systrap): "
+			"Software Secured  77       1\n"
+		   "\n2 sandboxed units running\n");
+	CHECK(format_security_list(std::vector<SandboxStatus>())
+		== "UNIT  MODE  LABEL  PID      VPID\n\n0 sandboxed units running\n");
+
+	int64_t now = sandbox.since + 65000000;
+	CHECK(format_sandbox_service(sandbox, now)
+		== "a.service\n"
+		   "  Sandboxed: yes\n"
+		   "      State: active\n"
+		   "       Mode: gvisor-systrap\n"
+		   "      Label: Sandboxed (gVisor, systrap): Software Secured\n"
+		   "        PID: 1234\n"
+		   "       vPID: 1\n"
+		   "      Since: 2025-12-09 17:06:40 UTC (1min 5s ago)\n"
+		   "   Fallback: yes, KVM start failed: running container: x\n");
+	kvmUnit.state = "active";
+	CHECK(format_sandbox_service(kvmUnit, now).find("   Fallback: no\n")
+		!= std::string::npos);
+	SandboxStatus stopped;
+	stopped.name = "c.service";
+	stopped.member = true;
+	stopped.state = "inactive";
+	stopped.mode = "gvisor-kvm";
+	CHECK(format_sandbox_service(stopped, now)
+		== "c.service\n"
+		   "  Sandboxed: yes\n"
+		   "      State: inactive\n"
+		   " Next start: gvisor-kvm (Virtualized (gVisor, KVM): Hardware "
+			"Secured)\n");
+	CHECK(format_sandbox_service(outside, now)
+		== "b.service is not in [Sandboxed]\n");
+
+	// the Security: line of status
+	UnitStatus status;
+	status.name = "a.service";
+	status.state = "active";
+	status.mainPid = 1234;
+	status.securityMode = "gvisor-kvm";
+	status.securityRunning = true;
+	CHECK(format_unit_status(status, now)
+		== "a.service\n"
+		   "      State: active\n"
+		   "   Main PID: 1234\n"
+		   "   Security: gvisor-kvm (Virtualized (gVisor, KVM): Hardware "
+			"Secured)\n");
+	status.state = "inactive";
+	status.mainPid = -1;
+	status.securityMode = "gvisor-systrap";
+	status.securityRunning = false;
+	CHECK(format_unit_status(status, now).find("   Security: gvisor-systrap "
+		"(Sandboxed (gVisor, systrap): Software Secured), next start\n")
+		!= std::string::npos);
+	status.securityMode.clear();
+	CHECK(format_unit_status(status, now).find("Security:")
+		== std::string::npos);
+}
+
+
 /*!	A stand-in for the launch_daemon behind the control socket. */
 struct FakeControl {
 	std::mutex			lock;
@@ -4659,6 +5375,59 @@ struct FakeControl {
 				if (request.unit == "bad.service")
 					return ControlReply::Error("bad.service failed: exited 1");
 				return ControlReply::Ok(request.unit + " stopped");
+			case CONTROL_SECURITY_STATUS:
+			{
+				ControlReply reply = ControlReply::Ok("");
+				reply.machine.known = true;
+				reply.machine.runsc = true;
+				reply.machine.runscVersion = "release-20261130.0";
+				reply.machine.kvm = true;
+				reply.machine.mode = "gvisor-kvm";
+				reply.machine.running.push_back(std::make_pair(
+					std::string("gvisor-kvm"), 1));
+				reply.machine.running.push_back(std::make_pair(
+					std::string("gvisor-systrap"), 1));
+				return reply;
+			}
+			case CONTROL_SECURITY_LIST:
+			{
+				ControlReply reply = ControlReply::Ok("");
+				SandboxStatus one;
+				one.name = "s1.service";
+				one.member = true;
+				one.state = "active";
+				one.mode = "gvisor-kvm";
+				one.pid = 501;
+				one.vpid = 1;
+				one.since = 1765300000000000LL;
+				reply.sandboxes.push_back(one);
+				one.name = "s2.service";
+				one.mode = "gvisor-systrap";
+				one.pid = 502;
+				one.fallback = "KVM not usable: /dev/kvm: Permission denied";
+				reply.sandboxes.push_back(one);
+				return reply;
+			}
+			case CONTROL_SC_SERVICE:
+			{
+				if (request.unit == "missing.service")
+					return ControlReply::Error("unit missing.service not found");
+				ControlReply reply = ControlReply::Ok("");
+				SandboxStatus one;
+				one.name = request.unit;
+				one.member = request.unit != "plain.service";
+				one.state = request.unit == "s1.service" ? "active"
+					: "inactive";
+				if (one.member)
+					one.mode = "gvisor-kvm";
+				if (request.unit == "s1.service") {
+					one.pid = 501;
+					one.vpid = 1;
+					one.since = 1765300000000000LL;
+				}
+				reply.sandboxes.push_back(one);
+				return reply;
+			}
 			default:
 				return ControlReply::Ok(std::string("did ")
 					+ control_command_name(request.command));
@@ -4964,6 +5733,60 @@ test_control_client()
 		usleep(10000);
 	CHECK(run_unitctl(limited, "list", NULL, NULL, output, errors) == 0);
 	small.Stop();
+
+	// the security commands: read only, so allowed to every user even
+	// where only root changes units
+	std::string readOnly = sRoot + "/control-security";
+	ControlServer securityServer;
+	CHECK(securityServer.Listen(readOnly, 0600, &error)
+		&& securityServer.Start(handler, &error));
+	CHECK(run_unitctl(readOnly, "security", "status", NULL, output, errors)
+		== 0);
+	CHECK(output == "      runsc: installed (release-20261130.0)\n"
+		"        KVM: usable\n"
+		" New starts: gvisor-kvm (Virtualized (gVisor, KVM): Hardware "
+			"Secured)\n"
+		"    Running: 1 gvisor-kvm, 1 gvisor-systrap\n" && errors.empty());
+	CHECK(run_unitctl(readOnly, "security", "list", NULL, output, errors)
+		== 0);
+	CHECK(output.find("s1.service  gvisor-kvm      Virtualized (gVisor, "
+		"KVM): Hardware Secured    501      1\n") != std::string::npos
+		&& output.find("s2.service  gvisor-systrap  Sandboxed (gVisor, "
+		"systrap): Software Secured  502      1\n") != std::string::npos
+		&& output.find("\n2 sandboxed units running\n") != std::string::npos
+		&& errors.empty());
+	CHECK(run_unitctl(readOnly, "sc-service", "s1", NULL, output, errors)
+		== 0);
+	CHECK(output.find("s1.service\n  Sandboxed: yes\n      State: active\n"
+		"       Mode: gvisor-kvm\n") == 0
+		&& output.find("        PID: 501\n       vPID: 1\n")
+			!= std::string::npos
+		&& output.find("   Fallback: no\n") != std::string::npos);
+	CHECK(run_unitctl(readOnly, "sc-service", "idle", NULL, output, errors)
+		== 0);
+	CHECK(output == "idle.service\n  Sandboxed: yes\n      State: inactive\n"
+		" Next start: gvisor-kvm (Virtualized (gVisor, KVM): Hardware "
+			"Secured)\n");
+	CHECK(run_unitctl(readOnly, "sc-service", "plain", NULL, output, errors)
+		== 0);
+	CHECK(output == "plain.service is not in [Sandboxed]\n"
+		&& errors.empty());
+	CHECK(run_unitctl(readOnly, "sc-service", "missing", NULL, output,
+		errors) == 1);
+	CHECK(errors == "unitctl: unit missing.service not found\n"
+		&& output.empty());
+	CHECK(run_unitctl(readOnly, "security", NULL, NULL, output, errors)
+		== 2);
+	CHECK(errors.find("unitctl: security needs status or list\n") == 0);
+	CHECK(fake.Count(CONTROL_SECURITY_STATUS) == 1
+		&& fake.Count(CONTROL_SECURITY_LIST) == 1
+		&& fake.Count(CONTROL_SC_SERVICE) == 4);
+	// a raw request
+	std::string raw = raw_exchange(readOnly,
+		"unitctl1\tsecurity-status\t\t\n");
+	CHECK(raw == "machine\t1\trelease-20261130.0\t1\t\tgvisor-kvm\n"
+		"running\tgvisor-kvm\t1\nrunning\tgvisor-systrap\t1\nok\t\n");
+	securityServer.Stop();
 }
 
 
@@ -5743,6 +6566,8 @@ main(int argc, char** argv)
 {
 	if (argc == 3 && strcmp(argv[1], "--socket-helper") == 0)
 		return socket_helper(argv[2]);
+	if (argc >= 3 && strcmp(argv[1], "--kvm-block") == 0)
+		return kvm_block(argv + 2);
 	char self[PATH_MAX];
 	ssize_t length = readlink("/proc/self/exe", self, sizeof(self) - 1);
 	if (length > 0)
@@ -5759,6 +6584,9 @@ main(int argc, char** argv)
 	test_sandboxed_list();
 	test_gvisor_bundle();
 	test_gvisor_end_to_end();
+	test_sandbox_mode();
+	test_kvm_fallback();
+	test_gvisor_kvm_end_to_end();
 	test_calendar_parse();
 	test_calendar_next();
 	test_time_zones();
@@ -5789,6 +6617,7 @@ main(int argc, char** argv)
 	test_path_shared_watch();
 	test_path_loader();
 	test_control_protocol();
+	test_security_protocol();
 	test_control_client();
 	test_exec_reload();
 	test_dbus_marshalling();
