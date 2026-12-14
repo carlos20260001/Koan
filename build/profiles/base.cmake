@@ -12,6 +12,10 @@ set(SYSTEM_SERVERS
 	registrar
 	keystore_server
 	notifications_bridge
+	# The classic Media Kit: janus_session starts media_server at login,
+	# and media_server starts media_addon_server from its own directory.
+	media_server
+	media_addon_server
 	# Only with VOS_WITH_YSERVER (src/servers/x_host).
 	x_host
 	# The launch_daemon boot (GRUB entry "launch_daemon", not the
@@ -77,6 +81,8 @@ set(SYSTEM_LIBS
 	web
 	game
 	hwaccel
+	# The classic Media Kit (media_server, desklink, MediaPlayer's mixer)
+	media
 	media2
 	printcups
 	libscan
@@ -158,7 +164,10 @@ set(MEDIA_ADDONS
 	equalizer
 	plugin_adapter
 	equalizer.media_addon
-	esound_sink.media_addon
+	# esound_sink.media_addon: not in air/OS's image either. It offers
+	# itself as a physical output, and with no ESD server its Connected()
+	# blocks until the default output's connection times out, so the
+	# mixer never reaches PipeWire.
 	mixer.media_addon
 	reader.media_addon
 	tone_producer_demo.media_addon

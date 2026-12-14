@@ -82,6 +82,9 @@ static const KnownServer kFanOutServers[] = {
 	// air/OS's session services, which its launch_daemon started on demand
 	// (data/launch/system). Nothing here starts a server on its first
 	// message, so they start with the login; a missing binary is skipped.
+	// The classic Media Kit's server (data/launch/system); it starts
+	// media_addon_server, whose PipeWire node add-on is the sound card.
+	{ "media_server",        "application/x-vnd.Be.media-server",      false, false },
 	{ "media_controls_server", "application/x-vnd.vos-media_controls_server", false, false },
 	{ "osd_server",          "application/x-vnd.vos-osd_server",       false, false },
 	{ "quick_look_server",   "application/x-vnd.vos-quick_look_server", false, false },
@@ -1651,7 +1654,8 @@ fanout_thread(void*)
 			"input_server", "notification_server", "keystore_server",
 			"vos-polkit-agent", "Deskbar", "Tracker",
 			// air/OS session services (kFanOutServers)
-			"media_controls_server", "osd_server", "quick_look_server",
+			"media_server", "media_controls_server", "osd_server",
+			"quick_look_server",
 			"accessibility_server", "location_server", "mdns_server",
 			"power_daemon", "mcp_server",
 			// X programs as native windows (PORTING.md M12)

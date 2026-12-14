@@ -779,7 +779,7 @@ Waves (each on its own `port/*` branch, merged here when green):
             | comm, id, logname, printenv, tty | (c), open | not in air/OS's Jamfile either; coreutils provides them |
             | addattr, keystore, locale, pc, query, jam | (a) | ported (xclientsig removed 2026-11-28, M12); `locale` built, not installed (libc-bin owns it) |
             | bfs_tools (+lib) | (a) | ported: bfsinfo chkindex bfswhich recover read a BFS image/device with file I/O |
-            | desklink, media_client | (a) | ported on the classic `libmedia`; media_client built, not installed (a test client) |
+            | desklink, media_client | (a) | ported on the classic `libmedia`; desklink is a RunnableAddOn so Deskbar loads its volume replicant (2026-12-14, on koan-devkit); media_client built, not installed (a test client) |
             | keymap | (a) | ported (target `keymap_cli`; `keymap` is the host compiler) |
             | listdev | (a) | ported on the Devices app's `dm_wrapper_linux.cpp` (sysfs/libudev); `dm_wrapper.c` kept unbuilt |
             | listusb | (a) | ported on the USB kit (libusb/udev) |
@@ -871,7 +871,7 @@ this tree builds, so its folders fill as ports land.
 - [ ] **Desktop applets:** port the Deskbar status applets `src/apps/{wifistatus,
       bluetoothstatus,networkstatus,powerstatus,processcontroller,workspaces,autoraise,
       launchbox,switcher,screenreader}`, Pulse's `DeskbarPulseView`, `src/bin/desklink`
-      (volume), the KeymapSwitcher (`src/preferences/keymap`), and the media-controls and
+      (volume: done 2026-12-14, see the log), the KeymapSwitcher (`src/preferences/keymap`), and the media-controls and
       notification replicants (`src/servers/{media_controls,notification}`). Deskbar runs
       without them; `first_login/default_deskbar_items.sh` adds the installed ones
 - [ ] **Office, Media, Developer:** air/OS fills these from external packages: its image
@@ -1508,3 +1508,4 @@ job queue and workers (3 per CPU; `launch.jobs=N` caps them);
 | 2026-12-07 | (this commit) | M15: janus runs the sessions in the launch_daemon boot (seatd, runtime dir, session bus, own cgroup; root-cgroup guard), boot splash stages; QEMU: splash, greeters, PAM login, lock/unlock, logout, Halt; systemd boot unchanged |
 | 2026-12-07 | (this commit) | Boot splash FIFO shared with the display device's group, so app_server ends the splash as the session user |
 | 2026-12-07 | (this commit) | M16: systemd unit files in the launch_daemon (parser, loader, conditions, exec, parallel start on the job queue, ordered stop); worker pool fixes; QEMU: graphical.target from the image's units, timings against systemd |
+| 2026-12-14 | (this commit) | M10 volume applet: `desklink` as a RunnableAddOn (Deskbar's `load_add_on()` + `instantiate_deskbar_item`); classic Media Kit in the image (`libmedia`, `media_server`, `media_addon_server`; janus_session starts `media_server` at login); media_addon_server opens add-ons through the directory's virtual ref; `xfer_entry_ref` carries a path between teams; libroot2 `strdup`/`strndup` keep their NULL test (GCC deleted it); writer add-on heap overflow fixed; `esound_sink` left out of the image as in air/OS; postinst makes `/system/bin` a link to `/bin` again (it was a directory holding `bin -> /bin`). Verified on koan-devkit (hand-deployed binaries): Media Kit lists PipeWire's outputs and inputs, the mixer plays into PipeWire, `desklink --add-volume` puts the speaker in the Deskbar tray, `setvolume` moves the mixer gain. Not verified: janus_session's start of `media_server` at login and the postinst link (need a new package/image and a fresh login) |

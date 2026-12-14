@@ -144,10 +144,11 @@ ImageInclude("/system/apps" ${DESKBAR_APPLETS})
 
 # Cortex (demos port): the add-on host Cortex starts by signature, and its
 # classic Media Kit add-ons, where air/OS installed them (SYSTEM_BIN and
-# SYSTEM_ADD_ONS_MEDIA).
+# SYSTEM_ADD_ONS_MEDIA). /system/bin is a link to /bin (data/debian/postinst),
+# so a package must not ship files under /system/bin itself.
 set(CORTEX_SYSTEM_BIN CortexAddOnHost)
 VosKeepTargets(CORTEX_SYSTEM_BIN)
-ImageInclude("/system/bin" ${CORTEX_SYSTEM_BIN})
+ImageInclude("/bin" ${CORTEX_SYSTEM_BIN})
 set(CORTEX_MEDIA_ADDONS
 	cortex_audioadapter.media_addon
 	cortex_flanger.media_addon
@@ -156,10 +157,10 @@ set(CORTEX_MEDIA_ADDONS
 VosKeepTargets(CORTEX_MEDIA_ADDONS)
 ImageInclude("/system/add-ons/media" ${CORTEX_MEDIA_ADDONS})
 
-# Command-line screenshot tool (apps-sys1 port).
+# Command-line screenshot tool (apps-sys1 port), in /bin (= /system/bin).
 set(SCREENSHOT_CLI screenshot)
 VosKeepTargets(SCREENSHOT_CLI)
-ImageInclude("/system/bin" ${SCREENSHOT_CLI})
+ImageInclude("/bin" ${SCREENSHOT_CLI})
 
 # Menu programs part 2: Terminal's OpenGL add-on (Terminal looks in
 # <system add-ons>/Terminal), its shell integration, and Mail's

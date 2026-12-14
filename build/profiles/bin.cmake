@@ -75,7 +75,7 @@
 	vos-signature-migrate
 	screen_blanker
 	# screenshot_cli: apps.cmake installs the command line screenshot tool
-	# (target screenshot) to /system/bin.
+	# (target screenshot) to /bin.
 )
 VosKeepTargets(BIN_DIRECTORY)
 ImageInclude("/bin" ${BIN_DIRECTORY})

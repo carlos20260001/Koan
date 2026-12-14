@@ -21,6 +21,13 @@ strdup(const char *string)
 
 	// unlike the standard strdup() function, the BeOS implementation
 	// handles NULL strings gracefully
+	// glibc's <string.h> declares the argument nonnull, which lets the
+	// optimizer delete the test below (the pragma above only silences the
+	// warning); the empty asm hides that knowledge from it, so a NULL
+	// string, such as BParameter's NULL unit, is not dereferenced.
+#if defined(__GNUC__)
+	__asm__("" : "+r" (string));
+#endif
 	if (string == NULL)
 		return NULL;
 

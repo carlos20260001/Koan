@@ -16,6 +16,7 @@
 #include <MediaFormats.h>
 #include <MediaNode.h>
 #include <Messenger.h>
+#include <Path.h>
 
 
 // BMessage based server communication
@@ -224,41 +225,43 @@ struct area_reply_data : reply_data {
 /* We can't send an entry_ref through a port to another team,
  * but we can assign it to an xfer_entry_ref and send this one,
  * when we receive it we can assign it to a normal entry_ref
+ *
+ * On Linux an entry_ref is a virtual ref of the team that made it, and the
+ * real (device, directory) pair of a directory that is not a volume root
+ * cannot be opened again; so the ref travels as its path, and each side
+ * makes its own ref from it.
  */
 struct xfer_entry_ref {
 public:
 	xfer_entry_ref()
 	{
-		device = -1;
-		directory = -1;
-		name[0] = 0;
+		path[0] = 0;
 	}
 
 	operator entry_ref() const
 	{
-		entry_ref ref(device, directory, name);
+		entry_ref ref;
+		if (path[0] != 0)
+			get_ref_for_path(path, &ref);
 		return ref;
 	}
 
 	xfer_entry_ref& operator=(const entry_ref& ref)
 	{
-		device = ref.device();
-		directory = ref.directory();
-		if (ref.name == NULL)
-			name[0] = 0;
-		else if (strlen(ref.name) > B_FILE_NAME_LENGTH) {
-			debugger("File name too long!");
-			name[0] = 0;
-		} else 
-			strcpy(name, ref.name);
+		path[0] = 0;
+		BPath refPath(&ref);
+		if (refPath.InitCheck() != B_OK)
+			return *this;
+		if (strlcpy(path, refPath.Path(), sizeof(path)) >= sizeof(path)) {
+			debugger("Path too long!");
+			path[0] = 0;
+		}
 
 		return *this;
 	}
 
 private:
-	dev_t	device;
-	ino_t	directory;
-	char	name[B_FILE_NAME_LENGTH];
+	char	path[B_PATH_NAME_LENGTH];
 };
 
 

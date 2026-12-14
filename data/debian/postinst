@@ -25,7 +25,17 @@ mkdir -p /system/preferences/
 mkdir -p /system/servers/
 mkdir -p /system/settings/
 
-ln -sf /bin /system/bin
+# /system/bin is /bin, as /system/lib is /lib below. Older packages
+# shipped files in /system/bin, which left it a real directory, so
+# `ln -sf` put the link inside it (/system/bin/bin) and nothing in
+# /bin was reachable as /system/bin (desklink for the first login's
+# volume applet). Move such files to /bin and drop that stray link.
+if [ -d /system/bin ] && [ ! -L /system/bin ]; then
+	[ -L /system/bin/bin ] && rm -f /system/bin/bin
+	cp -a /system/bin/. /bin/
+	rm -rf /system/bin
+fi
+ln -sfn /bin /system/bin
 # `ln -sf SRC DST` silently creates DST/<basename SRC> when DST already
 # exists as a dir, so /system/lib must be removed before relinking. On a
 # first install it is a real directory when a package unpacked files

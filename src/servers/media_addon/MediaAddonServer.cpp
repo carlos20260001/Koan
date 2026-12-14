@@ -185,8 +185,11 @@ MediaAddonServer::MonitorHandler::MonitorHandler(MediaAddonServer* server)
 void
 MediaAddonServer::MonitorHandler::AddOnEnabled(const add_on_entry_info* info)
 {
+	// The directory's virtual ref, as input_server's AddOnManager does: on
+	// Linux the real (device, inode) pair of a directory that is not a
+	// volume root cannot be opened again, so every add-on was skipped.
 	entry_ref ref;
-	make_entry_ref(info->dir_nref.device(), info->dir_nref.node(),
+	make_entry_ref(info->dir_nref.vdevice(), info->dir_nref.vnode(),
 		info->name, &ref);
 	BEntry entry(&ref, true);
 	if (!entry.IsFile())

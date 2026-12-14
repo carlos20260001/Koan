@@ -31,6 +31,7 @@
 #include "../misc.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 // -------------------------------------------------------- //
@@ -500,8 +501,12 @@ void MediaWriter::GetFlavor(flavor_info * outInfo, int32 id)
 		return;
 	}
 	AbstractFileInterfaceNode::GetFlavor(outInfo,id);
-	strcpy(outInfo->name, "Media Writer");
-	strcpy(outInfo->info,
+	// The base class strdup()s shorter strings; copying these over them
+	// ran past the allocations and corrupted media_addon_server's heap.
+	free(const_cast<char*>(outInfo->name));
+	free(const_cast<char*>(outInfo->info));
+	outInfo->name = strdup("Media Writer");
+	outInfo->info = strdup(
 		"The Haiku Media Writer consumes a multistream and writes a file.");
 	outInfo->kinds |= B_BUFFER_CONSUMER;
 	outInfo->in_format_count = 1; // 1 input

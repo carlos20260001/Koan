@@ -1,7 +1,19 @@
 # Copyright 2026, Koan contributors. All rights reserved.
 # Distributed under the terms of the MIT License.
 
-Application(desklink
+# The volume control: a Deskbar applet and a command in one file
+# (RunnableAddOn). `desklink --add-volume` hands Deskbar its own path, and
+# Deskbar loads it with load_add_on() and calls instantiate_deskbar_item(),
+# which a plain executable cannot serve. The mixer is the classic Media
+# Kit's (libmedia, media_server), whose sound card is PipeWire.
+foreach(_lib media localestub)
+	if(NOT TARGET ${_lib})
+		message(STATUS "desklink: skipped, needs ${_lib}")
+		return()
+	endif()
+endforeach()
+
+RunnableAddOn(desklink
 	SOURCES
 	desklink.cpp
 	AudioDevices.cpp
