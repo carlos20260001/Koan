@@ -138,6 +138,7 @@ Server(
 		font/FontEngine.cpp
 		font/FontFamily.cpp
 		font/FontManager.cpp
+		font/FontMetadataCache.cpp
 		font/FontStyle.cpp
 		font/GlobalFontManager.cpp
 		font/OpenTypeLigatures.cpp
