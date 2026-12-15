@@ -91,6 +91,7 @@ public:
 			void				RegisterListener(DesktopListener* listener);
 
 			status_t			Init();
+			void				PublishFontGeneration();
 
 			uid_t				UserID() const { return fUserID; }
 			const char*			TargetScreen() { return fTargetScreen; }
