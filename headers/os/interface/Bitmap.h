@@ -147,7 +147,8 @@ private:
 			void				_CleanUp();
 			void				_AssertPointer();
 
-			void				_ReconnectToAppServer();
+			status_t			_ReconnectToAppServer();
+			void				_ReconnectOffscreenWindow();
 
 private:
 			uint8*				fBasePointer;
