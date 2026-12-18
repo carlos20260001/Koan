@@ -173,8 +173,10 @@ scroll phases), so this is a three-way merge, not a copy.
 - [x] `src/kits/shared/PointerControlCore.cpp` (used by the mouse add-on) imported, plus
       `headers/private/input/{PointerControlCore,XVitruvianInputProtocol}.h`,
       `headers/private/interface/PanelOrientationTransform.h`
-- [ ] Both add-ons compile under CMake (needs `libbe`, `input_server` on
-      CMake: **blocked until the kits are ported**). Missing targets: `be`, `shared`,
+- [x] Both add-ons compile under CMake: `libkeyboard.so` and `libmouse.so` build
+      with the kits; `input_server`'s device and filter add-ons in `f2b3ddfdcb`
+      (keyboard and mouse work in QEMU). History of the block, when the kits were
+      not on CMake yet: Missing targets: `be`, `shared`,
       `localestub`, `input_server`; no `src/add-ons/CMakeLists.txt` chain yet. Missing
       header deltas (each an observed error against this tree's headers):
       `headers/build/LinuxBuildCompatibility.h` (defines `__VOS__`),
@@ -317,8 +319,8 @@ Merged in `b563cfb440` (`port/installer`).
       type change, EFI loader install/copy, optional packages)
 - [x] polkit agent `src/apps/vos-polkit-agent`, `vos-polkit-grant-helper` +
       `data/systemd/vos-polkit-agent.service` — `6a1e42973c`
-- [ ] Apps link: **blocked until the kits (`be`, `tracker`, `shared`, `translation`,
-      `localestub`) are on CMake**. Syntax check: DriveSetup 13/15, Installer 7/8 clean;
+- [x] Apps link: DriveSetup and Installer build since the kits are on CMake (M9).
+      History of the block: Syntax check: DriveSetup 13/15, Installer 7/8 clean;
       the rest need upstream deltas in `Bitmap.h` (`<cstddef>`), `RosterPrivate.h`
       (`LogOut`, 4-arg `_ShutDown`), `private/shared/Keymap.h` (xkb lookups, also M5),
       `LaunchDaemonDefs.h` (`B_JANUS_SESSION_LOCKED`); the grant helper needs
@@ -1435,15 +1437,29 @@ job queue and workers (3 per CPU; `launch.jobs=N` caps them);
       transaction comes up, greeter, ordered stop and power off; timings
       in the specification (greeter 1.5-2 s before systemd's on 4 CPUs;
       parallel start no faster than one at a time on this image)
-- [ ] Open (Phase 2-3 of the specification): sandboxing directives are not
-      applied (parsed and logged), `.socket`/`.timer`/`.path` units are not
-      started, `ExecReload=`, a control tool; `Requires=` failure of a unit
-      started in parallel (no `After=`) does not stop the dependant later
+- [x] Phase 2-3 of the specification (`2bdc329a20`, `215b2d6f4d`,
+      `bc9551563c`, `fa22d820e3`): units listed in `[Sandboxed]` run inside
+      gVisor's runsc (KVM platform when `/dev/kvm` works, else the trap
+      platform, never unsandboxed; `VOS_GVISOR` packages runsc as
+      `vos-gvisor`); `.timer`, `.socket` (`LISTEN_FDS`, `Accept=yes`) and
+      `.path` units; `unitctl` (status, start/stop/restart/reload, `security`)
+      over a root-only socket, `ExecReload=`, re-read on SIGHUP; `Type=dbus`
+      through the launch_daemon's own D-Bus client; a dependant checks its
+      `Requires=`/`BindsTo=` results before starting. `launch_unit_test` 1868
+      checks (1921 with a real runsc), also under the sanitizers. The boot
+      menu labels the launch_daemon entries "Beta" (`807bb29d85`)
+- [ ] Open: none of the Phase 2-3 daemon side has run in an image (QEMU,
+      root, arm64 not tried); the `[Sandboxed]` list is empty, units join it
+      one at a time after their test; `Protect*=`/`Restrict*=`/... stay
+      parsed and not applied by design (isolation is gVisor's), see
+      `docs/koan/LAUNCH-DAEMON-UNITS.md` "Security"
 
 ### Not started (later milestones)
-- Kits (`libbe`) and `input_server` on CMake, needed before M5 can link
-- app_server on DRM, registrar, the rest of the VitruvianOS userland
-- Koan's decorators, WebKit bits (the Wayland server is M14, on Smithay)
+- WebKit (HaikuWebKit, for WebPositive; skipped behind a guard in M9 W4) and
+  Koan's decorators (the Wayland server is M14, on Smithay)
+- Done since this list was written: the kits and `input_server` on CMake (M9;
+  M5's add-ons link), app_server on DRM/KMS (M9-W3), registrar and the rest
+  of the userland that M9 lists
 
 ## Log
 
@@ -1508,4 +1524,10 @@ job queue and workers (3 per CPU; `launch.jobs=N` caps them);
 | 2026-12-07 | (this commit) | M15: janus runs the sessions in the launch_daemon boot (seatd, runtime dir, session bus, own cgroup; root-cgroup guard), boot splash stages; QEMU: splash, greeters, PAM login, lock/unlock, logout, Halt; systemd boot unchanged |
 | 2026-12-07 | (this commit) | Boot splash FIFO shared with the display device's group, so app_server ends the splash as the session user |
 | 2026-12-07 | (this commit) | M16: systemd unit files in the launch_daemon (parser, loader, conditions, exec, parallel start on the job queue, ordered stop); worker pool fixes; QEMU: graphical.target from the image's units, timings against systemd |
-| 2026-12-14 | (this commit) | M10 volume applet: `desklink` as a RunnableAddOn (Deskbar's `load_add_on()` + `instantiate_deskbar_item`); classic Media Kit in the image (`libmedia`, `media_server`, `media_addon_server`; janus_session starts `media_server` at login); media_addon_server opens add-ons through the directory's virtual ref; `xfer_entry_ref` carries a path between teams; libroot2 `strdup`/`strndup` keep their NULL test (GCC deleted it); writer add-on heap overflow fixed; `esound_sink` left out of the image as in air/OS; postinst makes `/system/bin` a link to `/bin` again (it was a directory holding `bin -> /bin`). Verified on koan-devkit (hand-deployed binaries): Media Kit lists PipeWire's outputs and inputs, the mixer plays into PipeWire, `desklink --add-volume` puts the speaker in the Deskbar tray, `setvolume` moves the mixer gain. Not verified: janus_session's start of `media_server` at login and the postinst link (need a new package/image and a fresh login) |
+| 2026-12-08 | `2bdc329a20` | M16: runsc (gVisor) as the sandbox runtime for launch_daemon units, `VOS_GVISOR` = none, prebuilt or source, pinned in `build/gvisor.cmake`, packaged as `vos-gvisor` (Apache-2.0) |
+| 2026-12-11 | `215b2d6f4d` | M16 Phase 2-3: `[Sandboxed]` units run in runsc (OCI bundle per command), `.timer`/`.socket`/`.path` units, `unitctl`, `ExecReload=`, re-read on SIGHUP, own D-Bus client for `Type=dbus`; `launch_unit_test` 1647 checks; daemon side not run in an image |
+| 2026-12-12 | `807bb29d85`, `bc9551563c` | Boot menus label the launch_daemon entries "Beta"; `BindIPv6Only=` takes a boolean |
+| 2026-12-13 | `fa22d820e3` | M16: sandbox modes (KVM platform, else trap platform, never unsandboxed; one retry on the trap platform), `unitctl security status/list`, `unitctl sc-service`; 1868 checks (1921 with runsc); not run as root, on arm64 or in QEMU |
+| 2026-12-14 | `15529b7c52` | M10 volume applet: `desklink` as a RunnableAddOn (Deskbar's `load_add_on()` + `instantiate_deskbar_item`); classic Media Kit in the image (`libmedia`, `media_server`, `media_addon_server`; janus_session starts `media_server` at login); media_addon_server opens add-ons through the directory's virtual ref; `xfer_entry_ref` carries a path between teams; libroot2 `strdup`/`strndup` keep their NULL test (GCC deleted it); writer add-on heap overflow fixed; `esound_sink` left out of the image as in air/OS; postinst makes `/system/bin` a link to `/bin` again (it was a directory holding `bin -> /bin`). Verified on koan-devkit (hand-deployed binaries): Media Kit lists PipeWire's outputs and inputs, the mixer plays into PipeWire, `desklink --add-volume` puts the speaker in the Deskbar tray, `setvolume` moves the mixer gain. Not verified: janus_session's start of `media_server` at login and the postinst link (need a new package/image and a fresh login) |
+| 2026-12-14 | (this commit) | Follow-ups to the volume applet: index_server opens its analyser add-ons through the directory's virtual ref (as media_addon_server and input_server); libroot2's fatal-signal handler no longer allocates (`backtrace_symbols_fd`, libgcc_s loaded at start) and arms a 10 s `alarm()` unless `VOS_DEBUGGER_ACTION` is `gdb`/`wait`, so a crash on a corrupted heap ends the team instead of hanging on the malloc lock; Debug builds still print libbacktrace's file:line after the raw trace. Verified on koan-devkit: a threaded heap-overflow test hung for good with the old libroot and now prints its stack and exits at once; `wait` still waits; the fixed index_server (run by hand, it is not in the image) loads AudioTagAnalyser and FullTextAnalyser |
+| 2026-12-14 | (this commit) | M14 Wayland GPU clients: smithay-koan advertises `zwp_linux_dmabuf_v1` v4, its feedback naming the render node (`VOS_WAYLAND_RENDER_NODE` or the first `/dev/dri/renderD*`), ARGB/XRGB/ABGR/XBGR8888 linear; Mesa picks the hardware driver (EGL was llvmpipe, hardware Vulkan swapchains failed). Zero copy: a toplevel that is one dmabuf surface goes to app_server as that buffer (`set_dmabuf` callback, `koan_cmd_set_buffer.dmabuf_fd`), shown as a keyed overlay the KMS GLES pass samples (`HWInterface::ImportOverlayBuffer`, `BitmapManager::CreateImportedOverlayBitmap`, KmsOverlay fourcc/offset); subsurfaces, popups and other buffers are composed as before, and a dmabuf the pass cannot take is copied through a mapping. `Overlay::TakeOverToken` now moves the channel. `VOS_WAYLAND_ZERO_COPY=0` turns it off. Display modes: the `displays` settings keep each output's exact timing and `SetScreenMode` stores them, so a mode the monitor does not list (1366x768@59.95 on a 1360x768 monitor) comes back at the next start. Verified on koan-devkit (Intel HD 4600): `eglinfo -p wayland` reports the Intel driver, es2gears (GLES) and vkcube (Vulkan) on Wayland, the GPU frame dump (`/tmp/vos-kms-dump-request`) shows both from their own buffers with correct overlap; 1366x768@59.95 back after a session restart. smithay-koan tests 20/20. Not done: no explicit sync (a client may reuse a released buffer while the pass still samples it), screenshots of zero-copy windows show the key colour (they read the CPU frame buffer) |
