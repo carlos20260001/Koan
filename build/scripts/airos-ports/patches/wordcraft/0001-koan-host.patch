@@ -1,0 +1,1110 @@
+Koan: the air/OS host on Linux with the Be API (--cfg koan)
+
+Copyright 2026, Koan contributors. Distributed under the terms of the MIT
+License (the files it changes keep their own licences).
+
+Builds apps/wordcraft-haiku for Koan: the host gated on
+any(target_os = "haiku", koan), Koan taking the air/OS branches for its
+settings folder, About text and updates; Mesa's non-conformant drivers
+(hasvk) accepted; frames shown through a Vulkan swapchain on the window's
+BView (VK_RENKU_surface, src/viewsurface.rs), with readback as fallback.
+Applies to airos-works/wordcraft 96827d468ee781723eef8afc6dc1d3609f5e4c5f.
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 4ccb4e5..2a59f52 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -103,6 +103,8 @@ arboard = { version = "3.7", default-features = false, features = ["wayland-data
+ 
+ [workspace.lints.rust]
+ unsafe_code = "forbid"
++# Koan: the air/OS host on Linux with the Be API (`--cfg koan`).
++unexpected_cfgs = { level = "warn", check-cfg = ['cfg(koan)'] }
+ 
+ [workspace.lints.clippy]
+ cognitive_complexity = "deny"
+diff --git a/apps/wordcraft-haiku/Cargo.toml b/apps/wordcraft-haiku/Cargo.toml
+index 6ed7070..882e26e 100644
+--- a/apps/wordcraft-haiku/Cargo.toml
++++ b/apps/wordcraft-haiku/Cargo.toml
+@@ -10,6 +10,7 @@ description = "WordCraft for air/OS and Haiku: the egui front end in a native BW
+ # `src/host.rs` (`#[allow(unsafe_code)]` there). Everything else denies it.
+ [lints.rust]
+ unsafe_code = "deny"
++unexpected_cfgs = { level = "warn", check-cfg = ['cfg(koan)'] }
+ 
+ [lints.clippy]
+ dbg_macro = "warn"
+@@ -42,7 +43,7 @@ getrandom = "0.3"
+ # PdfCraft draws its pages.
+ hayro = "0.7.1"
+ 
+-[target.'cfg(target_os = "haiku")'.dependencies]
++[target.'cfg(any(target_os = "haiku", koan))'.dependencies]
+ # The GPU renderer (src/gpu.rs, src/present.rs): egui drawn with Vulkan, as PhotoCraft's host does.
+ wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "vulkan"] }
+ egui-wgpu = { version = "0.37", default-features = false }
+diff --git a/apps/wordcraft-haiku/build.rs b/apps/wordcraft-haiku/build.rs
+index 8d4884c..7571fc2 100644
+--- a/apps/wordcraft-haiku/build.rs
++++ b/apps/wordcraft-haiku/build.rs
+@@ -6,7 +6,10 @@ fn main() {
+     println!("cargo:rerun-if-changed=native/host.cpp");
+     println!("cargo:rerun-if-changed=native/print.cpp");
+     println!("cargo:rerun-if-changed=native/mobile-kit/MobileKit.h");
+-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("haiku") {
++    // Koan (Linux with the Be API, built with `--cfg koan`) builds the same host against its
++    // own headers, which the build passes in CXXFLAGS.
++    let koan = std::env::var_os("CARGO_CFG_KOAN").is_some();
++    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("haiku") && !koan {
+         return;
+     }
+     cc::Build::new()
+diff --git a/apps/wordcraft-haiku/native/host.cpp b/apps/wordcraft-haiku/native/host.cpp
+index c521549..fed02dd 100644
+--- a/apps/wordcraft-haiku/native/host.cpp
++++ b/apps/wordcraft-haiku/native/host.cpp
+@@ -313,7 +313,8 @@ public:
+ 		fScale(1),
+ 		fCursor(-1),
+ 		fDragging(false),
+-		fDragEdges(0)
++		fDragEdges(0),
++		fSurface(false)
+ 	{
+ 		SetViewColor(B_TRANSPARENT_COLOR);
+ 		SetDrawingMode(B_OP_COPY);
+@@ -324,8 +325,17 @@ public:
+ 		delete fBitmap;
+ 	}
+ 
++	// Koan: a Vulkan swapchain shows the frames as the view's bitmap; the
++	// view must not paint over it.
++	void SetSurface(bool surface)
++	{
++		fSurface.store(surface);
++	}
++
+ 	virtual void Draw(BRect updateRect)
+ 	{
++		if (fSurface.load())
++			return;
+ 		// The frame is in device pixels (fScale per logical pixel, on an
+ 		// air/OS desktop drawn at a higher density): app_server scales the
+ 		// logical destination back up, so it lands one to one.
+@@ -791,6 +801,7 @@ private:
+ 	int32 fCursor;
+ 	bool fDragging;
+ 	int32 fDragEdges;
++	std::atomic<bool> fSurface;
+ 	BPoint fDragStart;
+ 	BRect fDragFrame;
+ 	BPoint fScreenWhere;
+@@ -1729,6 +1740,24 @@ wc_host_direct_sink(int32_t id, WcDirectSink sink)
+ }
+ 
+ 
++// The view a window draws in, for a Vulkan surface on it (Koan's
++// VK_RENKU_surface): it lives as long as the window, and the presenter lets
++// go of the surface before the window closes. `surface` says whether a
++// swapchain shows the frames from now on (the view then draws nothing) or
++// the presenter went back to drawing them through the view.
++void*
++wc_host_view(int32_t id, int32_t surface)
++{
++	std::lock_guard<std::mutex> lock(sWindowsLock);
++	std::map<int32, WcWindow*>::iterator found = sWindows.find(id);
++	if (found == sWindows.end())
++		return NULL;
++	WcView* view = found->second->View();
++	view->SetSurface(surface != 0);
++	return view;
++}
++
++
+ void
+ wc_host_window_info(int32_t id, WcWindowInfo* info)
+ {
+diff --git a/apps/wordcraft-haiku/src/gpu.rs b/apps/wordcraft-haiku/src/gpu.rs
+index acd3c14..1fddda0 100644
+--- a/apps/wordcraft-haiku/src/gpu.rs
++++ b/apps/wordcraft-haiku/src/gpu.rs
+@@ -50,12 +50,26 @@ impl Gpu {
+         let mut setup = WgpuSetup::without_display_handle();
+         let WgpuSetup::CreateNew(ref mut create) = setup else { return Err("Expected a new GPU device".into()) };
+         create.instance_descriptor.backends = wgpu::Backends::VULKAN;
++        #[cfg(koan)]
++        {
++            create.instance_descriptor.flags |= koan_flags();
++        }
+         create.native_adapter_selector = Some(Arc::new(|adapters, _surface| choose_adapter(adapters)));
+         // Only what egui and the presenter use: wgpu's downlevel limits with the adapter's own
+         // texture sizes, so the smaller GPUs of the arm64 boards (V3DV's 4096 px textures) get a
+         // device where egui-wgpu's default (WebGPU's limits, 8192 px textures) would be refused.
+         create.device_descriptor =
+             Arc::new(|adapter| wgpu::DeviceDescriptor { label: Some("WordCraft"), required_limits: required_limits(adapter), ..Default::default() });
++        // Koan: an instance the view surfaces can use (`viewsurface.rs`), or wgpu's own one, whose
++        // frames are read back, when that fails.
++        #[cfg(koan)]
++        let setup = match koan_setup() {
++            Ok(existing) => existing,
++            Err(e) => {
++                log::warn!(target: LOG, "Koan view surfaces unavailable ({e}); frames will be read back");
++                setup
++            }
++        };
+         let instance = pollster::block_on(setup.new_instance());
+         let config = WgpuConfiguration { wgpu_setup: setup, ..Default::default() };
+         let mut state = pollster::block_on(RenderState::create(&config, &instance, None, RendererOptions::default())).map_err(|e| e.to_string())?;
+@@ -175,7 +189,7 @@ impl Gpu {
+             size[1],
+             encoded.as_secs_f64() * 1e3,
+             shown.wait.as_secs_f64() * 1e3,
+-            if shown.direct { "direct" } else { "readback" },
++            if shown.direct { surface.presenter.mode().name() } else { "readback" },
+             shown.pixels,
+             shown.rects
+         );
+@@ -216,6 +230,27 @@ fn required_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
+     wgpu::Limits::downlevel_defaults().using_resolution(have.clone()).using_alignment(have)
+ }
+ 
++/// Koan runs on Debian's Mesa, whose drivers for older GPUs (hasvk on Haswell and Ivy Bridge)
++/// are not Vulkan conformant; wgpu hides those, which left only llvmpipe and so the rasteriser.
++/// They draw egui correctly, so they are taken; a device that fails still falls back to the
++/// rasteriser (the device-lost handler).
++#[cfg(koan)]
++fn koan_flags() -> wgpu::InstanceFlags {
++    wgpu::InstanceFlags::from_build_config().with_env() | wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER
++}
++
++/// Koan: the instance (with the view surfaces' extension), adapter and device, made here and
++/// handed to egui-wgpu.
++#[cfg(koan)]
++fn koan_setup() -> Result<WgpuSetup, String> {
++    let instance = crate::viewsurface::instance(koan_flags())?;
++    let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
++    let adapter = choose_adapter(&adapters)?;
++    let descriptor = wgpu::DeviceDescriptor { label: Some("WordCraft"), required_limits: required_limits(&adapter), ..Default::default() };
++    let (device, queue) = pollster::block_on(adapter.request_device(&descriptor)).map_err(|e| e.to_string())?;
++    Ok(WgpuSetup::Existing(egui_wgpu::WgpuSetupExisting { instance, adapter, device, queue }))
++}
++
+ /// Why `adapter` can't draw the windows, or `None` when it can.
+ fn unusable(adapter: &wgpu::Adapter) -> Option<String> {
+     let info = adapter.get_info();
+diff --git a/apps/wordcraft-haiku/src/host.rs b/apps/wordcraft-haiku/src/host.rs
+index cc47ae5..5959aa2 100644
+--- a/apps/wordcraft-haiku/src/host.rs
++++ b/apps/wordcraft-haiku/src/host.rs
+@@ -90,6 +90,7 @@ unsafe extern "C" {
+     fn wc_host_present_rects(window: i32, pixels: *const u32, w: i32, h: i32, rects: *const i32, count: i32, scale: f32);
+     fn wc_host_direct_sink(window: i32, sink: Option<unsafe extern "C" fn(i32, *const RawDirect)>);
+     fn wc_host_window_info(window: i32, info: *mut RawWindowInfo);
++    fn wc_host_view(window: i32, surface: i32) -> *mut c_void;
+     fn wc_host_set_title(window: i32, title: *const c_char);
+     fn wc_host_window_command(window: i32, command: i32, a: f32, b: f32);
+     fn wc_host_set_cursor(window: i32, id: i32);
+@@ -307,6 +308,11 @@ unsafe extern "C" fn direct_connected(window: i32, raw: *const RawDirect) {
+ pub struct Native(pub i32);
+ 
+ impl crate::present::Native for Native {
++    fn view(&self, surface: bool) -> *mut c_void {
++        // SAFETY: a lookup and a flag; the pointer is only handed to the Vulkan surface.
++        unsafe { wc_host_view(self.0, i32::from(surface)) }
++    }
++
+     fn show(&self, pixels: &[u32], size: [u32; 2], rects: &[[u32; 4]], scale: f32) {
+         let [w, h] = size;
+         if pixels.len() < (w as usize).saturating_mul(h as usize) || rects.is_empty() {
+diff --git a/apps/wordcraft-haiku/src/main.rs b/apps/wordcraft-haiku/src/main.rs
+index 58f7d94..db4ab92 100644
+--- a/apps/wordcraft-haiku/src/main.rs
++++ b/apps/wordcraft-haiku/src/main.rs
+@@ -10,7 +10,7 @@
+ //! Usage: `WordCraft [--sample] [--control PORT] [FILE…]`, as the desktop app.
+ #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+ // Elsewhere only the platform-neutral parts build (and are tested).
+-#![cfg_attr(not(target_os = "haiku"), allow(dead_code))]
++#![cfg_attr(not(any(target_os = "haiku", koan)), allow(dead_code))]
+ 
+ mod damage;
+ mod keys;
+@@ -18,51 +18,53 @@ mod print;
+ mod raster;
+ mod viewports;
+ 
+-#[cfg(target_os = "haiku")]
++#[cfg(any(target_os = "haiku", koan))]
+ mod gpu;
+ 
+-#[cfg(target_os = "haiku")]
++#[cfg(any(target_os = "haiku", koan))]
+ #[path = "../../wordcraft/src/control_server.rs"]
+ mod control_server;
+-#[cfg(target_os = "haiku")]
++#[cfg(any(target_os = "haiku", koan))]
+ mod host;
+ // Declared through its folder so that its own `mod tests` (src/logging/tests.rs) resolves.
+-#[cfg(target_os = "haiku")]
++#[cfg(any(target_os = "haiku", koan))]
+ #[path = "../../wordcraft/src"]
+ mod upstream {
+     pub mod logging;
+ }
+-#[cfg(target_os = "haiku")]
++#[cfg(any(target_os = "haiku", koan))]
+ use upstream::logging;
+-#[cfg(target_os = "haiku")]
++#[cfg(any(target_os = "haiku", koan))]
+ mod platform;
+-#[cfg(target_os = "haiku")]
++#[cfg(any(target_os = "haiku", koan))]
+ mod present;
+-#[cfg(target_os = "haiku")]
++#[cfg(any(target_os = "haiku", koan))]
+ #[path = "../../wordcraft/src/region.rs"]
+ mod region;
+-#[cfg(target_os = "haiku")]
++#[cfg(any(target_os = "haiku", koan))]
+ mod scanout;
+-#[cfg(target_os = "haiku")]
++#[cfg(any(target_os = "haiku", koan))]
+ mod services;
+-#[cfg(target_os = "haiku")]
++#[cfg(koan)]
++mod viewsurface;
++#[cfg(any(target_os = "haiku", koan))]
+ mod shell;
+ 
+-#[cfg(not(target_os = "haiku"))]
++#[cfg(not(any(target_os = "haiku", koan)))]
+ fn main() {
+     let _ = std::io::Write::write_all(&mut std::io::stderr(), b"WordCraft for air/OS runs on Haiku; elsewhere run `wordcraft`.\n");
+     std::process::exit(1);
+ }
+ 
+-#[cfg(target_os = "haiku")]
++#[cfg(any(target_os = "haiku", koan))]
+ use haiku::*;
+ 
+-#[cfg(target_os = "haiku")]
++#[cfg(any(target_os = "haiku", koan))]
+ fn main() {
+     haiku::main()
+ }
+ 
+-#[cfg(target_os = "haiku")]
++#[cfg(any(target_os = "haiku", koan))]
+ mod haiku {
+     use std::rc::Rc;
+ 
+diff --git a/apps/wordcraft-haiku/src/present.rs b/apps/wordcraft-haiku/src/present.rs
+index f763019..564e644 100644
+--- a/apps/wordcraft-haiku/src/present.rs
++++ b/apps/wordcraft-haiku/src/present.rs
+@@ -47,14 +47,20 @@ pub enum Mode {
+     Direct,
+     Readback,
+     Full,
++    /// Koan: a Vulkan swapchain on the window's view (`viewsurface.rs`).
++    View,
+ }
+ 
+ impl Mode {
+-    /// From an environment variable: `direct`, `full`, or anything else for readback.
++    /// From an environment variable: `direct`, `full`, `view` (Koan), or else the default:
++    /// readback, and on Koan the view surface.
+     pub fn from_env(var: &str) -> Self {
+         match std::env::var(var).as_deref() {
+             Ok("direct") => Self::Direct,
+             Ok("full") => Self::Full,
++            Ok("readback") => Self::Readback,
++            Ok("view") => Self::View,
++            _ if cfg!(koan) => Self::View,
+             _ => Self::Readback,
+         }
+     }
+@@ -64,12 +70,18 @@ impl Mode {
+             Self::Direct => "direct to screen",
+             Self::Readback => "changed tiles read back",
+             Self::Full => "full readback",
++            Self::View => "Vulkan swapchain on the view",
+         }
+     }
+ }
+ 
+ /// The native window, as the presenter needs it.
+ pub trait Native {
++    /// The window's `BView`, for a Vulkan surface on it (Koan), or null; `surface` says whether
++    /// a swapchain shows the frames from now on (the view then draws nothing of its own).
++    fn view(&self, _surface: bool) -> *mut std::ffi::c_void {
++        std::ptr::null_mut()
++    }
+     /// Draws the rectangles (`[x0, y0, x1, y1)` device pixels) of `pixels` (`size`, 0xAARRGGBB
+     /// rows) into the window through app_server, and returns once app_server has drawn them.
+     fn show(&self, pixels: &[u32], size: [u32; 2], rects: &[[u32; 4]], scale: f32);
+@@ -223,6 +235,10 @@ pub struct Presenter {
+     /// `PRESENT_VERIFY=1`: check each direct frame against what the screen then shows.
+     verify: bool,
+     lost: Arc<AtomicBool>,
++    /// Koan: the swapchain on the window's view, while [`Mode::View`] works.
++    #[cfg(koan)]
++    view: Option<crate::viewsurface::ViewSurface>,
++    view_errors: u32,
+ }
+ 
+ impl Presenter {
+@@ -283,6 +299,21 @@ impl Presenter {
+         });
+         native.set_direct_link(link.clone());
+         let mode = if mode == Mode::Direct && link.is_none() { Mode::Readback } else { mode };
++        #[cfg(koan)]
++        let view = (mode == Mode::View)
++            .then(|| match crate::viewsurface::ViewSurface::new(device, queue, native.view(true)) {
++                Ok(view) => Some(view),
++                Err(e) => {
++                    native.view(false);
++                    log::warn!(target: "present", "no view surface ({e}); reading frames back");
++                    None
++                }
++            })
++            .flatten();
++        #[cfg(koan)]
++        let mode = if mode == Mode::View && view.is_none() { Mode::Readback } else { mode };
++        #[cfg(not(koan))]
++        let mode = if mode == Mode::View { Mode::Readback } else { mode };
+         Self {
+             device: device.clone(),
+             queue: queue.clone(),
+@@ -301,6 +332,9 @@ impl Presenter {
+             last_sync: Instant::now(),
+             verify: std::env::var("PRESENT_VERIFY").as_deref() == Ok("1"),
+             lost,
++            #[cfg(koan)]
++            view,
++            view_errors: 0,
+         }
+     }
+ 
+@@ -394,6 +428,25 @@ impl Presenter {
+     /// frame. An empty `commands` shows the last frame again.
+     pub fn present(&mut self, commands: Vec<wgpu::CommandBuffer>, native: &dyn Native, scale: f32) -> Result<Shown, String> {
+         let mut commands = Some(commands);
++        #[cfg(koan)]
++        if self.mode == Mode::View {
++            match self.present_view(&mut commands) {
++                Ok(shown) => {
++                    self.view_errors = 0;
++                    return Ok(shown);
++                }
++                Err(e) => {
++                    self.view_errors += 1;
++                    log::warn!(target: "present", "view present failed ({e}); reading the frame back");
++                    if self.view_errors >= 3 {
++                        log::warn!(target: "present", "view present keeps failing; reading frames back from now on");
++                        self.view = None;
++                        self.mode = Mode::Readback;
++                        native.view(false);
++                    }
++                }
++            }
++        }
+         if self.mode == Mode::Direct {
+             match self.present_direct(&mut commands) {
+                 Ok(Some(shown)) => {
+@@ -414,6 +467,21 @@ impl Presenter {
+         self.read_back(commands.take().unwrap_or_default(), native, scale, self.mode == Mode::Full)
+     }
+ 
++    /// Koan's path: the frame into the view's swapchain. The layer shows it in the view, so
++    /// app_server has it as well (screenshots, a window moved away): nothing to catch up.
++    #[cfg(koan)]
++    fn present_view(&mut self, commands: &mut Option<Vec<wgpu::CommandBuffer>>) -> Result<Shown, String> {
++        let start = Instant::now();
++        if let Some(commands) = commands.take()
++            && !commands.is_empty()
++        {
++            self.queue.submit(commands);
++        }
++        let (Some(frame), Some(view)) = (&self.frame, self.view.as_mut()) else { return Err("no frame or view surface".into()) };
++        let pixels = view.present(&frame.current, frame.size)?;
++        Ok(Shown { direct: true, pixels, rects: usize::from(pixels > 0), wait: start.elapsed() })
++    }
++
+     /// The direct path: `Ok(None)` when this frame cannot go that way (then `commands` is still
+     /// there, or was submitted already when it is `None`).
+     fn present_direct(&mut self, commands: &mut Option<Vec<wgpu::CommandBuffer>>) -> Result<Option<Shown>, String> {
+@@ -744,6 +812,11 @@ impl Presenter {
+         native.set_direct_link(None);
+         self.link = None;
+         self.drop_scanout();
++        // The surface lets go of the view before the window closes.
++        #[cfg(koan)]
++        if self.view.take().is_some() {
++            native.view(false);
++        }
+     }
+ }
+ 
+diff --git a/apps/wordcraft-haiku/src/print.rs b/apps/wordcraft-haiku/src/print.rs
+index 348e9c5..b061f36 100644
+--- a/apps/wordcraft-haiku/src/print.rs
++++ b/apps/wordcraft-haiku/src/print.rs
+@@ -352,11 +352,11 @@ fn receipt(pages: usize, copies: u32, duplex: Option<Duplex>) -> String {
+ }
+ 
+ // `print` is for hosts whose pages aren't a PDF (WordCraft hands over one).
+-#[cfg(target_os = "haiku")]
++#[cfg(any(target_os = "haiku", koan))]
+ #[allow(unused_imports)]
+ pub use native::{print, print_pdf, printers, shift_down};
+ 
+-#[cfg(target_os = "haiku")]
++#[cfg(any(target_os = "haiku", koan))]
+ mod native {
+     use std::ffi::{CStr, CString, c_char, c_void};
+ 
+diff --git a/apps/wordcraft-haiku/src/viewsurface.rs b/apps/wordcraft-haiku/src/viewsurface.rs
+new file mode 100644
+index 0000000..9e8a081
+--- /dev/null
++++ b/apps/wordcraft-haiku/src/viewsurface.rs
+@@ -0,0 +1,507 @@
++//! Koan: frames shown through a Vulkan swapchain on the window's `BView` (Koan's
++//! `VK_RENKU_surface`, the view-surface layer in its Vulkan loader), instead of read back to the
++//! processor and drawn by app_server.
++//!
++//! Koan is Linux with the Be API. Its loader has no window-system surface for a `BView`; the
++//! layer `VK_LAYER_VOS_view_surface` makes a headless surface (`VK_EXT_headless_surface`, with
++//! a `VkSurfaceCreateInfoRENKU` naming the view chained to it) present into the view. wgpu does
++//! not ask for that extension, so [`instance`] makes the Vulkan instance itself with it and hands
++//! it to wgpu, and [`ViewSurface`] runs the swapchain with the raw device under wgpu's.
++//!
++//! A frame goes: wgpu copies it from the frame texture into a buffer (on the GPU; buffers have no
++//! layout to agree on with wgpu's tracking), then a command buffer of our own on wgpu's queue
++//! copies the buffer into the acquired swapchain image and moves it to the present layout, and
++//! the image is presented behind that submission's semaphore. The layer shows it in the view.
++//! Everything runs on the interface thread, the only one that submits to the queue.
++#![allow(unsafe_code)]
++
++use std::ffi::{CStr, c_void};
++use std::time::Duration;
++
++use ash::vk;
++
++/// How long an acquire may wait before the frame is dropped (the layer's own lock timeout is
++/// 100 ms, so a busy window does not stall the interface for longer).
++const ACQUIRE_TIMEOUT: Duration = Duration::from_millis(100);
++
++/// `VkSurfaceCreateInfoRENKU` (Koan's `vulkan/vulkan_renku.h`), chained to the headless surface's
++/// create info.
++#[repr(C)]
++struct SurfaceCreateInfoRenku {
++    s_type: vk::StructureType,
++    p_next: *const c_void,
++    flags: vk::Flags,
++    view: *mut c_void,
++}
++const STRUCTURE_TYPE_SURFACE_CREATE_INFO_RENKU: i32 = 1_000_734_000;
++
++/// A wgpu instance on a Vulkan instance that also has `VK_EXT_headless_surface`, which the
++/// view surfaces need; the rest is what wgpu would enable itself.
++pub fn instance(flags: wgpu::InstanceFlags) -> Result<wgpu::Instance, String> {
++    use wgpu::hal::vulkan::Instance as HalInstance;
++    // SAFETY: loads the system's Vulkan loader.
++    let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("no Vulkan loader: {e}"))?;
++    // SAFETY: a plain query.
++    let version = match unsafe { entry.try_enumerate_instance_version() } {
++        Ok(Some(version)) => version,
++        Ok(None) => vk::API_VERSION_1_0,
++        Err(e) => return Err(format!("Vulkan instance version: {e}")),
++    };
++    let mut extensions = HalInstance::desired_extensions(&entry, version, flags).map_err(|e| e.to_string())?;
++    // SAFETY: a plain query.
++    let available = unsafe { entry.enumerate_instance_extension_properties(None) }.map_err(|e| e.to_string())?;
++    let has = |name: &CStr| available.iter().any(|p| p.extension_name_as_c_str() == Ok(name));
++    if !has(ash::ext::headless_surface::NAME) {
++        return Err("the Vulkan loader has no VK_EXT_headless_surface (Koan's view surfaces)".into());
++    }
++    extensions.push(ash::ext::headless_surface::NAME);
++    let names: Vec<*const std::ffi::c_char> = extensions.iter().map(|e| e.as_ptr()).collect();
++    // As wgpu-hal: 1.0 stays 1.0, anything newer asks for 1.3, the most wgpu-hal knows.
++    let api = if version < vk::API_VERSION_1_1 { vk::API_VERSION_1_0 } else { vk::API_VERSION_1_3 };
++    let app = vk::ApplicationInfo::default().application_name(c"WordCraft").engine_name(c"wgpu-hal").api_version(api);
++    let create = vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&names);
++    // SAFETY: the create info and the names it points to live for the call.
++    let raw = unsafe { entry.create_instance(&create, None) }.map_err(|e| format!("Vulkan instance: {e}"))?;
++    // SAFETY: `raw` was made from `entry` with `version`, these extensions (a superset of
++    // wgpu-hal's desired ones) and these flags; with no drop callback wgpu-hal owns it.
++    let hal = unsafe {
++        HalInstance::from_raw(entry, raw, version, 0, None, extensions, flags, wgpu::MemoryBudgetThresholds::default(), false, None)
++    }
++    .map_err(|e| e.to_string())?;
++    // SAFETY: a valid wgpu-hal Vulkan instance.
++    Ok(unsafe { wgpu::Instance::from_hal::<wgpu::hal::api::Vulkan>(hal) })
++}
++
++/// The raw Vulkan objects under a wgpu device, cloned out of its hal guard.
++struct Raw {
++    instance: ash::Instance,
++    entry: ash::Entry,
++    device: ash::Device,
++    physical: vk::PhysicalDevice,
++    queue: vk::Queue,
++    family: u32,
++}
++
++fn raw(device: &wgpu::Device) -> Option<Raw> {
++    // SAFETY: only copies the handles out; the guard is dropped at once, and the handles are used
++    // while `device` (which the presenter keeps) lives.
++    let hal = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }?;
++    let shared = hal.shared_instance();
++    Some(Raw {
++        instance: shared.raw_instance().clone(),
++        entry: shared.entry().clone(),
++        device: hal.raw_device().clone(),
++        physical: hal.raw_physical_device(),
++        queue: hal.raw_queue(),
++        family: hal.queue_family_index(),
++    })
++}
++
++struct Swapchain {
++    raw: vk::SwapchainKHR,
++    images: Vec<vk::Image>,
++    /// Signalled by the copy into each image, waited on by its present.
++    ready: Vec<vk::Semaphore>,
++    extent: [u32; 2],
++    /// The frame size this swapchain was made for.
++    size: [u32; 2],
++}
++
++struct Staging {
++    buffer: wgpu::Buffer,
++    raw: vk::Buffer,
++    size: [u32; 2],
++    bytes_per_row: u32,
++}
++
++/// A window's view as a Vulkan surface, with its swapchain.
++pub struct ViewSurface {
++    device: wgpu::Device,
++    queue: wgpu::Queue,
++    raw: Raw,
++    surface_fn: ash::khr::surface::Instance,
++    swapchain_fn: ash::khr::swapchain::Device,
++    surface: vk::SurfaceKHR,
++    swapchain: Option<Swapchain>,
++    stale: bool,
++    pool: vk::CommandPool,
++    commands: vk::CommandBuffer,
++    /// Our last submission is done (made signalled).
++    done: vk::Fence,
++    acquired: vk::Fence,
++    staging: Option<Staging>,
++}
++
++impl ViewSurface {
++    /// The view `view` (a `BView*` from the host, alive as long as its window) as a surface for
++    /// `device`, which must be a Vulkan device on an [`instance`].
++    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, view: *mut c_void) -> Result<Self, String> {
++        if view.is_null() {
++            return Err("the window has no view".into());
++        }
++        let raw = raw(device).ok_or("not a Vulkan device")?;
++        let headless = ash::ext::headless_surface::Instance::new(&raw.entry, &raw.instance);
++        let renku = SurfaceCreateInfoRenku {
++            s_type: vk::StructureType::from_raw(STRUCTURE_TYPE_SURFACE_CREATE_INFO_RENKU),
++            p_next: std::ptr::null(),
++            flags: 0,
++            view,
++        };
++        let mut info = vk::HeadlessSurfaceCreateInfoEXT::default();
++        info.p_next = (&raw const renku).cast();
++        // SAFETY: the instance has VK_EXT_headless_surface ([`instance`]); `renku` lives for the
++        // call; the layer keeps the view, which outlives the surface (dropped in `detach`).
++        let surface = unsafe { headless.create_headless_surface(&info, None) }.map_err(|e| format!("view surface: {e}"))?;
++        let surface_fn = ash::khr::surface::Instance::new(&raw.entry, &raw.instance);
++        // SAFETY: plain queries on live handles.
++        let supported = unsafe { surface_fn.get_physical_device_surface_support(raw.physical, raw.family, surface) };
++        if supported != Ok(true) {
++            // SAFETY: made above, used by nothing.
++            unsafe { surface_fn.destroy_surface(surface, None) };
++            return Err("the GPU's queue cannot present to the view".into());
++        }
++        let swapchain_fn = ash::khr::swapchain::Device::new(&raw.instance, &raw.device);
++        let cleanup = |pool: Option<vk::CommandPool>| {
++            // SAFETY: objects made here, used by nothing yet.
++            unsafe {
++                if let Some(pool) = pool {
++                    raw.device.destroy_command_pool(pool, None);
++                }
++                surface_fn.destroy_surface(surface, None);
++            }
++        };
++        let pool_info = vk::CommandPoolCreateInfo::default()
++            .queue_family_index(raw.family)
++            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
++        // SAFETY: a pool for wgpu's queue family on its device.
++        let pool = match unsafe { raw.device.create_command_pool(&pool_info, None) } {
++            Ok(pool) => pool,
++            Err(e) => {
++                cleanup(None);
++                return Err(format!("command pool: {e}"));
++            }
++        };
++        let alloc = vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1);
++        // SAFETY: from the pool just made.
++        let commands = match unsafe { raw.device.allocate_command_buffers(&alloc) }.map(|v| v.first().copied()) {
++            Ok(Some(c)) => c,
++            Ok(None) | Err(_) => {
++                cleanup(Some(pool));
++                return Err("command buffer".into());
++            }
++        };
++        // SAFETY: plain object creation.
++        let fences = unsafe {
++            (
++                raw.device.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None),
++                raw.device.create_fence(&vk::FenceCreateInfo::default(), None),
++            )
++        };
++        let (done, acquired) = match fences {
++            (Ok(d), Ok(a)) => (d, a),
++            (d, a) => {
++                // SAFETY: whichever was made is destroyed.
++                unsafe {
++                    for f in [d, a].into_iter().flatten() {
++                        raw.device.destroy_fence(f, None);
++                    }
++                }
++                cleanup(Some(pool));
++                return Err("fences".into());
++            }
++        };
++        Ok(Self {
++            device: device.clone(),
++            queue: queue.clone(),
++            raw,
++            surface_fn,
++            swapchain_fn,
++            surface,
++            swapchain: None,
++            stale: false,
++            pool,
++            commands,
++            done,
++            acquired,
++            staging: None,
++        })
++    }
++
++    /// Shows `source` (a [`crate::present::FORMAT`] texture of `size` with `COPY_SRC`) in the view.
++    /// `Ok(0)` when the frame was dropped (the window was busy), else the pixels shown.
++    pub fn present(&mut self, source: &wgpu::Texture, size: [u32; 2]) -> Result<u64, String> {
++        if size[0] == 0 || size[1] == 0 {
++            return Ok(0);
++        }
++        self.ensure_staging(size)?;
++        let staging = self.staging.as_ref().ok_or("no staging buffer")?;
++        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("present: into the view") });
++        encoder.copy_texture_to_buffer(
++            wgpu::TexelCopyTextureInfo { texture: source, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
++            wgpu::TexelCopyBufferInfo {
++                buffer: &staging.buffer,
++                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(staging.bytes_per_row), rows_per_image: Some(size[1]) },
++            },
++            wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
++        );
++        self.queue.submit([encoder.finish()]);
++
++        if self.stale || self.swapchain.as_ref().is_none_or(|s| s.size != size) {
++            self.make_swapchain(size)?;
++        }
++        let Some(index) = self.acquire()? else { return Ok(0) };
++        let (image, ready, extent) = {
++            let swapchain = self.swapchain.as_ref().ok_or("no swapchain")?;
++            let image = *swapchain.images.get(index as usize).ok_or("swapchain image out of range")?;
++            let ready = *swapchain.ready.get(index as usize).ok_or("swapchain semaphore out of range")?;
++            (image, ready, swapchain.extent)
++        };
++        let width = size[0].min(extent[0]);
++        let height = size[1].min(extent[1]);
++        let staging = self.staging.as_ref().ok_or("no staging buffer")?;
++        let d = &self.raw.device;
++        let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
++        // SAFETY: our command buffer, recorded once its last submission is done (`done`); the
++        // buffer and image are alive; wgpu's copy into the buffer was submitted before on the same
++        // queue, so the first barrier (whose scope covers earlier submissions) orders after it.
++        unsafe {
++            d.wait_for_fences(&[self.done], true, u64::MAX).map_err(|e| format!("wait: {e}"))?;
++            d.reset_fences(&[self.done]).map_err(|e| format!("fence: {e}"))?;
++            d.reset_command_buffer(self.commands, vk::CommandBufferResetFlags::empty()).map_err(|e| format!("reset: {e}"))?;
++            d.begin_command_buffer(self.commands, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
++                .map_err(|e| format!("begin: {e}"))?;
++            let after_copy = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
++            let to_dst = vk::ImageMemoryBarrier::default()
++                .image(image)
++                .subresource_range(range)
++                .old_layout(vk::ImageLayout::UNDEFINED)
++                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
++                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
++                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
++                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
++            d.cmd_pipeline_barrier(
++                self.commands,
++                vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::TOP_OF_PIPE,
++                vk::PipelineStageFlags::TRANSFER,
++                vk::DependencyFlags::empty(),
++                &[after_copy],
++                &[],
++                &[to_dst],
++            );
++            let region = vk::BufferImageCopy::default()
++                .buffer_row_length(staging.bytes_per_row / 4)
++                .buffer_image_height(size[1])
++                .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
++                .image_extent(vk::Extent3D { width, height, depth: 1 });
++            d.cmd_copy_buffer_to_image(self.commands, staging.raw, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
++            let to_present = vk::ImageMemoryBarrier::default()
++                .image(image)
++                .subresource_range(range)
++                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
++                .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
++                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
++                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
++                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
++            d.cmd_pipeline_barrier(
++                self.commands,
++                vk::PipelineStageFlags::TRANSFER,
++                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
++                vk::DependencyFlags::empty(),
++                &[],
++                &[],
++                &[to_present],
++            );
++            d.end_command_buffer(self.commands).map_err(|e| format!("end: {e}"))?;
++            let commands = [self.commands];
++            let signal = [ready];
++            let submit = vk::SubmitInfo::default().command_buffers(&commands).signal_semaphores(&signal);
++            d.queue_submit(self.raw.queue, &[submit], self.done).map_err(|e| format!("submit: {e}"))?;
++        }
++        let swapchain = self.swapchain.as_ref().ok_or("no swapchain")?;
++        let (wait, chains, indices) = ([ready], [swapchain.raw], [index]);
++        let info = vk::PresentInfoKHR::default().wait_semaphores(&wait).swapchains(&chains).image_indices(&indices);
++        // SAFETY: the image was acquired and its copy submitted, signalling `ready`.
++        match unsafe { self.swapchain_fn.queue_present(self.raw.queue, &info) } {
++            Ok(false) => {}
++            Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.stale = true,
++            Err(e) => return Err(format!("present: {e}")),
++        }
++        Ok(u64::from(width) * u64::from(height))
++    }
++
++    /// The next image, or `None` when the window is too busy to take a frame now.
++    fn acquire(&mut self) -> Result<Option<u32>, String> {
++        for _ in 0..2 {
++            let swapchain = self.swapchain.as_ref().ok_or("no swapchain")?.raw;
++            let timeout = u64::try_from(ACQUIRE_TIMEOUT.as_nanos()).unwrap_or(u64::MAX);
++            // SAFETY: our swapchain and unsignalled fence.
++            match unsafe { self.swapchain_fn.acquire_next_image(swapchain, timeout, vk::Semaphore::null(), self.acquired) } {
++                Ok((index, suboptimal)) => {
++                    // SAFETY: the acquire signals the fence.
++                    unsafe {
++                        self.raw.device.wait_for_fences(&[self.acquired], true, u64::MAX).map_err(|e| format!("acquire wait: {e}"))?;
++                        self.raw.device.reset_fences(&[self.acquired]).map_err(|e| format!("fence: {e}"))?;
++                    }
++                    self.stale |= suboptimal;
++                    return Ok(Some(index));
++                }
++                Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => return Ok(None),
++                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
++                    let size = self.swapchain.as_ref().map(|s| s.size).ok_or("no swapchain")?;
++                    self.make_swapchain(size)?;
++                }
++                Err(e) => return Err(format!("acquire: {e}")),
++            }
++        }
++        Ok(None)
++    }
++
++    fn ensure_staging(&mut self, size: [u32; 2]) -> Result<(), String> {
++        if self.staging.as_ref().is_some_and(|s| s.size == size) {
++            return Ok(());
++        }
++        let bytes_per_row = (size[0].checked_mul(4).ok_or("window too wide")?).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
++        let bytes = u64::from(bytes_per_row) * u64::from(size[1]);
++        if bytes > self.device.limits().max_buffer_size.min(512 << 20) {
++            return Err("window exceeds the presenter's memory budget".into());
++        }
++        // The old one may still be read by a copy in flight.
++        self.wait_done()?;
++        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
++            label: Some("present: view staging"),
++            size: bytes,
++            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
++            mapped_at_creation: false,
++        });
++        // SAFETY: only reads the handle, used while `buffer` (kept beside it) lives.
++        let raw = unsafe { buffer.as_hal::<wgpu::hal::api::Vulkan>().map(|b| b.raw_handle()) }.ok_or("staging buffer is not a Vulkan buffer")?;
++        self.staging = Some(Staging { buffer, raw, size, bytes_per_row });
++        Ok(())
++    }
++
++    fn make_swapchain(&mut self, size: [u32; 2]) -> Result<(), String> {
++        let (physical, surface) = (self.raw.physical, self.surface);
++        // SAFETY: plain queries on live handles.
++        let (caps, formats, modes) = unsafe {
++            (
++                self.surface_fn.get_physical_device_surface_capabilities(physical, surface).map_err(|e| format!("surface: {e}"))?,
++                self.surface_fn.get_physical_device_surface_formats(physical, surface).map_err(|e| format!("surface formats: {e}"))?,
++                self.surface_fn.get_physical_device_surface_present_modes(physical, surface).map_err(|e| format!("present modes: {e}"))?,
++            )
++        };
++        if !caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_DST) {
++            return Err("the view surface's images cannot be copied into".into());
++        }
++        // The frames are B, G, R, A bytes (`present::FORMAT`).
++        let format = formats
++            .iter()
++            .find(|f| f.format == vk::Format::B8G8R8A8_UNORM)
++            .or_else(|| formats.first())
++            .copied()
++            .ok_or("the view surface offers no format")?;
++        if format.format != vk::Format::B8G8R8A8_UNORM {
++            return Err(format!("the view surface offers {:?}, not B8G8R8A8_UNORM", format.format));
++        }
++        // Mailbox: a present never blocks the interface; the layer drops what the view
++        // could not take. FIFO, which every surface has, otherwise.
++        let mode = [vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE]
++            .into_iter()
++            .find(|m| modes.contains(m))
++            .unwrap_or(vk::PresentModeKHR::FIFO);
++        // The layer reports the view's size, or `u32::MAX` while it does not know it.
++        let extent = if caps.current_extent.width == u32::MAX {
++            vk::Extent2D { width: size[0], height: size[1] }
++        } else {
++            caps.current_extent
++        };
++        if extent.width == 0 || extent.height == 0 {
++            return Err("the view has no size".into());
++        }
++        let mut count = caps.min_image_count.max(2) + 1;
++        if caps.max_image_count > 0 {
++            count = count.min(caps.max_image_count);
++        }
++        let alpha = [vk::CompositeAlphaFlagsKHR::OPAQUE, vk::CompositeAlphaFlagsKHR::INHERIT, vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED]
++            .into_iter()
++            .find(|a| caps.supported_composite_alpha.contains(*a))
++            .unwrap_or(vk::CompositeAlphaFlagsKHR::OPAQUE);
++        let old = self.swapchain.take();
++        let info = vk::SwapchainCreateInfoKHR::default()
++            .surface(surface)
++            .min_image_count(count)
++            .image_format(format.format)
++            .image_color_space(format.color_space)
++            .image_extent(extent)
++            .image_array_layers(1)
++            .image_usage(vk::ImageUsageFlags::TRANSFER_DST)
++            .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
++            .pre_transform(caps.current_transform)
++            .composite_alpha(alpha)
++            .present_mode(mode)
++            .clipped(true)
++            .old_swapchain(old.as_ref().map_or(vk::SwapchainKHR::null(), |s| s.raw));
++        // SAFETY: the surface is ours; the old swapchain is retired by this call.
++        let made = unsafe { self.swapchain_fn.create_swapchain(&info, None) };
++        if let Some(old) = old {
++            self.destroy_swapchain(old);
++        }
++        let raw = made.map_err(|e| format!("swapchain: {e}"))?;
++        // SAFETY: the swapchain just made.
++        let images = match unsafe { self.swapchain_fn.get_swapchain_images(raw) } {
++            Ok(images) => images,
++            Err(e) => {
++                // SAFETY: made above, used by nothing.
++                unsafe { self.swapchain_fn.destroy_swapchain(raw, None) };
++                return Err(format!("swapchain images: {e}"));
++            }
++        };
++        let mut ready = Vec::with_capacity(images.len());
++        for _ in &images {
++            // SAFETY: plain object creation.
++            match unsafe { self.raw.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) } {
++                Ok(s) => ready.push(s),
++                Err(e) => {
++                    self.destroy_swapchain(Swapchain { raw, images, ready, extent: [0, 0], size });
++                    return Err(format!("semaphore: {e}"));
++                }
++            }
++        }
++        log::info!(target: "present", "view surface: {}x{} swapchain, {} images, {mode:?}", extent.width, extent.height, images.len());
++        self.swapchain = Some(Swapchain { raw, images, ready, extent: [extent.width, extent.height], size });
++        self.stale = false;
++        Ok(())
++    }
++
++    fn wait_done(&self) -> Result<(), String> {
++        // SAFETY: our fence.
++        unsafe { self.raw.device.wait_for_fences(&[self.done], true, u64::MAX) }.map_err(|e| format!("wait: {e}"))
++    }
++
++    fn destroy_swapchain(&self, swapchain: Swapchain) {
++        // Presents may still wait on its semaphores: let the queue finish first.
++        // SAFETY: the queue only this thread submits to; then objects nothing uses any more.
++        unsafe {
++            let _ = self.raw.device.queue_wait_idle(self.raw.queue);
++            for s in swapchain.ready {
++                self.raw.device.destroy_semaphore(s, None);
++            }
++            self.swapchain_fn.destroy_swapchain(swapchain.raw, None);
++        }
++    }
++}
++
++impl Drop for ViewSurface {
++    fn drop(&mut self) {
++        let _ = self.wait_done();
++        if let Some(swapchain) = self.swapchain.take() {
++            self.destroy_swapchain(swapchain);
++        }
++        // SAFETY: nothing uses them any more (the queue is idle).
++        unsafe {
++            self.raw.device.destroy_fence(self.done, None);
++            self.raw.device.destroy_fence(self.acquired, None);
++            self.raw.device.destroy_command_pool(self.pool, None);
++            self.surface_fn.destroy_surface(self.surface, None);
++        }
++    }
++}
+diff --git a/crates/control-key/src/lib.rs b/crates/control-key/src/lib.rs
+index 929c407..2a4c3dd 100644
+--- a/crates/control-key/src/lib.rs
++++ b/crates/control-key/src/lib.rs
+@@ -15,7 +15,7 @@ pub fn settings_dir() -> Option<PathBuf> {
+         std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support/WordCraft"))
+     } else if cfg!(windows) {
+         std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("WordCraft"))
+-    } else if cfg!(target_os = "haiku") {
++    } else if cfg!(any(target_os = "haiku", koan)) {
+         // B_USER_SETTINGS_DIRECTORY.
+         std::env::var_os("HOME").map(|h| PathBuf::from(h).join("config/settings/WordCraft"))
+     } else {
+diff --git a/crates/ui-egui/src/dialogs/dispatch.rs b/crates/ui-egui/src/dialogs/dispatch.rs
+index 65e5499..949e01e 100644
+--- a/crates/ui-egui/src/dialogs/dispatch.rs
++++ b/crates/ui-egui/src/dialogs/dispatch.rs
+@@ -1128,9 +1128,9 @@ fn about_dialog(ui: &mut Ui, d: &mut Dialog) -> bool {
+             ui.label(crate::i18n::fmt(tl!("Version {version} ({build})"), &[("version", env!("CARGO_PKG_VERSION")), ("build", build)]));
+             // air/OS builds are a modified version: LICENSE-brand.txt lets them say, in plain
+             // text, what they are based on, but not present themselves as an ArtCraft product.
+-            #[cfg(target_os = "haiku")]
++            #[cfg(any(target_os = "haiku", koan))]
+             ui.label("A free, open-source word processor written from scratch in Rust.\nWordCraft for air/OS is based on WordCraft by the ArtCraft team; it is not an ArtCraft product.");
+-            #[cfg(not(target_os = "haiku"))]
++            #[cfg(not(any(target_os = "haiku", koan)))]
+             ui.label(tl!("A free, open-source word processor written from scratch in Rust.\nPart of the Crafting Apps from the ArtCraft team."));
+             ui.add_space(6.0);
+             ui.hyperlink_to(tl!("getartcraft.com/apps/wordcraft"), "https://getartcraft.com/apps/wordcraft");
+diff --git a/crates/ui-egui/src/ribbon/review.rs b/crates/ui-egui/src/ribbon/review.rs
+index f1d3b45..f6cd8c6 100644
+--- a/crates/ui-egui/src/ribbon/review.rs
++++ b/crates/ui-egui/src/ribbon/review.rs
+@@ -175,7 +175,7 @@ pub(super) fn help(app: &mut WordApp, ui: &mut Ui) {
+     group(ui, "Help", None, app, |ui, app| {
+         big(ui, app, "help", "Help", "ui.dialog", json!({"name": "about"}), false);
+         // air/OS updates the package (SoftwareUpdater), not upstream's downloads.
+-        #[cfg(not(target_os = "haiku"))]
++        #[cfg(not(any(target_os = "haiku", koan)))]
+         big(ui, app, "checkForUpdates", "Check for\nUpdates…", "ui.checkForUpdates", json!({}), false);
+         big(ui, app, "discord", "Community\nDiscord", "ui.discord", json!({}), false);
+     });
+diff --git a/crates/ui-egui/src/updates_ui.rs b/crates/ui-egui/src/updates_ui.rs
+index 038262d..19e91ea 100644
+--- a/crates/ui-egui/src/updates_ui.rs
++++ b/crates/ui-egui/src/updates_ui.rs
+@@ -5,17 +5,17 @@
+ 
+ use crate::WordApp;
+ 
+-#[cfg(not(any(target_arch = "wasm32", target_os = "haiku")))]
++#[cfg(not(any(target_arch = "wasm32", any(target_os = "haiku", koan))))]
+ use craft_update::dialog::{CheckResultDialog, CheckResultResponse};
+ #[cfg(not(target_arch = "wasm32"))]
+ use craft_update::updater::Updater;
+-#[cfg(not(any(target_arch = "wasm32", target_os = "haiku")))]
++#[cfg(not(any(target_arch = "wasm32", any(target_os = "haiku", koan))))]
+ use craft_update::updater::{Action, Status};
+ 
+ pub(crate) struct Runtime {
+     #[cfg(not(target_arch = "wasm32"))]
+     updater: Updater,
+-    #[cfg(not(any(target_arch = "wasm32", target_os = "haiku")))]
++    #[cfg(not(any(target_arch = "wasm32", any(target_os = "haiku", koan))))]
+     result_dialog: CheckResultDialog,
+     /// The desktop app turns the check at start on; tests and the web build leave it off.
+     #[cfg(not(target_arch = "wasm32"))]
+@@ -26,7 +26,7 @@ pub(crate) struct Runtime {
+     #[cfg(not(target_arch = "wasm32"))]
+     repaint: Option<egui::Context>,
+     pub(crate) manual_window_open: bool,
+-    #[cfg(any(target_arch = "wasm32", target_os = "haiku"))]
++    #[cfg(any(target_arch = "wasm32", any(target_os = "haiku", koan)))]
+     pub(crate) status_message: Option<String>,
+ }
+ 
+@@ -35,7 +35,7 @@ impl Default for Runtime {
+         Self {
+             #[cfg(not(target_arch = "wasm32"))]
+             updater: Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")),
+-            #[cfg(not(any(target_arch = "wasm32", target_os = "haiku")))]
++            #[cfg(not(any(target_arch = "wasm32", any(target_os = "haiku", koan))))]
+             result_dialog: CheckResultDialog::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")),
+             #[cfg(not(target_arch = "wasm32"))]
+             startup_check: false,
+@@ -44,7 +44,7 @@ impl Default for Runtime {
+             #[cfg(not(target_arch = "wasm32"))]
+             repaint: None,
+             manual_window_open: false,
+-            #[cfg(any(target_arch = "wasm32", target_os = "haiku"))]
++            #[cfg(any(target_arch = "wasm32", any(target_os = "haiku", koan)))]
+             status_message: None,
+         }
+     }
+@@ -59,7 +59,7 @@ impl WordApp {
+ }
+ 
+ pub(crate) fn check(app: &mut WordApp) {
+-    #[cfg(not(any(target_arch = "wasm32", target_os = "haiku")))]
++    #[cfg(not(any(target_arch = "wasm32", any(target_os = "haiku", koan))))]
+     {
+         app.updates_rt.check_requested = true;
+         app.updates_rt.manual_window_open = true;
+@@ -72,7 +72,7 @@ pub(crate) fn check(app: &mut WordApp) {
+         app.updates_rt.manual_window_open = true;
+         app.updates_rt.status_message = Some(tl!("Update check is not supported in the web browser.").to_string());
+     }
+-    #[cfg(target_os = "haiku")]
++    #[cfg(any(target_os = "haiku", koan))]
+     {
+         app.updates_rt.manual_window_open = true;
+         app.updates_rt.status_message = Some(tl!("WordCraft is updated with the system's packages: SoftwareUpdater installs newer versions.").to_string());
+@@ -96,7 +96,7 @@ pub(crate) fn tick(app: &mut WordApp, ctx: &egui::Context) {
+ }
+ 
+ pub(crate) fn show(app: &mut WordApp, ctx: &egui::Context) {
+-    #[cfg(not(any(target_arch = "wasm32", target_os = "haiku")))]
++    #[cfg(not(any(target_arch = "wasm32", any(target_os = "haiku", koan))))]
+     {
+         // The restart helper is scheduled before the app closes, so no update starts over unsaved work.
+         let clean = !(app.session.dirty || app.save_unconfirmed() || app.printing.busy() || crate::panes::has_comment_drafts(app));
+@@ -124,7 +124,7 @@ pub(crate) fn show(app: &mut WordApp, ctx: &egui::Context) {
+     }
+ 
+     // The web build can't check; air/OS updates the package instead (see `check`).
+-    #[cfg(any(target_arch = "wasm32", target_os = "haiku"))]
++    #[cfg(any(target_arch = "wasm32", any(target_os = "haiku", koan)))]
+     if app.updates_rt.manual_window_open {
+         let mut open = true;
+         egui::Window::new(tl!("Check for Updates"))

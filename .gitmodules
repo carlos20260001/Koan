@@ -10,3 +10,78 @@
 	path = 3rdparty/yserver
 	url = https://github.com/carlos20260001/yserver.git
 	branch = koan
+[submodule "3rdparty/airos-apps/office/clipper"]
+	path = 3rdparty/airos-apps/office/clipper
+	url = https://github.com/airos-works/clipper.git
+	branch = main
+	shallow = true
+[submodule "3rdparty/airos-apps/office/msga"]
+	path = 3rdparty/airos-apps/office/msga
+	url = https://github.com/airos-works/msga.git
+	branch = airos
+	shallow = true
+[submodule "3rdparty/airos-apps/office/wordcraft"]
+	path = 3rdparty/airos-apps/office/wordcraft
+	url = https://github.com/airos-works/wordcraft.git
+	branch = main
+	shallow = true
+[submodule "3rdparty/airos-apps/office/gridcraft"]
+	path = 3rdparty/airos-apps/office/gridcraft
+	url = https://github.com/airos-works/gridcraft.git
+	branch = main
+	shallow = true
+[submodule "3rdparty/airos-apps/office/deckcraft"]
+	path = 3rdparty/airos-apps/office/deckcraft
+	url = https://github.com/airos-works/deckcraft.git
+	branch = main
+	shallow = true
+[submodule "3rdparty/airos-apps/office/pdfcraft"]
+	path = 3rdparty/airos-apps/office/pdfcraft
+	url = https://github.com/airos-works/pdfcraft.git
+	branch = main
+	shallow = true
+[submodule "3rdparty/airos-apps/media/photocraft"]
+	path = 3rdparty/airos-apps/media/photocraft
+	url = https://github.com/airos-works/photocraft.git
+	branch = main
+	shallow = true
+[submodule "3rdparty/airos-apps/media/lightcraft"]
+	path = 3rdparty/airos-apps/media/lightcraft
+	url = https://github.com/airos-works/lightcraft.git
+	branch = main
+	shallow = true
+[submodule "3rdparty/airos-apps/media/vectorcraft"]
+	path = 3rdparty/airos-apps/media/vectorcraft
+	url = https://github.com/airos-works/vectorcraft.git
+	branch = main
+	shallow = true
+[submodule "3rdparty/airos-apps/media/effectcraft"]
+	path = 3rdparty/airos-apps/media/effectcraft
+	url = https://github.com/airos-works/effectcraft.git
+	branch = main
+	shallow = true
+[submodule "3rdparty/airos-apps/media/filmcraft"]
+	path = 3rdparty/airos-apps/media/filmcraft
+	url = https://github.com/airos-works/filmcraft.git
+	branch = main
+	shallow = true
+[submodule "3rdparty/airos-apps/mail/mail"]
+	path = 3rdparty/airos-apps/mail/mail
+	url = https://github.com/airos-works/mail.git
+	branch = main
+	shallow = true
+[submodule "3rdparty/airos-apps/mail/proton-bridge"]
+	path = 3rdparty/airos-apps/mail/proton-bridge
+	url = https://github.com/airos-works/proton-bridge.git
+	branch = master
+	shallow = true
+[submodule "3rdparty/airos-apps/craft-fonts"]
+	path = 3rdparty/airos-apps/craft-fonts
+	url = https://github.com/storytold/craft-fonts.git
+	branch = main
+	shallow = true
+[submodule "3rdparty/airos-apps/developer/figcraft"]
+	branch = airos
+	shallow = true
+	path = 3rdparty/airos-apps/developer/figcraft
+	url = https://github.com/airos-works/figcraft.git
