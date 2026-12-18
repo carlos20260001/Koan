@@ -369,6 +369,18 @@ DisplayLayout::Configure(const BMessage& saved, bool keepCurrent)
 				timing.h_total = width;
 				timing.v_total = height;
 				timing.pixel_clock = (uint32)(refresh * width * height / 1000);
+				// The exact timing where one was stored, so that a mode the
+				// monitor does not list comes back as it was set.
+				const void* data;
+				ssize_t size;
+				if (found.FindData("timing", B_RAW_TYPE, &data, &size) == B_OK
+					&& size == (ssize_t)sizeof(display_timing)) {
+					display_timing stored;
+					memcpy(&stored, data, sizeof(stored));
+					if (stored.h_display == (uint16)width
+						&& stored.v_display == (uint16)height)
+						timing = stored;
+				}
 			}
 			bool primary;
 			if (found.FindBool("primary", &primary) != B_OK)
@@ -766,6 +778,15 @@ DisplayLayout::Store(BMessage& saved) const
 		entry.AddInt32("width", display.timing.h_display);
 		entry.AddInt32("height", display.timing.v_display);
 		entry.AddFloat("refresh", display.RefreshRate());
+		// The whole timing too: a mode the monitor does not list (one made
+		// for it, 1366x768 on a monitor offering 1360x768) can only be found
+		// again from it (Configure()).
+		if (display.timing.h_total > display.timing.h_display
+			&& display.timing.v_total > display.timing.v_display
+			&& display.timing.pixel_clock > 0) {
+			entry.AddData("timing", B_RAW_TYPE, &display.timing,
+				sizeof(display.timing));
+		}
 		const DisplayInfo* source = display.IsMirror()
 			? DisplayByID(display.mirrorOf) : NULL;
 		if (source != NULL) {

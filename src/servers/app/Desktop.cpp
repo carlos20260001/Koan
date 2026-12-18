@@ -1062,6 +1062,17 @@ Desktop::SetScreenMode(int32 workspace, int32 id, const display_mode& mode,
 	if (workspace == fCurrentWorkspace)
 		_ResumeDirectFrameBufferAccess();
 
+	// With a layout the monitors' settings, not the workspace's mode, decide
+	// the mode at the next start: keep them in step, the exact timing
+	// included (a mode made for the monitor, which it does not list).
+	if (makeDefault && workspace == fCurrentWorkspace
+		&& !_ScreenChangeStoreDeferred() && HWInterface() != NULL
+		&& HWInterface()->HasDisplayLayout()) {
+		AutoWriteLocker screenLocker(fScreenLock);
+		fDisplays.ReadOutputs(HWInterface());
+		_StoreDisplayLayout();
+	}
+
 	return B_OK;
 }
 
