@@ -53,11 +53,14 @@ AnalyserMonitorHandler::AnalyserMonitorHandler(IndexServer* indexServer)
 }
 
 
+// Through the directory's virtual ref, as input_server and media_addon_server
+// do: the real (device, inode) pair of a directory that is not a volume root
+// cannot be opened again on Linux.
 void
 AnalyserMonitorHandler::AddOnEnabled(const add_on_entry_info* entryInfo)
 {
 	entry_ref ref;
-	make_entry_ref(entryInfo->dir_nref.device(), entryInfo->dir_nref.node(),
+	make_entry_ref(entryInfo->dir_nref.vdevice(), entryInfo->dir_nref.vnode(),
 		entryInfo->name, &ref);
 	fIndexServer->RegisterAddOn(ref);
 };
@@ -67,7 +70,7 @@ void
 AnalyserMonitorHandler::AddOnDisabled(const add_on_entry_info* entryInfo)
 {
 	entry_ref ref;
-	make_entry_ref(entryInfo->dir_nref.device(), entryInfo->dir_nref.node(),
+	make_entry_ref(entryInfo->dir_nref.vdevice(), entryInfo->dir_nref.vnode(),
 		entryInfo->name, &ref);
 	fIndexServer->UnregisterAddOn(ref);
 };
