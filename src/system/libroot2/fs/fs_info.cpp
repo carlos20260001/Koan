@@ -146,9 +146,14 @@ LinuxVolume::FillVolumeInfo(const BPrivate::MountEntry& entry, fs_info* info)
 		if (strcmp(fsType, kSharedTypes[i]) == 0)
 			info->flags |= B_FS_IS_SHARED;
 	}
+	// These keep the Be attributes as user.beos.* extended attributes, so
+	// they have attributes as well as MIME types. Without B_FS_HAS_ATTR,
+	// BVolume::KnowsAttr() said no, and Tracker kept every folder's state,
+	// the Desktop's background with it, in its per-user store instead of
+	// the folder, where Backgrounds writes it: the wallpaper never showed.
 	for (int i = 0; kXattrTypes[i] != NULL; i++) {
 		if (strcmp(fsType, kXattrTypes[i]) == 0)
-			info->flags |= B_FS_HAS_MIME;
+			info->flags |= B_FS_HAS_MIME | B_FS_HAS_ATTR;
 	}
 
 	if ((vfs.f_flag & ST_RDONLY) != 0
