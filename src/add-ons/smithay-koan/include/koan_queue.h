@@ -98,6 +98,9 @@ enum koan_cmd_type {
 	/* app_server -> Wayland: the keyboard layout (at startup and after
 	 * every keymap change). smithay-koan only, not in wlroots-koan. */
 	KOAN_CMD_KEYBOARD_LAYOUT,
+	/* app_server no longer reads a dmabuf frame (set_buffer.buffer_id):
+	 * the client may have its buffer back. */
+	KOAN_CMD_BUFFER_RELEASED,
 };
 
 /* Which thread is the intended consumer of a command. koan_queue_push()
@@ -152,6 +155,18 @@ struct koan_cmd_set_buffer {
 	 * coordinates; 0 x 0 when the client chooses (koan_adapter.h). */
 	int32_t acked_width;
 	int32_t acked_height;
+	/* A client's dmabuf to show as is (no copy) instead of data: only
+	 * when data is NULL; one plane, linear, format above; -1 for none.
+	 * The queue owns the descriptor and closes it when the command goes;
+	 * the receiver duplicates it to keep the buffer. */
+	int32_t dmabuf_fd;
+	uint32_t dmabuf_offset;
+	/* Which client buffer this is, for KOAN_CMD_BUFFER_RELEASED; 0 for
+	 * none. Koan holds the buffer (no wl_buffer.release) until that
+	 * command comes back with the id. A receiver that keeps reading the
+	 * buffer after the command is gone sets it to 0 and sends the release
+	 * itself; one left non-zero is released when the command goes. */
+	uint64_t buffer_id;
 };
 
 /* KOAN_CMD_SET_VISIBILITY */
@@ -333,6 +348,11 @@ struct koan_cmd_keyboard_layout {
 	char *options;
 };
 
+/* KOAN_CMD_BUFFER_RELEASED */
+struct koan_cmd_buffer_released {
+	uint64_t buffer_id;
+};
+
 union koan_cmd_payload {
 	struct koan_cmd_create_window create_window;
 	struct koan_cmd_destroy_window destroy_window;
@@ -358,6 +378,7 @@ union koan_cmd_payload {
 	struct koan_cmd_popup_ready popup_ready;
 	struct koan_cmd_output_mode output_mode;
 	struct koan_cmd_keyboard_layout keyboard_layout;
+	struct koan_cmd_buffer_released buffer_released;
 };
 
 struct koan_command {

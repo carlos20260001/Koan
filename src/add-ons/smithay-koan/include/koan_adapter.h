@@ -96,6 +96,18 @@ struct koan_window_callbacks {
 	/* Wake app_server after a command was queued outside the callbacks
 	 * above. May be NULL. */
 	void (*wake_app_server)(void *userdata);
+
+	/* A frame that is a client's dmabuf as it is (one plane, linear;
+	 * format a DRM fourcc): shown without copying it. The receiver owns
+	 * 'fd' and closes it; other arguments as set_buffer. Koan holds the
+	 * client's buffer until KOAN_CMD_BUFFER_RELEASED brings 'buffer_id'
+	 * back (koan_queue.h). NULL: Koan composes such windows and calls
+	 * set_buffer. */
+	void (*set_dmabuf)(void *userdata, struct koan_queue *queue,
+			   void *window, int fd, int32_t width, int32_t height,
+			   int32_t stride, uint32_t offset, uint32_t format,
+			   float scale, int32_t acked_width, int32_t acked_height,
+			   uint64_t buffer_id);
 };
 
 /* Register app_server's callbacks; queue NULL: the server's own. Before

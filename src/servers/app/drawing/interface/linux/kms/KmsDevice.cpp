@@ -1713,12 +1713,18 @@ KmsDevice::HideOverlay(int32 index)
 
 
 void
-KmsDevice::ForgetOverlayBuffer(uint64 buffer)
+KmsDevice::ForgetOverlayBuffer(uint64 buffer, void (*released)(void*),
+	void* cookie)
 {
 #ifdef VOS_HAVE_KMS_EGL
-	if (fGles != NULL)
-		fGles->ForgetOverlay(buffer);
+	if (fGles != NULL && fGles->SupportsOverlays()) {
+		fGles->ForgetOverlay(buffer, released, cookie);
+		return;
+	}
 #endif
+	// no GPU pass that could read it
+	if (released != NULL)
+		released(cookie);
 }
 
 
@@ -2940,6 +2946,12 @@ KmsDevice::_PresentThread()
 			_Render(jobs[j].scanout, front, jobs[j].damage, jobs[j].slot,
 				jobs[j].full, overlays, jobs[j].overlayDamage);
 		}
+#ifdef VOS_HAVE_KMS_EGL
+		// Every frame of this cycle has drawn from the overlays' snapshot:
+		// a buffer forgotten by now is read by none of them any more.
+		if (fGles != NULL && !jobs.empty() && jobs[0].scanout->gl != NULL)
+			fGles->DropForgotten(jobs[0].scanout->gl);
+#endif
 		source->UnlockFront();
 
 		pthread_mutex_lock(&fLock);

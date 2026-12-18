@@ -83,6 +83,26 @@ Overlay::Overlay(HWInterface& interface, ServerBitmap* bitmap,
 }
 
 
+Overlay::Overlay(HWInterface& interface, const overlay_buffer* imported,
+		overlay_token token)
+	:
+	fHWInterface(interface),
+	fOverlayBuffer(imported),
+	fClientData(NULL),
+	fOverlayToken(token)
+{
+	fSemaphore = create_sem(1, "overlay lock");
+	fColor = (rgb_color){ 0, 80, 0, 0 };
+
+	fWindow.offset_top = 0;
+	fWindow.offset_left = 0;
+	fWindow.offset_right = 0;
+	fWindow.offset_bottom = 0;
+
+	fWindow.flags = B_OVERLAY_COLOR_KEY;
+}
+
+
 Overlay::~Overlay()
 {
 	fHWInterface.ReleaseOverlayChannel(fOverlayToken);
@@ -194,7 +214,9 @@ Overlay::TakeOverToken(Overlay* other)
 		return;
 
 	fOverlayToken = token;
-	//other->fOverlayToken = NULL;
+	// the channel moves: the other overlay, replaced in its view, must not
+	// release (and so hide) it when it goes
+	other->fOverlayToken = NULL;
 }
 
 

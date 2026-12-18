@@ -14,6 +14,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -73,9 +74,15 @@ same_mode(const display_mode& a, const display_mode& b)
 	the HWInterface callers hold. */
 struct KmsHWInterface::OverlayBuffer {
 	overlay_buffer		buffer;
-	area_id				area;
+	area_id				area;		// -1 for an imported dma-buf
 	int					dmabuf;
 	uint64				id;
+	uint32				fourcc;		// 0: XRGB8888
+	uint32				offset;
+	void*				mapping;	// an imported buffer's pixels, or NULL
+	size_t				mappingSize;
+	void				(*released)(void* cookie);	// an imported one's
+	void*				cookie;
 };
 
 
@@ -219,6 +226,12 @@ KmsHWInterface::AllocateOverlayBuffer(int32 width, int32 height,
 	}
 
 	memset(address, 0, size);
+	item->fourcc = 0;
+	item->offset = 0;
+	item->mapping = NULL;
+	item->mappingSize = 0;
+	item->released = NULL;
+	item->cookie = NULL;
 	item->buffer.space = space;
 	item->buffer.width = (uint16)width;
 	item->buffer.height = (uint16)height;
@@ -239,12 +252,84 @@ KmsHWInterface::FreeOverlayBuffer(const overlay_buffer* buffer)
 	if (item == NULL)
 		return;
 	fOverlayBuffers.RemoveItem(item);
-	// the GPU pass drops its import at its next frame; the dma-buf keeps
-	// the pages until then
-	fDevice->ForgetOverlayBuffer(item->id);
+	// The GPU pass may still draw from it in the frames it is making (an
+	// upload reads its pixels, an import its dma-buf): it is let go of once
+	// the pass dropped it (_OverlayBufferGone()).
+	fDevice->ForgetOverlayBuffer(item->id, &_OverlayBufferGone, item);
+}
+
+
+/*!	An overlay buffer the GPU pass no longer reads: its memory goes, and an
+	imported one's owner may have it back. Any thread. */
+/*static*/ void
+KmsHWInterface::_OverlayBufferGone(void* cookie)
+{
+	OverlayBuffer* item = (OverlayBuffer*)cookie;
 	close(item->dmabuf);
-	delete_area(item->area);
+	if (item->area >= 0)
+		delete_area(item->area);
+	if (item->mapping != NULL)
+		munmap(item->mapping, item->mappingSize);
+	if (item->released != NULL)
+		item->released(item->cookie);
 	delete item;
+}
+
+
+const overlay_buffer*
+KmsHWInterface::ImportOverlayBuffer(const overlay_import& import)
+{
+	if (fDevice == NULL || !fDevice->SupportsOverlays() || import.fd < 0
+		|| import.width < 1 || import.width > 8192 || import.height < 1
+		|| import.height > 8192
+		|| import.stride < (uint32)import.width * 4)
+		return NULL;
+
+	// the GPU samples 32-bit RGB in either byte order; alpha is not
+	// blended (a keyed overlay replaces the key colour)
+	switch (import.fourcc) {
+		case kDrmFourccArgb8888:
+		case kDrmFourccXrgb8888:
+		case kDrmFourccAbgr8888:
+		case kDrmFourccXbgr8888:
+			break;
+		default:
+			return NULL;
+	}
+
+	OverlayBuffer* item = new(std::nothrow) OverlayBuffer;
+	if (item == NULL)
+		return NULL;
+	item->dmabuf = fcntl(import.fd, F_DUPFD_CLOEXEC, 0);
+	if (item->dmabuf < 0) {
+		delete item;
+		return NULL;
+	}
+	item->area = -1;
+	item->released = import.released;
+	item->cookie = import.cookie;
+	item->fourcc = import.fourcc;
+	item->offset = import.offset;
+	// for GPUs that cannot import it: the pass uploads from these pixels
+	item->mappingSize = (size_t)import.offset
+		+ (size_t)import.stride * import.height;
+	item->mapping = mmap(NULL, item->mappingSize, PROT_READ, MAP_SHARED,
+		item->dmabuf, 0);
+	if (item->mapping == MAP_FAILED)
+		item->mapping = NULL;
+
+	item->buffer.space = B_RGB32;
+	item->buffer.width = (uint16)import.width;
+	item->buffer.height = (uint16)import.height;
+	item->buffer.bytes_per_row = import.stride;
+	item->buffer.buffer = item->mapping != NULL
+		? (uint8*)item->mapping + import.offset : NULL;
+	item->buffer.buffer_dma = NULL;
+
+	BAutolock _(fOverlayLock);
+	item->id = fNextOverlayBuffer++;
+	fOverlayBuffers.AddItem(item);
+	return &item->buffer;
 }
 
 
@@ -275,6 +360,8 @@ KmsHWInterface::ConfigureOverlay(Overlay* overlay)
 		shown.width = item->buffer.width;
 		shown.height = item->buffer.height;
 		shown.stride = item->buffer.bytes_per_row;
+		shown.offset = item->offset;
+		shown.fourcc = item->fourcc;
 	}
 	const overlay_view* view = overlay->OverlayView();
 	const overlay_window* window = overlay->OverlayWindow();

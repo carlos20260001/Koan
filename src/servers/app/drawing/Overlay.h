@@ -23,6 +23,10 @@ class Overlay {
 	public:
 		Overlay(HWInterface& interface, ServerBitmap* bitmap,
 			overlay_token token);
+		// around a buffer HWInterface::ImportOverlayBuffer() made, which it
+		// frees
+		Overlay(HWInterface& interface, const overlay_buffer* imported,
+			overlay_token token);
 		~Overlay();
 
 		status_t InitCheck() const;

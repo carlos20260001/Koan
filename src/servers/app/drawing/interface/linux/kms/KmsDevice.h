@@ -134,7 +134,10 @@ public:
 			void				SetOverlay(int32 index,
 									const KmsOverlay& overlay);
 			void				HideOverlay(int32 index);
-			void				ForgetOverlayBuffer(uint64 buffer);
+			// \a released(cookie), if given, once nothing reads it
+			void				ForgetOverlayBuffer(uint64 buffer,
+									void (*released)(void*) = NULL,
+									void* cookie = NULL);
 									// in frame buffer pixels
 			void				DamageAll();
 			void				WantRetrace();

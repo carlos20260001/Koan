@@ -130,3 +130,39 @@ mod tests {
         assert_eq!(m.frame_interval_ms(), 6);
     }
 }
+
+
+/// The render node clients should draw with, as the device number the
+/// dmabuf feedback names: `VOS_WAYLAND_RENDER_NODE` (a path), else the
+/// first `/dev/dri/renderD*`. None without one: clients then get `wl_shm`
+/// only and render in software.
+pub fn render_node() -> Option<libc::dev_t> {
+    use std::os::unix::fs::MetadataExt;
+    let path = match std::env::var_os("VOS_WAYLAND_RENDER_NODE") {
+        Some(path) => std::path::PathBuf::from(path),
+        None => {
+            let mut nodes: Vec<_> = std::fs::read_dir("/dev/dri")
+                .ok()?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("renderD"))
+                })
+                .collect();
+            nodes.sort();
+            nodes.into_iter().next()?
+        }
+    };
+    match std::fs::metadata(&path) {
+        Ok(meta) => {
+            log::info!("koan: dmabuf main device {}", path.display());
+            Some(meta.rdev() as libc::dev_t)
+        }
+        Err(err) => {
+            log::warn!("koan: render node {}: {err}", path.display());
+            None
+        }
+    }
+}
+

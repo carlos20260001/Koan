@@ -18,6 +18,7 @@
 
 class ClientMemoryAllocator;
 class HWInterface;
+struct overlay_import;
 class ServerBitmap;
 
 
@@ -26,6 +27,13 @@ public:
 								BitmapManager();
 	virtual						~BitmapManager();
 
+			// An overlay bitmap around a foreign dma-buf (a Wayland client's):
+			// the GPU pass shows the buffer itself where the view is drawn
+			// with the overlay's key colour. Not registered with the
+			// manager; NULL where overlays cannot show it.
+			ServerBitmap*		CreateImportedOverlayBitmap(
+									HWInterface& hwInterface,
+									const overlay_import& import);
 			ServerBitmap*		CreateBitmap(ClientMemoryAllocator* allocator,
 									HWInterface& hwInterface, BRect bounds,
 									color_space space, uint32 flags,

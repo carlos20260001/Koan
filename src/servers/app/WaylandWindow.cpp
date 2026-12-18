@@ -27,6 +27,9 @@
 #include <ctype.h>
 #include <limits.h>
 #include <math.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <linux/dma-buf.h>
 
 #include <Entry.h>
 #include <Looper.h>
@@ -40,6 +43,8 @@
 #include "AppServer.h"
 #include "BitmapManager.h"
 #include "Desktop.h"
+#include "HWInterface.h"
+#include "Overlay.h"
 #include "DesktopListener.h"
 #include "Decorator.h"
 #include "DrawState.h"
@@ -754,6 +759,7 @@ WaylandWindowBridge::Init()
 		create_popup: s_create_popup,
 		move_popup: s_move_popup,
 		wake_app_server: s_wake_app_server,
+		set_dmabuf: s_set_dmabuf,
 	};
 	koan_adapter_set_window_callbacks(&cbs, NULL, this);
 
@@ -1065,9 +1071,105 @@ WaylandWindowBridge::s_set_buffer(void *userdata, struct koan_queue *queue,
 	payload.set_buffer.scale = scale >= 1.0f ? scale : 1.0f;
 	payload.set_buffer.acked_width = acked_width;
 	payload.set_buffer.acked_height = acked_height;
+	payload.set_buffer.dmabuf_fd = -1;
 	koan_queue_push(queue, KOAN_CMD_SET_BUFFER, &payload, NULL);
 
 	bridge->_Wake();
+}
+
+/* Gives a client's buffer back to Koan (KOAN_CMD_BUFFER_RELEASED): app_server
+ * no longer reads it. Any thread: the GPU pass calls it as an overlay
+ * import's 'released'. */
+static void
+release_client_buffer(uint64_t bufferId)
+{
+	struct koan_queue *queue = koan_adapter_queue();
+	if (bufferId == 0 || queue == NULL)
+		return;
+	union koan_cmd_payload payload = {0};
+	payload.buffer_released.buffer_id = bufferId;
+	koan_queue_push(queue, KOAN_CMD_BUFFER_RELEASED, &payload, NULL);
+}
+
+static void
+overlay_buffer_released(void *cookie)
+{
+	release_client_buffer((uint64_t)(uintptr_t)cookie);
+}
+
+void
+WaylandWindowBridge::s_set_dmabuf(void *userdata, struct koan_queue *queue,
+		void *window, int fd, int32_t width, int32_t height, int32_t stride,
+		uint32_t offset, uint32_t format, float scale, int32_t acked_width,
+		int32_t acked_height, uint64_t buffer_id)
+{
+	WaylandWindowBridge *bridge = (WaylandWindowBridge *)userdata;
+	if (!bridge || !queue || !window || fd < 0) {
+		if (fd >= 0)
+			close(fd);
+		release_client_buffer(buffer_id);
+		return;
+	}
+
+	/* The queue owns the descriptor from here (koan_queue.h): a newer
+	 * frame for the window replaces this one and closes it. */
+	union koan_cmd_payload payload = {0};
+	payload.set_buffer.window = window;
+	payload.set_buffer.data = NULL;
+	payload.set_buffer.width = width;
+	payload.set_buffer.height = height;
+	payload.set_buffer.stride = stride;
+	payload.set_buffer.format = format;
+	payload.set_buffer.scale = scale >= 1.0f ? scale : 1.0f;
+	payload.set_buffer.acked_width = acked_width;
+	payload.set_buffer.acked_height = acked_height;
+	payload.set_buffer.dmabuf_fd = fd;
+	payload.set_buffer.dmabuf_offset = offset;
+	payload.set_buffer.buffer_id = buffer_id;
+	koan_queue_push(queue, KOAN_CMD_SET_BUFFER, &payload, NULL);
+
+	bridge->_Wake();
+}
+
+/* A dmabuf frame the GPU pass cannot show as an overlay, copied into
+ * 'bitmap' (a B_RGB32/B_RGBA32 bitmap of the frame's size) through a
+ * mapping. The BGR-ordered formats are swapped to the bitmap's order. */
+static status_t
+import_dmabuf_bits(ServerBitmap *bitmap, int fd, uint32_t offset,
+	int32_t stride, int32_t height, uint32_t format)
+{
+	size_t size = (size_t)offset + (size_t)stride * height;
+	void *mapping = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
+	if (mapping == MAP_FAILED)
+		return B_NO_MEMORY;
+	struct dma_buf_sync sync = { DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ };
+	ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
+
+	const uint8 *source = (const uint8 *)mapping + offset;
+	status_t status = B_OK;
+	if (format == DRM_FORMAT_XBGR8888 || format == DRM_FORMAT_ABGR8888) {
+		uint8 *bits = bitmap->Bits();
+		int32 bpr = bitmap->BytesPerRow();
+		int32 width = bitmap->Width();
+		for (int32 y = 0; y < height; y++) {
+			const uint8 *s = source + (size_t)y * stride;
+			uint8 *d = bits + (size_t)y * bpr;
+			for (int32 x = 0; x < width; x++, s += 4, d += 4) {
+				d[0] = s[2];
+				d[1] = s[1];
+				d[2] = s[0];
+				d[3] = s[3];
+			}
+		}
+	} else {
+		status = bitmap->ImportBits(source, (size_t)stride * height, stride,
+			bitmap->ColorSpace());
+	}
+
+	sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+	ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
+	munmap(mapping, size);
+	return status;
 }
 
 void
@@ -1506,16 +1608,44 @@ WaylandWindowBridge::process_set_buffer(struct koan_command *cmd)
 		return 0;
 
 	color_space space = drm_format_to_colorspace(format);
+	/* A client's dmabuf instead of pixels (koan_queue.h): shown as an
+	 * overlay, which the GPU pass samples where the view is drawn with the
+	 * overlay's key colour, so the frame is never copied. */
+	int dmabufFd = data == NULL ? cmd->payload.set_buffer.dmabuf_fd : -1;
+	if (data == NULL && dmabufFd < 0)
+		return 0;
+	HWInterface *hwInterface = ww->server_window->Desktop()->HWInterface();
+	bool overlay = false;
+	BReference<ServerBitmap> bitmap;
+	bool registered = false;
+	if (dmabufFd >= 0 && hwInterface != NULL) {
+		overlay_import import;
+		import.fd = dmabufFd;
+		import.fourcc = format;
+		import.width = width;
+		import.height = height;
+		import.stride = (uint32)stride;
+		import.offset = cmd->payload.set_buffer.dmabuf_offset;
+		/* the client has its buffer back once the GPU pass stops reading it
+		 * (the queue would release it when the command goes) */
+		import.released = overlay_buffer_released;
+		import.cookie = (void *)(uintptr_t)cmd->payload.set_buffer.buffer_id;
+		bitmap.SetTo(gBitmapManager->CreateImportedOverlayBitmap(
+			*hwInterface, import), true);
+		overlay = bitmap.IsSet();
+		if (overlay)
+			cmd->payload.set_buffer.buffer_id = 0;
+	}
 
 	/* Import into the bitmap the window showed before its current one
 	 * when it has this frame's size: a new bitmap per frame allocated,
 	 * faulted in and unmapped about 100 MB 25 times a second at 5K, and the
 	 * page faults and TLB shootdowns cost more than drawing. The spare is
 	 * not on screen, so it is filled without the window's locks. */
-	BReference<ServerBitmap> bitmap;
-	bool registered = false;
 	ServerBitmap *spare = ww->spare_bitmap.Get();
-	if (spare != NULL && spare->Width() == width
+	if (overlay) {
+		// the bitmap is the client's buffer: nothing to import
+	} else if (spare != NULL && spare->Width() == width
 		&& spare->Height() == height && spare->BytesPerRow() == stride
 		&& spare->ColorSpace() == space) {
 		bitmap = ww->spare_bitmap;
@@ -1534,8 +1664,19 @@ WaylandWindowBridge::process_set_buffer(struct koan_command *cmd)
 		registered = true;
 	}
 
-	status_t status = bitmap->ImportBits(data, stride * height, stride,
-		space);
+	status_t status = B_OK;
+	if (overlay) {
+		// shown as it is
+	} else if (dmabufFd >= 0) {
+		/* no overlay for it (no GPU pass, no channel left, a format the
+		 * pass cannot sample): one copy through a mapping */
+		status = import_dmabuf_bits(bitmap, dmabufFd,
+			cmd->payload.set_buffer.dmabuf_offset, stride, height, format);
+		/* copied: the client may have it back now */
+		release_client_buffer(cmd->payload.set_buffer.buffer_id);
+		cmd->payload.set_buffer.buffer_id = 0;
+	} else
+		status = bitmap->ImportBits(data, stride * height, stride, space);
 	/* Do NOT free 'data' here: koan_queue_drain_direction() calls
 	 * free_payload() which releases set_buffer.data after the processor
 	 * returns. */
@@ -1567,6 +1708,7 @@ WaylandWindowBridge::process_set_buffer(struct koan_command *cmd)
 	 * B_WINDOW_RESIZED is not sent back as a configure. */
 	WaylandServerWindow *serverWindow
 		= static_cast<WaylandServerWindow *>(ww->server_window);
+	bool resized = false;
 	if (serverWindow->AnswersRequestedSize(
 			cmd->payload.set_buffer.acked_width,
 			cmd->payload.set_buffer.acked_height)) {
@@ -1574,8 +1716,10 @@ WaylandWindowBridge::process_set_buffer(struct koan_command *cmd)
 		BRect frame = native_window->Frame();
 		int32 dw = logicalWidth - (frame.IntegerWidth() + 1);
 		int32 dh = logicalHeight - (frame.IntegerHeight() + 1);
-		if (dw != 0 || dh != 0)
+		if (dw != 0 || dh != 0) {
 			fDesktop->ResizeWindowBy(native_window, dw, dh);
+			resized = true;
+		}
 	}
 
 	if (!fDesktop->LockSingleWindow()) {
@@ -1598,6 +1742,18 @@ WaylandWindowBridge::process_set_buffer(struct koan_command *cmd)
 	uint32 bitmapOptions = fabsf(scale - renderScale) > 0.001f
 		? B_FILTER_BITMAP_BILINEAR : 0;
 	BReference<ServerBitmap> previous(top_view->ViewBitmap());
+	/* An overlay frame in place of one of the same size: the view already
+	 * shows the key colour where the overlay goes, and the GPU pass redraws
+	 * the overlay itself (its new buffer damages it). Repainting the content
+	 * would fill the key colour on the CPU, copy it to the frame buffer and
+	 * upload it, every frame, for nothing. */
+	bool keyed = overlay && !resized && previous.IsSet()
+		&& previous->Overlay() != NULL && previous->Width() == width
+		&& previous->Height() == height;
+	/* The key colour is the view's background: a transparent view colour
+	 * would leave the overlay nothing to show through. */
+	if (overlay && top_view->ViewColor() == B_TRANSPARENT_COLOR)
+		top_view->SetViewColor((rgb_color){ 0, 0, 0, 255 });
 	top_view->SetViewBitmap(bitmap, IntRect(0, 0, width - 1, height - 1),
 		IntRect(0, 0, logicalWidth - 1, logicalHeight - 1),
 		0 /* no tiling */, bitmapOptions);
@@ -1605,7 +1761,14 @@ WaylandWindowBridge::process_set_buffer(struct koan_command *cmd)
 		gBitmapManager->BitmapRemoved(bitmap);
 	/* Keep the bitmap just replaced for the next frame, unless anything
 	 * but this reference still holds it. */
+	/* An overlay bitmap is a client's buffer, read-only: never a spare. A
+	 * replaced one stops being shown (the new bitmap took its channel, or
+	 * it is hidden here) and goes with its last reference. */
 	if (previous.IsSet() && previous.Get() != bitmap.Get()
+		&& previous->Overlay() != NULL && !overlay)
+		previous->Overlay()->Hide();
+	if (previous.IsSet() && previous.Get() != bitmap.Get()
+		&& previous->Overlay() == NULL
 		&& previous->CountReferences() == 1)
 		ww->spare_bitmap = previous;
 
@@ -1614,9 +1777,11 @@ WaylandWindowBridge::process_set_buffer(struct koan_command *cmd)
 	 * visible region down to its content and lost the border. The
 	 * expose part repaints the view background, i.e. the new bitmap,
 	 * right away. */
-	BRegion dirty(native_window->VisibleContentRegion());
-	BRegion expose(dirty);
-	native_window->MarkContentDirty(dirty, expose);
+	if (!keyed) {
+		BRegion dirty(native_window->VisibleContentRegion());
+		BRegion expose(dirty);
+		native_window->MarkContentDirty(dirty, expose);
+	}
 
 	fDesktop->UnlockSingleWindow();
 	ww->server_window->Unlock();

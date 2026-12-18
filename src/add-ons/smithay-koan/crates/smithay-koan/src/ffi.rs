@@ -6,13 +6,14 @@
 
 use std::{
     ffi::{CString, c_char, c_int, c_void},
+    os::fd::IntoRawFd,
     ptr,
     sync::Mutex,
 };
 
 use crate::{
     adapter::{INFO, Key},
-    compose::{DRM_FORMAT_ARGB8888, Frame},
+    compose::{DRM_FORMAT_ARGB8888, DmabufFrame, Frame},
     frame::{self, Stats},
     queue::{Command, Payload, Queue},
     server,
@@ -45,6 +46,12 @@ pub struct WindowCallbacks {
         Option<unsafe extern "C" fn(Ud, Q, *mut c_void, *mut c_void, i32, i32, i32, i32)>,
     pub move_popup: Option<unsafe extern "C" fn(Ud, Q, *mut c_void, i32, i32)>,
     pub wake_app_server: Option<unsafe extern "C" fn(Ud)>,
+    /// fd (owned by the receiver), width, height, stride, offset, format,
+    /// scale, acked width and height, buffer id (koan_adapter.h).
+    #[allow(clippy::type_complexity)]
+    pub set_dmabuf: Option<
+        unsafe extern "C" fn(Ud, Q, *mut c_void, i32, i32, i32, i32, u32, u32, f32, i32, i32, u64),
+    >,
 }
 
 #[derive(Clone, Copy)]
@@ -120,6 +127,50 @@ impl NativeSide {
             // SAFETY: as above; the string lives through the call.
             unsafe { f(ud, q, window, title.as_ptr()) }
         }
+    }
+
+    /// `Err` gives the frame back when app_server takes no dmabuf frames.
+    pub fn set_dmabuf(
+        &self,
+        NativeWindow(window): NativeWindow,
+        frame: DmabufFrame,
+        acked: (i32, i32),
+    ) -> Result<(), DmabufFrame> {
+        let Some((cb, ud, q)) = self.parts() else {
+            return Err(frame);
+        };
+        let Some(f) = cb.set_dmabuf else {
+            return Err(frame);
+        };
+        let DmabufFrame {
+            id,
+            fd,
+            width,
+            height,
+            stride,
+            offset,
+            format,
+            scale,
+        } = frame;
+        // SAFETY: as above; app_server owns the descriptor from here on.
+        unsafe {
+            f(
+                ud,
+                q,
+                window,
+                fd.into_raw_fd(),
+                width,
+                height,
+                stride,
+                offset,
+                format,
+                scale,
+                acked.0,
+                acked.1,
+                id,
+            )
+        };
+        Ok(())
     }
 
     pub fn set_buffer(&self, NativeWindow(window): NativeWindow, frame: Frame, acked: (i32, i32)) {

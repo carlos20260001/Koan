@@ -76,13 +76,22 @@ public:
 									{ return fUploadProgram != 0; }
 			// may be called from any thread: the import goes at the
 			// next frame
-			void				ForgetOverlay(uint64 buffer);
+			// \a released(cookie), if given, once its import is gone
+			// Drops the imports of the buffers forgotten so far, and tells
+			// their owners. Called by the present thread after all of a
+			// cycle's frames (which share one snapshot of the overlays) are
+			// drawn, so none of them still reads a forgotten buffer.
+			void				DropForgotten(KmsGlTarget* target);
+			void				ForgetOverlay(uint64 buffer,
+									void (*released)(void*) = NULL,
+									void* cookie = NULL);
 			void				ReleaseFrame(KmsGlTarget* target, gbm_bo* bo);
 
 private:
 			bool				_MakeCurrent(KmsGlTarget* target);
 			bool				_InitOverlays();
 			KmsGlImport*		_Import(const KmsOverlay& overlay);
+	static	uint32				_OpaqueFourcc(uint32 fourcc);
 			void				_DropForgotten();
 			void				_DrawOverlays(KmsGlTarget* target,
 									const std::vector<KmsOverlay>& overlays);
@@ -125,7 +134,12 @@ private:
 			bool				fImportFailed;
 			std::map<uint64, KmsGlImport*> fImports;
 			std::mutex			fForgottenLock;
-			std::vector<uint64>	fForgotten;
+			struct Forgotten {
+				uint64			buffer;
+				void			(*released)(void*);
+				void*			cookie;
+			};
+			std::vector<Forgotten>	fForgotten;
 };
 
 

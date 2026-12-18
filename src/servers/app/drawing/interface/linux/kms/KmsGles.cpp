@@ -470,10 +470,26 @@ KmsGles::_InitOverlays()
 
 
 void
-KmsGles::ForgetOverlay(uint64 buffer)
+KmsGles::ForgetOverlay(uint64 buffer, void (*released)(void*), void* cookie)
 {
 	std::lock_guard<std::mutex> lock(fForgottenLock);
-	fForgotten.push_back(buffer);
+	Forgotten forgotten = { buffer, released, cookie };
+	fForgotten.push_back(forgotten);
+}
+
+
+void
+KmsGles::DropForgotten(KmsGlTarget* target)
+{
+	{
+		std::lock_guard<std::mutex> lock(fForgottenLock);
+		if (fForgotten.empty())
+			return;
+	}
+	if (!_MakeCurrent(target))
+		return;
+	_DropForgotten();
+	eglMakeCurrent(fDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 }
 
 
@@ -481,14 +497,14 @@ KmsGles::ForgetOverlay(uint64 buffer)
 void
 KmsGles::_DropForgotten()
 {
-	std::vector<uint64> forgotten;
+	std::vector<Forgotten> forgotten;
 	{
 		std::lock_guard<std::mutex> lock(fForgottenLock);
 		forgotten.swap(fForgotten);
 	}
 	for (size_t i = 0; i < forgotten.size(); i++) {
 		std::map<uint64, KmsGlImport*>::iterator found
-			= fImports.find(forgotten[i]);
+			= fImports.find(forgotten[i].buffer);
 		if (found == fImports.end())
 			continue;
 		glDeleteTextures(1, &found->second->texture);
@@ -497,11 +513,33 @@ KmsGles::_DropForgotten()
 		delete found->second;
 		fImports.erase(found);
 	}
+	// The frames that sampled them were submitted before this one; the
+	// dma-buf's implicit fences keep a client's next drawing into one
+	// behind those reads. Their owners may have them back.
+	for (size_t i = 0; i < forgotten.size(); i++) {
+		if (forgotten[i].released != NULL)
+			forgotten[i].released(forgotten[i].cookie);
+	}
 }
 
 
 /*!	The overlay's buffer as a texture: its dma-buf imported the first time,
 	or, where the GPU cannot import it, a texture it is uploaded into. */
+/*!	\a fourcc without its alpha: XRGB8888 for 0 (an area overlay) and
+	ARGB8888, XBGR8888 for ABGR8888. */
+/*static*/ uint32
+KmsGles::_OpaqueFourcc(uint32 fourcc)
+{
+	switch (fourcc) {
+		case kDrmFourccAbgr8888:
+		case kDrmFourccXbgr8888:
+			return kDrmFourccXbgr8888;
+		default:
+			return kDrmFourccXrgb8888;
+	}
+}
+
+
 KmsGlImport*
 KmsGles::_Import(const KmsOverlay& overlay)
 {
@@ -517,13 +555,18 @@ KmsGles::_Import(const KmsOverlay& overlay)
 	import->texture = 0;
 	import->upload = true;
 
-	if (fOverlayProgram != 0 && !fImportFailed) {
+	// A failed import of app_server's own memory (udmabuf) means the GPU
+	// imports none: those are uploaded from then on. A client's dma-buf is
+	// tried each time; one the GPU refuses is uploaded alone.
+	bool foreign = overlay.fourcc != 0;
+	if (fOverlayProgram != 0 && (foreign || !fImportFailed)) {
 		const EGLint attributes[] = {
 			EGL_WIDTH, (EGLint)overlay.width,
 			EGL_HEIGHT, (EGLint)overlay.height,
-			EGL_LINUX_DRM_FOURCC_EXT, kFourccXrgb8888,
+			// alpha is not blended: the X formats sample it as opaque
+			EGL_LINUX_DRM_FOURCC_EXT, (EGLint)_OpaqueFourcc(overlay.fourcc),
 			EGL_DMA_BUF_PLANE0_FD_EXT, overlay.fd,
-			EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
+			EGL_DMA_BUF_PLANE0_OFFSET_EXT, (EGLint)overlay.offset,
 			EGL_DMA_BUF_PLANE0_PITCH_EXT, (EGLint)overlay.stride,
 			EGL_NONE
 		};
@@ -551,13 +594,31 @@ KmsGles::_Import(const KmsOverlay& overlay)
 			import->texture = 0;
 			sDestroyImage(fDisplay, image);
 		}
-		// one GPU that cannot import one cannot import the others: the
-		// next ones are uploaded from the start
-		fImportFailed = true;
-		TRACE("overlays: the GPU imports no dma-buf of memory (EGL 0x%x), "
-			"they are uploaded\n", eglGetError());
+		EGLint error = eglGetError();
+		if (foreign) {
+			static int32 sReported = 0;
+			if (sReported++ < 8) {
+				fprintf(stderr, "kms gles: overlays: a client dma-buf was not "
+					"imported (EGL 0x%x): fourcc 0x%08" B_PRIx32 ", %" B_PRIu32
+					"x%" B_PRIu32 ", stride %" B_PRIu32 ", offset %" B_PRIu32
+					"; it is uploaded\n", error, overlay.fourcc, overlay.width,
+					overlay.height, overlay.stride, overlay.offset);
+			}
+		} else {
+			// one GPU that cannot import one cannot import the others: the
+			// next ones are uploaded from the start
+			fImportFailed = true;
+			TRACE("overlays: the GPU imports no dma-buf of memory (EGL 0x%x), "
+				"they are uploaded\n", error);
+		}
 	}
 
+	// the upload takes the frame buffer's byte order (XRGB8888) only
+	uint32 opaque = _OpaqueFourcc(overlay.fourcc);
+	if (opaque != (uint32)kFourccXrgb8888) {
+		delete import;
+		return NULL;
+	}
 	glGenTextures(1, &import->texture);
 	glBindTexture(GL_TEXTURE_2D, import->texture);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -823,9 +884,6 @@ KmsGles::Render(KmsGlTarget* target, const uint8* source,
 		TRACE("eglMakeCurrent: 0x%x\n", eglGetError());
 		return NULL;
 	}
-	if (fUploadProgram != 0)
-		_DropForgotten();
-
 	glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 	glBindTexture(GL_TEXTURE_2D, target->texture);
 	KmsRect regionBounds(0, 0, target->regionWidth, target->regionHeight);

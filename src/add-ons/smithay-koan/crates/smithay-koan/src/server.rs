@@ -8,6 +8,7 @@
 
 use std::{
     cell::RefCell,
+    collections::HashMap,
     ffi::{CString, c_char, c_int},
     os::{
         fd::{AsFd, AsRawFd, RawFd},
@@ -22,10 +23,12 @@ use std::{
 
 use smithay::{
     backend::{
+        allocator::{Format, Fourcc, Modifier, dmabuf::Dmabuf},
         input::{Axis, AxisSource, ButtonState, InputTime, KeyState},
         renderer::{
+            ImportDma,
             pixman::PixmanRenderer,
-            utils::{on_commit_buffer_handler, with_renderer_surface_state},
+            utils::{Buffer, on_commit_buffer_handler, with_renderer_surface_state},
         },
     },
     delegate_dispatch2,
@@ -78,6 +81,7 @@ use smithay::{
                 decoration::{XdgDecorationHandler, XdgDecorationState},
             },
         },
+        dmabuf::{DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
         shm::{ShmHandler, ShmState},
         viewporter::ViewporterState,
     },
@@ -380,6 +384,8 @@ pub struct KoanState {
     compositor_state: CompositorState,
     xdg_shell_state: XdgShellState,
     shm_state: ShmState,
+    dmabuf_state: DmabufState,
+    _dmabuf_global: Option<DmabufGlobal>,
     _output_manager_state: OutputManagerState,
     seat_state: SeatState<KoanState>,
     data_device_state: DataDeviceState,
@@ -394,6 +400,11 @@ pub struct KoanState {
     pub adapter: Adapter,
     frame_pending: Vec<WlSurface>,
     frame_timer_armed: bool,
+    /// Client buffers app_server shows as they are (zero copy), by id:
+    /// holding one keeps Smithay from sending wl_buffer.release until
+    /// app_server says it no longer reads it (KOAN_CMD_BUFFER_RELEASED).
+    held: HashMap<u64, Buffer>,
+    next_buffer_id: u64,
     start: Instant,
 }
 
@@ -421,6 +432,25 @@ impl KoanState {
         // are dropped by its bridge.
         seat.add_keyboard(XkbConfig::default(), 600, 25)?;
         seat.add_pointer();
+        // GPU clients share their buffers as dmabufs; the feedback names the
+        // render node, which is how Mesa picks the hardware driver (with
+        // wl_shm alone EGL falls back to llvmpipe, and a hardware Vulkan
+        // swapchain cannot be made). Linear only: the pixman renderer maps
+        // the buffers to compose them.
+        let mut dmabuf_state = DmabufState::new();
+        let dmabuf_global = backend::render_node().and_then(|device| {
+            let formats = [Fourcc::Argb8888, Fourcc::Xrgb8888, Fourcc::Abgr8888, Fourcc::Xbgr8888]
+                .map(|code| Format { code, modifier: Modifier::Linear });
+            match DmabufFeedbackBuilder::new(device, formats).build() {
+                Ok(feedback) => Some(
+                    dmabuf_state.create_global_with_default_feedback::<Self>(dh, &feedback),
+                ),
+                Err(err) => {
+                    log::warn!("koan: no dmabuf feedback: {err}");
+                    None
+                }
+            }
+        });
         Ok(KoanState {
             dh: dh.clone(),
             loop_handle,
@@ -428,6 +458,8 @@ impl KoanState {
             compositor_state: CompositorState::new_v6::<Self>(dh),
             xdg_shell_state: XdgShellState::new::<Self>(dh),
             shm_state: ShmState::new::<Self>(dh, vec![]),
+            dmabuf_state,
+            _dmabuf_global: dmabuf_global,
             _output_manager_state: OutputManagerState::new_with_xdg_output::<Self>(dh),
             seat_state,
             data_device_state: DataDeviceState::new::<Self>(dh),
@@ -445,6 +477,8 @@ impl KoanState {
             adapter: Adapter::default(),
             frame_pending: Vec::new(),
             frame_timer_armed: false,
+            held: HashMap::new(),
+            next_buffer_id: 1,
             start: Instant::now(),
         })
     }
@@ -453,16 +487,28 @@ impl KoanState {
 
     pub fn drain(&mut self) -> c_int {
         let queue = self.queue.clone();
-        queue.drain(KOAN_QUEUE_TO_WAYLAND, |cmd| {
+        let processed = queue.drain(KOAN_QUEUE_TO_WAYLAND, |cmd| {
             if let Some(cmd) = cmd.to_wayland() {
                 self.process_command(cmd);
             }
             0
-        })
+        });
+        self.release_unshown();
+        processed
+    }
+
+    /// Give back the buffers of dmabuf frames app_server never kept.
+    fn release_unshown(&mut self) {
+        for id in crate::queue::take_unshown() {
+            self.held.remove(&id);
+        }
     }
 
     pub fn process_command(&mut self, cmd: ToWayland) {
         match cmd {
+            ToWayland::BufferReleased(id) => {
+                self.held.remove(&id);
+            }
             ToWayland::WindowReady { toplevel, window } => self
                 .adapter
                 .window_ready(toplevel, NativeWindow::new(window)),
@@ -647,6 +693,22 @@ impl KoanState {
         });
         if let Some(t) = self.adapter.toplevel_mut(key) {
             t.composed = Some(signature);
+        }
+        // A window that is one GPU buffer goes to app_server as that buffer,
+        // which is held until app_server is done with it.
+        if let Some(mut direct) = compose::direct_dmabuf(&root, content, scale)
+            && let Some(buffer) = with_renderer_surface_state(&root, |s| s.buffer().cloned()).flatten()
+        {
+            let id = self.next_buffer_id;
+            self.next_buffer_id += 1;
+            direct.id = id;
+            self.held.insert(id, buffer);
+            if self.adapter.deliver_dmabuf(key, direct, acked).is_ok() {
+                // a frame it replaced in the queue was never shown
+                self.release_unshown();
+                return;
+            }
+            self.held.remove(&id);
         }
         if let Some(frame) = compose::compose(&mut self.renderer, &root, content, scale) {
             self.adapter.deliver(key, frame, acked);
@@ -1012,6 +1074,26 @@ impl CompositorHandler for KoanState {
 
 impl BufferHandler for KoanState {
     fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
+}
+
+impl DmabufHandler for KoanState {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        &mut self.dmabuf_state
+    }
+
+    fn dmabuf_imported(&mut self, _global: &DmabufGlobal, dmabuf: Dmabuf, notifier: ImportNotifier) {
+        // Refused here (a tiled buffer, a format pixman lacks) the client
+        // learns it at once and allocates again, instead of a broken frame.
+        match self.renderer.import_dmabuf(&dmabuf, None) {
+            Ok(_) => {
+                let _ = notifier.successful::<KoanState>();
+            }
+            Err(err) => {
+                log::debug!("koan: dmabuf refused: {err}");
+                notifier.failed();
+            }
+        }
+    }
 }
 
 impl ShmHandler for KoanState {

@@ -46,6 +46,7 @@ pub const KOAN_CMD_POPUP_READY: c_int = 23;
 pub const KOAN_CMD_DISMISS_POPUPS: c_int = 24;
 pub const KOAN_CMD_OUTPUT_MODE: c_int = 25;
 pub const KOAN_CMD_KEYBOARD_LAYOUT: c_int = 26;
+pub const KOAN_CMD_BUFFER_RELEASED: c_int = 27;
 
 // enum koan_queue_direction
 pub const KOAN_QUEUE_TO_APP_SERVER: c_int = 0;
@@ -109,6 +110,54 @@ pub struct SetBuffer {
     pub scale: f32,
     pub acked_width: i32,
     pub acked_height: i32,
+    /// A client's dmabuf shown as is instead of `data`: only meaningful
+    /// when `data` is null; -1 for none. The queue owns it (koan_queue.h).
+    pub dmabuf_fd: i32,
+    pub dmabuf_offset: u32,
+    /// The client buffer, for `KOAN_CMD_BUFFER_RELEASED`; 0 for none.
+    pub buffer_id: u64,
+}
+
+/// Dmabuf frames that went without app_server keeping them (replaced in
+/// the queue by a newer frame, or dropped as they were): their client
+/// buffers go back at the Wayland thread's next drain.
+static UNSHOWN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// The buffer ids of dmabuf frames dropped unshown since the last call.
+pub fn take_unshown() -> Vec<u64> {
+    std::mem::take(&mut *UNSHOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BufferReleased {
+    pub buffer_id: u64,
+}
+
+impl SetBuffer {
+    /// Frees what the command owns: the frame's pixels, or the dmabuf
+    /// descriptor.
+    ///
+    /// # Safety
+    /// Once per command: `data` is null or a frame from the pool, and
+    /// `dmabuf_fd` is -1 or a descriptor nothing else closes.
+    pub unsafe fn release(&self) {
+        // SAFETY: caller's contract.
+        unsafe { frame::release(self.data) };
+        // Only a command without pixels carries a descriptor: a zeroed
+        // payload's 0 is not one.
+        if self.data.is_null() && self.dmabuf_fd >= 0 {
+            // SAFETY: caller's contract.
+            unsafe { libc::close(self.dmabuf_fd) };
+        }
+        // A receiver that keeps the buffer cleared the id (koan_queue.h).
+        if self.data.is_null() && self.buffer_id != 0 {
+            UNSHOWN
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(self.buffer_id);
+        }
+    }
 }
 
 #[repr(C)]
@@ -300,6 +349,7 @@ pub union Payload {
     pub popup_ready: PopupReady,
     pub output_mode: OutputMode,
     pub keyboard_layout: KeyboardLayout,
+    pub buffer_released: BufferReleased,
 }
 
 impl Payload {
@@ -347,7 +397,8 @@ pub fn direction_for_type(type_: c_int) -> c_int {
         | KOAN_CMD_POPUP_READY
         | KOAN_CMD_DISMISS_POPUPS
         | KOAN_CMD_OUTPUT_MODE
-        | KOAN_CMD_KEYBOARD_LAYOUT => KOAN_QUEUE_TO_WAYLAND,
+        | KOAN_CMD_KEYBOARD_LAYOUT
+        | KOAN_CMD_BUFFER_RELEASED => KOAN_QUEUE_TO_WAYLAND,
         _ => KOAN_QUEUE_TO_APP_SERVER,
     }
 }
@@ -378,7 +429,7 @@ impl Drop for Queued {
                         libc::free(s.cast());
                     }
                 }
-                KOAN_CMD_SET_BUFFER => frame::release(cmd.payload.set_buffer.data),
+                KOAN_CMD_SET_BUFFER => cmd.payload.set_buffer.release(),
                 _ => {}
             }
         }
@@ -536,7 +587,7 @@ impl Queue {
         let Ok(payload) = (unsafe { copy_payload(payload, type_) }) else {
             if type_ == KOAN_CMD_SET_BUFFER {
                 // SAFETY: caller's contract; ownership passed to us.
-                unsafe { frame::release(payload.set_buffer.data) };
+                unsafe { payload.set_buffer.release() };
             }
             return ptr::null_mut();
         };
@@ -622,6 +673,8 @@ impl Queue {
 /// the handles the adapter gave app_server.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToWayland {
+    /// app_server no longer reads the client buffer with this id.
+    BufferReleased(u64),
     PointerMotion {
         toplevel: usize,
         time: u32,
@@ -805,6 +858,9 @@ impl Command {
                     })
                 }
                 KOAN_CMD_TEST_FENCE_BEGIN | KOAN_CMD_TEST_FENCE_PART => ToWayland::TestFence,
+                KOAN_CMD_BUFFER_RELEASED => {
+                    ToWayland::BufferReleased(p.buffer_released.buffer_id)
+                }
                 _ => return None,
             })
         }
@@ -828,6 +884,9 @@ mod tests {
             scale: 1.0,
             acked_width: 0,
             acked_height: 0,
+            dmabuf_fd: -1,
+            dmabuf_offset: 0,
+            buffer_id: 0,
         };
         p
     }
@@ -899,6 +958,46 @@ mod tests {
             0
         });
         assert_eq!(seen, [2, 0, 1]);
+    }
+
+    fn dmabuf_frame(window: usize, buffer_id: u64) -> Payload {
+        let mut p = Payload::zeroed();
+        p.set_buffer = SetBuffer {
+            window: window as *mut c_void,
+            data: ptr::null_mut(),
+            width: 1,
+            height: 1,
+            stride: 4,
+            format: 0,
+            scale: 1.0,
+            acked_width: 0,
+            acked_height: 0,
+            dmabuf_fd: -1,
+            dmabuf_offset: 0,
+            buffer_id,
+        };
+        p
+    }
+
+    #[test]
+    fn dmabuf_frames_not_kept_go_back_to_the_client() {
+        let q = Queue::new().unwrap();
+        let _ = take_unshown();
+        unsafe {
+            q.push(KOAN_CMD_SET_BUFFER, &dmabuf_frame(7, 101), ptr::null_mut());
+            // replaces 101 before app_server saw it
+            q.push(KOAN_CMD_SET_BUFFER, &dmabuf_frame(7, 102), ptr::null_mut());
+            q.push(KOAN_CMD_SET_BUFFER, &dmabuf_frame(8, 201), ptr::null_mut());
+        }
+        assert_eq!(take_unshown(), [101]);
+        q.drain(KOAN_QUEUE_TO_APP_SERVER, |cmd| {
+            // app_server keeps 102 (an overlay) and lets 201 go (a copy)
+            if unsafe { cmd.payload.set_buffer.buffer_id } == 102 {
+                cmd.payload.set_buffer.buffer_id = 0;
+            }
+            0
+        });
+        assert_eq!(take_unshown(), [201]);
     }
 
     #[test]

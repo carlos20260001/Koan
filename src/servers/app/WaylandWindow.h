@@ -156,6 +156,10 @@ private:
 			void *window, const char *title);
 	static void s_set_size(void *userdata, struct koan_queue *queue,
 			void *window, int32_t width, int32_t height);
+	static void s_set_dmabuf(void *userdata, struct koan_queue *queue,
+		void *window, int fd, int32_t width, int32_t height,
+		int32_t stride, uint32_t offset, uint32_t format, float scale,
+		int32_t acked_width, int32_t acked_height, uint64_t buffer_id);
 	static void s_set_buffer(void *userdata, struct koan_queue *queue,
 			void *window, void *data, int32_t width, int32_t height,
 			int32_t stride, uint32_t format, float scale,

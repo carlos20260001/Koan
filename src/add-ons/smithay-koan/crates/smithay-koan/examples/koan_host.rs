@@ -205,6 +205,7 @@ fn main() {
         create_popup: Some(create_popup),
         move_popup: Some(move_popup),
         wake_app_server: None,
+        set_dmabuf: None,
     };
     // SAFETY: a valid table, before the server runs.
     unsafe {

@@ -58,6 +58,13 @@ struct KmsRect {
 	the region, where the frame buffer has the key colour (a view's
 	SetViewOverlay()). The buffer is imported once and kept, by its id,
 	until it is forgotten. */
+// DRM formats an overlay's dma-buf may have (drm_fourcc.h)
+static const uint32 kDrmFourccXrgb8888 = 0x34325258;	// 'XR24'
+static const uint32 kDrmFourccArgb8888 = 0x34325241;	// 'AR24'
+static const uint32 kDrmFourccXbgr8888 = 0x34324258;	// 'XB24'
+static const uint32 kDrmFourccAbgr8888 = 0x34324241;	// 'AB24'
+
+
 struct KmsOverlay {
 	uint64				buffer;		// the buffer's id
 	int					fd;			// its dma-buf
@@ -65,6 +72,8 @@ struct KmsOverlay {
 	uint32				width;
 	uint32				height;
 	uint32				stride;
+	uint32				offset;		// of the first pixel in the dma-buf
+	uint32				fourcc;		// DRM format; 0 is XRGB8888
 	KmsRect				source;		// the part shown, in buffer pixels
 	KmsRect				window;		// where, in region pixels (unclipped)
 	bool				keyed;		// only where the frame buffer is key[]

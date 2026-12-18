@@ -189,6 +189,41 @@ BitmapManager::CreateBitmap(ClientMemoryAllocator* allocator,
 
 
 ServerBitmap*
+BitmapManager::CreateImportedOverlayBitmap(HWInterface& hwInterface,
+	const overlay_import& import)
+{
+	const overlay_buffer* buffer = hwInterface.ImportOverlayBuffer(import);
+	if (buffer == NULL)
+		return NULL;
+
+	// no channel yet: the first Configure() takes one, a later frame's
+	// bitmap takes over the one this has (View::SetViewBitmap())
+	Overlay* overlay = new(std::nothrow) Overlay(hwInterface, buffer, NULL);
+	if (overlay == NULL) {
+		hwInterface.FreeOverlayBuffer(buffer);
+		return NULL;
+	}
+	if (overlay->InitCheck() != B_OK) {
+		delete overlay;
+		return NULL;
+	}
+
+	ServerBitmap* bitmap = new(std::nothrow) ServerBitmap(
+		BRect(0, 0, import.width - 1, import.height - 1), B_RGB32,
+		B_BITMAP_WILL_OVERLAY, buffer->bytes_per_row);
+	if (bitmap == NULL) {
+		delete overlay;
+		return NULL;
+	}
+	// the pixels are the dma-buf's mapping (or none): nothing to free
+	bitmap->fMemory = &bitmap->fClientMemory;
+	bitmap->SetOverlay(overlay);
+	bitmap->fBuffer = (uint8*)buffer->buffer;
+	return bitmap;
+}
+
+
+ServerBitmap*
 BitmapManager::CloneFromClient(area_id clientArea, size_t areaOffset,
 	BRect bounds, color_space space, uint32 flags, int32 bytesPerRow)
 {

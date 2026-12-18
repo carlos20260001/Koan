@@ -17,7 +17,7 @@ use smithay::{
 };
 
 use crate::{
-    compose::Frame,
+    compose::{DmabufFrame, Frame},
     ffi::{self, NativeWindow},
 };
 
@@ -241,6 +241,27 @@ impl Adapter {
         match t.native {
             Some(window) => ffi::native().set_buffer(window, frame, acked),
             None => t.pending_frame = Some(PendingFrame { frame, acked }),
+        }
+    }
+
+    /// Hand a client's dmabuf to app_server as the frame; `Err` gives it
+    /// back when it cannot go that way (no native window yet, or an
+    /// app_server without dmabuf frames): the caller composes instead.
+    pub fn deliver_dmabuf(
+        &mut self,
+        key: Key,
+        frame: DmabufFrame,
+        acked: (i32, i32),
+    ) -> Result<(), DmabufFrame> {
+        let Some(t) = self.toplevel_mut(key) else {
+            return Ok(());
+        };
+        match t.native {
+            Some(window) => {
+                t.pending_frame = None;
+                ffi::native().set_dmabuf(window, frame, acked)
+            }
+            None => Err(frame),
         }
     }
 

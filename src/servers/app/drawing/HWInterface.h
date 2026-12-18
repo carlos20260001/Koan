@@ -32,6 +32,22 @@ class BString;
 class DrawingEngine;
 class EventStream;
 class Overlay;
+
+/*!	A dma-buf someone else made (a Wayland client's), to be shown as an
+	overlay without copying it: one plane, linear. */
+struct overlay_import {
+	int			fd;			// borrowed: the interface keeps a duplicate
+	uint32		fourcc;		// DRM format
+	int32		width;
+	int32		height;
+	uint32		stride;
+	uint32		offset;
+	// Called once, from any thread, when nothing reads the buffer any
+	// more (the GPU pass dropped it after its last frame with it); may be
+	// NULL.
+	void		(*released)(void* cookie);
+	void*		cookie;
+};
 class RenderingBuffer;
 class ServerBitmap;
 
@@ -212,6 +228,10 @@ public:
 	virtual const overlay_buffer* AllocateOverlayBuffer(int32 width,
 									int32 height, color_space space);
 	virtual void				FreeOverlayBuffer(const overlay_buffer* buffer);
+	// \a import as an overlay buffer, freed with FreeOverlayBuffer(); NULL
+	// where overlays cannot show foreign dma-bufs.
+	virtual const overlay_buffer* ImportOverlayBuffer(
+									const overlay_import& import);
 	// The area that holds \a buffer, at its start, for the client to map;
 	// B_ERROR where the client reaches the buffer through its address.
 	virtual area_id				OverlayBufferArea(

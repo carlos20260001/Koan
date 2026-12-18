@@ -110,6 +110,8 @@ public:
 	virtual const overlay_buffer* AllocateOverlayBuffer(int32 width,
 									int32 height, color_space space);
 	virtual void				FreeOverlayBuffer(const overlay_buffer* buffer);
+	virtual const overlay_buffer* ImportOverlayBuffer(
+									const overlay_import& import);
 	virtual area_id				OverlayBufferArea(
 									const overlay_buffer* buffer) const;
 	virtual void				ConfigureOverlay(Overlay* overlay);
@@ -145,6 +147,7 @@ private:
 			OverlayBuffer*		_FindOverlayBuffer(
 									const overlay_buffer* buffer) const;
 			int32				_OverlayIndex(overlay_token token) const;
+	static	void				_OverlayBufferGone(void* cookie);
 	static	status_t			_DisplayChangeThread(void* data);
 
 			char				fDevicePath[64];

@@ -2100,6 +2100,13 @@ HWInterface::FreeOverlayBuffer(const overlay_buffer* buffer)
 }
 
 
+const overlay_buffer*
+HWInterface::ImportOverlayBuffer(const overlay_import& import)
+{
+	return NULL;
+}
+
+
 area_id
 HWInterface::OverlayBufferArea(const overlay_buffer* buffer) const
 {

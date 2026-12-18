@@ -240,6 +240,7 @@ fn callbacks() -> WindowCallbacks {
         create_popup: Some(create_popup),
         move_popup: None,
         wake_app_server: None,
+        set_dmabuf: None,
     }
 }
 

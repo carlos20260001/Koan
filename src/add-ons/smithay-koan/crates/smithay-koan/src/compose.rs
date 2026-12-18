@@ -6,7 +6,10 @@
 //! pool, at the output scale. This replaces wlroots-koan's hand-written
 //! blitter.
 
+use std::os::fd::OwnedFd;
+
 use smithay::{
+    backend::allocator::{Buffer as _, Fourcc, Modifier},
     backend::renderer::{
         Bind, Color32F, Frame as _, Renderer, TextureFilter,
         element::{
@@ -14,7 +17,7 @@ use smithay::{
             surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
         },
         pixman::PixmanRenderer,
-        utils::{RendererSurfaceStateUserData, draw_render_elements},
+        utils::{RendererSurfaceStateUserData, draw_render_elements, with_renderer_surface_state},
     },
     desktop::utils::bbox_from_surface_tree,
     reexports::{
@@ -23,7 +26,8 @@ use smithay::{
     },
     utils::{Logical, Physical, Rectangle, Size, Transform},
     wayland::{
-        compositor::{TraversalAction, with_states, with_surface_tree_downward},
+        compositor::{TraversalAction, get_children, with_states, with_surface_tree_downward},
+        dmabuf::get_dmabuf,
         shell::xdg::SurfaceCachedState,
     },
 };
@@ -40,6 +44,80 @@ pub struct Frame {
     pub height: i32,
     pub stride: i32,
     pub scale: f32,
+}
+
+/// A client's dmabuf shown as the window's frame as it is, without
+/// composing: app_server's GPU pass samples it (zero copy).
+pub struct DmabufFrame {
+    /// Which held buffer this is (`KOAN_CMD_BUFFER_RELEASED`); the server
+    /// numbers them.
+    pub id: u64,
+    pub fd: OwnedFd,
+    pub width: i32,
+    pub height: i32,
+    pub stride: i32,
+    pub offset: u32,
+    pub format: u32,
+    pub scale: f32,
+}
+
+/// The dmabuf of `root` when it alone is the window's frame: one surface
+/// (no subsurfaces), its buffer exactly `content` at `scale` (no crop, no
+/// transform, nothing around it), linear, one plane, a format app_server's
+/// overlays sample. None otherwise, or with `VOS_WAYLAND_ZERO_COPY=0`:
+/// the tree is composed.
+pub fn direct_dmabuf(
+    root: &WlSurface,
+    content: Rectangle<i32, Logical>,
+    scale: f64,
+) -> Option<DmabufFrame> {
+    if std::env::var_os("VOS_WAYLAND_ZERO_COPY").is_some_and(|v| v == "0") {
+        return None;
+    }
+    if content.loc.x != 0 || content.loc.y != 0 || !get_children(root).is_empty() {
+        return None;
+    }
+    let (width, height) = pixel_size(content.size, scale);
+    with_renderer_surface_state(root, |state| {
+        if state.buffer_transform() != Transform::Normal {
+            return None;
+        }
+        let view = state.view()?;
+        let buffer_size = state.buffer_size()?;
+        let whole = view.src.loc.x.abs() < 0.01
+            && view.src.loc.y.abs() < 0.01
+            && (view.src.size.w - f64::from(buffer_size.w)).abs() < 0.01
+            && (view.src.size.h - f64::from(buffer_size.h)).abs() < 0.01;
+        if !whole || view.dst != content.size || view.offset.x != 0 || view.offset.y != 0 {
+            return None;
+        }
+        let dmabuf = get_dmabuf(state.buffer()?).ok()?;
+        let size = dmabuf.size();
+        let format = dmabuf.format();
+        let sampled = matches!(
+            format.code,
+            Fourcc::Argb8888 | Fourcc::Xrgb8888 | Fourcc::Abgr8888 | Fourcc::Xbgr8888
+        );
+        if size.w != width
+            || size.h != height
+            || dmabuf.num_planes() != 1
+            || format.modifier != Modifier::Linear
+            || !sampled
+        {
+            return None;
+        }
+        Some(DmabufFrame {
+            id: 0,
+            fd: dmabuf.handles().next()?.try_clone_to_owned().ok()?,
+            width,
+            height,
+            stride: i32::try_from(dmabuf.strides().next()?).ok()?,
+            offset: dmabuf.offsets().next()?,
+            format: format.code as u32,
+            scale: scale as f32,
+        })
+    })
+    .flatten()
 }
 
 /// The content box of a popup (or any xdg surface) in its root's
