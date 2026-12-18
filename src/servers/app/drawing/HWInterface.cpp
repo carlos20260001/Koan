@@ -852,6 +852,7 @@ struct HWInterface::FlushTarget {
 	int64			rects;
 	int64			late;
 	int32			lateReports;	// per minute
+	bigtime_t		sleepLate;		// how late its sleeps end, worst lately
 	bigtime_t		wokeLate;		// this flush: the thread's wake after
 									// the blank it aimed at, and the wait
 	bigtime_t		waitedWrites;	// for shadow writes under way
@@ -1271,6 +1272,8 @@ HWInterface::_AddFlushTarget(uint32 outputID, const char* name)
 	target.flushes = target.rects = target.late = 0;
 	target.lateReports = 0;
 	target.wokeLate = 0;
+	// until measured, as long a spin as a deep idle state may need
+	target.sleepLate = 700;
 	target.waitedWrites = 0;
 	target.waitedLocks = 0;
 	target.worstLate = 0;
@@ -1566,10 +1569,22 @@ HWInterface::_FlushThread(FlushTarget& target)
 		if (fromScan) {
 			// A sleeping core can take a millisecond to wake from a deep
 			// idle state (the Framework 13 did): sleep until shortly
-			// before, then spin for the last stretch.
-			bigtime_t wakeAt = next - 1500;
-			if (wakeAt > system_time())
+			// before, then spin for the last stretch. The stretch is as
+			// long as this machine's sleeps have lately been late (a real-
+			// time thread on a PREEMPT_RT kernel wakes within tens of
+			// microseconds; spinning a whole millisecond there cost 6 % of a
+			// core at 60 Hz), with a margin, between 150 us and 1 ms.
+			bigtime_t spin = target.sleepLate * 2 + 100;
+			spin = max_c(150, min_c(spin, 1000));
+			bigtime_t wakeAt = next - 500 - spin;
+			if (wakeAt > system_time()) {
 				snooze_until(wakeAt, B_SYSTEM_TIMEBASE);
+				bigtime_t late = system_time() - wakeAt;
+				// the worst lately: a late wake counts at once, and is
+				// forgotten slowly
+				target.sleepLate = max_c(late,
+					target.sleepLate - target.sleepLate / 32);
+			}
 			while (system_time() < next - 500)
 				;
 			target.wokeLate = system_time() - next;
