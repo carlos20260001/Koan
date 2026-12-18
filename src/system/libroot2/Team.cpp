@@ -188,10 +188,15 @@ signal_to_msg(int sig)
 }
 
 
+// debug.cpp
+void fatal_signal_debugger(const char* message);
+void PreloadBacktrace();
+
+
 void
 fault_handler(int sig, siginfo_t* /*info*/, void* /*context*/)
 {
-	debugger(signal_to_msg(sig));
+	BKernelPrivate::fatal_signal_debugger(signal_to_msg(sig));
 }
 
 
@@ -257,6 +262,9 @@ Team::InitTeam()
 		pthread_atfork(&LockDetachedPidsForFork, &UnlockDetachedPidsAfterFork,
 			&Team::ReinitChildAtFork);
 	}
+
+	// so that a crash can print its stack without allocating
+	BKernelPrivate::PreloadBacktrace();
 
 	struct sigaction sa;
 	memset(&sa, 0, sizeof(sa));

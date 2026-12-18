@@ -95,13 +95,49 @@ PrintStackTrace()
 }
 
 
-} // namespace BKernelPrivate
+// The stack of a fatal signal without malloc: the signal may come from a
+// corrupted heap (glibc's own abort on "malloc(): invalid size"), where
+// backtrace_symbols() and __cxa_demangle() wait forever on the malloc lock.
+// backtrace() is safe once libgcc_s is loaded, which PreloadBacktrace() does
+// at start; backtrace_symbols_fd() writes straight to the descriptor.
+static void
+PrintRawStackTrace()
+{
+	static const char kHeader[] = "Stack trace (raw):\n";
+	write(STDERR_FILENO, kHeader, sizeof(kHeader) - 1);
+
+	void* buffer[64];
+	int nframes = backtrace(buffer, 64);
+	if (nframes > 1)
+		backtrace_symbols_fd(buffer + 1, nframes - 1, STDERR_FILENO);
+}
 
 
 void
-debugger(const char* message)
+PreloadBacktrace()
+{
+	// The first backtrace() dlopen()s libgcc_s, which allocates.
+	void* buffer[1];
+	backtrace(buffer, 1);
+}
+
+
+} // namespace BKernelPrivate
+
+
+static void
+debugger_impl(const char* message, bool fromSignal)
 {
 	thread_id thread = find_thread(NULL);
+	const char* action = getenv("VOS_DEBUGGER_ACTION");
+	bool stay = action != NULL
+		&& (strcmp(action, "gdb") == 0 || strcmp(action, "wait") == 0);
+
+	// A crash must end the team even when printing it hangs (a lock held by
+	// the thread that crashed), or nothing restarts the server: SIGALRM's
+	// default action terminates. Not when asked to stay for a debugger.
+	if (fromSignal && !stay)
+		alarm(10);
 
 	fprintf(stderr, "\n");
 	fprintf(stderr, "=========================================\n");
@@ -111,10 +147,15 @@ debugger(const char* message)
 	fprintf(stderr, "Thread: %" B_PRId32 " (%s)\n", thread, "main");
 	fprintf(stderr, "PID: %d\n", getpid());
 	fprintf(stderr, "=========================================\n");
-	BKernelPrivate::PrintStackTrace();
+	if (fromSignal) {
+		BKernelPrivate::PrintRawStackTrace();
+#ifdef HAVE_LIBBACKTRACE
+		// file:line where the heap still works; the alarm covers the rest
+		BKernelPrivate::PrintStackTrace();
+#endif
+	} else
+		BKernelPrivate::PrintStackTrace();
 	fprintf(stderr, "=========================================\n");
-
-	const char* action = getenv("VOS_DEBUGGER_ACTION");
 
 	if (action && strcmp(action, "gdb") == 0) {
 		fprintf(stderr, "Launching GDB...\n");
@@ -148,6 +189,26 @@ debugger(const char* message)
 		_exit(-1);
 	}
 }
+
+
+void
+debugger(const char* message)
+{
+	debugger_impl(message, false);
+}
+
+
+namespace BKernelPrivate {
+
+
+void
+fatal_signal_debugger(const char* message)
+{
+	debugger_impl(message, true);
+}
+
+
+} // namespace BKernelPrivate
 
 
 extern "C" {
