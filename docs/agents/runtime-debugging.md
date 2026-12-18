@@ -35,25 +35,65 @@ exclude `generated.*` from indexing rather than stopping their processes.
    docker/debug/vm-shell.sh              # appends systemd.debug_shell=ttyS0 at GRUB
    ```
 
-   Done when `vm-shell.sh` prints `root shell ready on serial`.
+   Done when `vm-shell.sh` prints `root shell ready on serial` (about
+   30 s; it polls GRUB and the prompt, no fixed sleeps).
 
-2. Drive it with `docker/debug/vmctl.py`:
-   - `send 'COMMAND\r' SECONDS` runs a shell command, prints what came back;
-   - `shot FILE.png` takes a screenshot (look at it, it is the user's view);
+2. Drive it with `docker/debug/vmctl.py` (`vmctl.py help` lists every
+   option). **Never sleep for a guessed time**: wait for the change you
+   expect, so a step continues the moment the guest reacts and a slow one
+   fails loudly (exit 3) instead of racing on:
+   - `run 'COMMAND'` runs a shell command in the serial root shell and
+     returns as soon as it finishes, with its output and exit status
+     (`--timeout`, default 60 s; on a timeout it sends Ctrl-C);
+   - `send 'TEXT' --until REGEX` types raw text (escapes such as `\r`,
+     `\x03`) and returns on the first match; `--resend S` re-types it
+     every S seconds while waiting (Enter until a prompt answers),
+     `--idle S` returns once the console is quiet. `send TEXT SECONDS`
+     alone still reads for a fixed time: avoid it;
+   - `wait-serial REGEX` polls `serial.log`, `wait-up` polls QEMU;
+   - `shot FILE.png` takes a screenshot (look at it, it is the user's
+     view); `shot FILE.ppm` keeps one as a reference for `match` below;
    - `hmp "sendkey ret"` presses Enter on the guest display. On the
      first-boot screen that is **Try It Now**: it starts the live session
      (user `vos-live`, uid 995; the greeter runs as `vos_login`, uid 999);
    - `move X Y`, `click X Y`, `drag X1 Y1 X2 Y2 [qcode...]` drive the
      pointer in screen pixels. The guest mouse is an absolute VMware
-     VMMouse, so HMP `mouse_move` (relative) does nothing. app_server picks
-     up input with a delay under load: move first, wait about a second,
-     then click, and screenshot a few seconds later;
-   - keys: `hmp "sendkey a"`, or modifiers held during a drag. In the live
-     keymap Left Alt is Control, Left Ctrl is Command and AltGr (`alt_r`)
-     or Right Win (`meta_r`) is Option, the Stack & Tile key. Stacking
-     only takes when the drag moves in small steps (`drag` does): S&T
-     probes the previous event's pointer position against the dragged
-     title bar.
+     VMMouse, so HMP `mouse_move` (relative) does nothing;
+   - keys: `key QCODE...` presses a chord (`key ctrl w`), or `hmp
+     "sendkey ctrl-w"`, or modifiers held during a drag. QEMU's left
+     modifiers are `ctrl`, `alt`, `shift`, `meta_l` (`ctrl_l` is
+     rejected). In the live keymap Left Alt is Control, Left Ctrl is
+     Command and AltGr (`alt_r`) or Right Win (`meta_r`) is Option, the
+     Stack & Tile key. Stacking only takes when the drag moves in small
+     steps (`drag` does): S&T probes the previous event's pointer
+     position against the dragged title bar.
+
+   Every input command (and `shot`) takes `--wait MODE`, polling the
+   display every 0.1 s after the action until `--timeout` (default 10 s):
+   - `change`: differs from the frame just before the action;
+   - `stable`: held still for `--stable-for` (default 0.4 s);
+   - `settle`: change, then stable. It only knows the screen stopped
+     moving: a transition with a pause (greeter gone, desktop not drawn
+     yet) settles early;
+   - `match --ref FILE.ppm`: looks like the reference. Use it whenever
+     the end state is known (a window closed, a dialog back).
+
+   `--region X,Y,W,H` watches part of the screen (skip the Deskbar clock
+   and text carets); changes of at most `--noise` pixels (default 48) are
+   ignored. The guest draws the pointer into the frame: move it out of
+   the region before taking a reference. `--retries N` repeats an action
+   that is safe to repeat when its wait times out. Example:
+
+   ```sh
+   V=docker/debug/vmctl.py
+   $V move 1270 790 && $V shot /tmp/vosdbg/desk.ppm   # reference, pointer parked
+   $V click 595 55 && $V click 595 55 --wait settle   # open a folder
+   $V key ctrl w --wait match --ref /tmp/vosdbg/desk.ppm --region 0,120,1100,680
+   ```
+
+   Every wait is logged with its duration to `$VOS_DBG_DIR/vmctl.log`;
+   waits that used more than half their timeout are flagged `slow`. Read
+   it when a run is slower than expected.
 
    Process names are rewritten at runtime, so `pgrep NAME` can miss a
    running server; check `/proc/<pid>` or `ps -eo pid,comm` before
@@ -79,8 +119,10 @@ exclude `generated.*` from indexing rather than stopping their processes.
 2. After each edit: `docker/debug/build-debs.sh` (incremental ninja + cpack;
    debs land in `generated.release/`, `VOS_IMAGE_TYPES=none` alone produces
    none), then `docker/debug/vm-install-debs.sh` (installs every VOS deb the
-   guest already has, restarts janus). Done when it prints `DPKG_EXIT=0` and
-   one `app_server`. Then `hmp "sendkey ret"` to re-enter the session.
+   guest already has, restarts janus, returns once the greeter holds
+   still). Done when it prints `DPKG_EXIT=0` and one `app_server` (not
+   `app_server is NOT running`). Then `hmp "sendkey ret" --wait settle` to
+   re-enter the session.
 
 ## Steps: host tests
 
