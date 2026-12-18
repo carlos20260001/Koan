@@ -105,38 +105,45 @@ http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
 PY
 python3 -I "$TMP/serve.py" "$OUT_DIR/stage" "$OUT_DIR" "$PORT" &
 HTTP_PID=$!
-sleep 1
+i=0
+until python3 -I -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:$PORT/', timeout=1)" 2>/dev/null; do
+	i=$((i + 1))
+	[ "$i" -le 50 ] || { echo "error: HTTP server on $PORT did not start" >&2; exit 1; }
+	sleep 0.1
+done
 URL=http://10.0.2.2:$PORT
 
 # ---- guest: fetch, enable koan_test_v1, restart the session -------------
 log "preparing the guest"
 rm -f "$OUT_DIR/wlcs.xml" "$OUT_DIR/wlcs.log"
-$VMCTL send "clear; rm -rf /tmp/wlcs; mkdir -p /tmp/wlcs && cd /tmp/wlcs && curl -fsS -O $URL/wlcs -O $URL/koan-wlcs-vm-integration.so -O $URL/asuser.sh -O $URL/koan-popup-follow-check && chmod 755 wlcs asuser.sh koan-popup-follow-check && chmod 1777 /tmp/wlcs; dpkg -s libwayland-server0 >/dev/null 2>&1 || apt-get install -y libwayland-server0 >/dev/null 2>&1; ldd ./wlcs | grep -c 'not found'; touch /run/koan-test-control; chown root:root /run/koan-test-control; echo GUEST_READY_\$((40+2)); cd /\r" 120 \
-	| grep -q GUEST_READY_42 || { echo "error: guest preparation failed" >&2; exit 1; }
+$VMCTL send "clear; rm -rf /tmp/wlcs; mkdir -p /tmp/wlcs && cd /tmp/wlcs && curl -fsS -O $URL/wlcs -O $URL/koan-wlcs-vm-integration.so -O $URL/asuser.sh -O $URL/koan-popup-follow-check && chmod 755 wlcs asuser.sh koan-popup-follow-check && chmod 1777 /tmp/wlcs; dpkg -s libwayland-server0 >/dev/null 2>&1 || apt-get install -y libwayland-server0 >/dev/null 2>&1; ldd ./wlcs | grep -c 'not found'; touch /run/koan-test-control; chown root:root /run/koan-test-control; echo GUEST_READY_\$((40+2)); cd /\r" --until GUEST_READY_42 --timeout 120 \
+	>/dev/null || { echo "error: guest preparation failed" >&2; exit 1; }
 
-$VMCTL send "systemctl stop janus.service; loginctl terminate-user vos_login 2>/dev/null; loginctl terminate-user vos-live 2>/dev/null; sleep 2; systemctl start janus.service; sleep 8\r" 20 >/dev/null
+# Restart the session, waiting on the processes instead of fixed sleeps
+# (see vm-install-debs.sh), then on the greeter being drawn.
+$VMCTL run "systemctl stop janus.service; loginctl terminate-user vos_login 2>/dev/null; loginctl terminate-user vos-live 2>/dev/null; i=0; while pgrep -u vos_login,vos-live >/dev/null 2>&1 && [ \$i -lt 50 ]; do sleep 0.2; i=\$((i+1)); done; systemctl start janus.service; i=0; until pgrep app_server >/dev/null || [ \$i -ge 150 ]; do sleep 0.2; i=\$((i+1)); done" --timeout 60 >/dev/null
+$VMCTL wait-screen stable --stable-for 1 --timeout 30 >/dev/null || true
 $VMCTL hmp "sendkey ret" >/dev/null   # "Try It Now": start the live session
-i=0
-until $VMCTL send "clear; pgrep -x Tracker >/dev/null && grep -a -q 'koan_test_v1 test control is ENABLED' /var/log/app_server.log && echo SESSION_UP_\$((40+2))\r" 3 | grep -q SESSION_UP_42; do
-	i=$((i + 1))
-	[ "$i" -le 30 ] || { echo "error: session with koan_test_v1 did not come up" >&2; exit 1; }
-	sleep 2
-done
-sleep 5  # let the desktop settle (Tracker, Deskbar windows)
+# Re-check every 2 s until Tracker runs with test control on.
+$VMCTL send "clear; pgrep -x Tracker >/dev/null && grep -a -q 'koan_test_v1 test control is ENABLED' /var/log/app_server.log && echo SESSION_UP_\$((40+2))\r" \
+	--until SESSION_UP_42 --resend 2 --timeout 60 >/dev/null ||
+	{ echo "error: session with koan_test_v1 did not come up" >&2; exit 1; }
+# Let the desktop settle (Tracker, Deskbar windows): poll until it holds still.
+$VMCTL wait-screen stable --stable-for 1.5 --timeout 30 >/dev/null ||
+	echo "warning: desktop still changing after 30 s" >&2
 
 # ---- run ----------------------------------------------------------------
 log "running wlcs in the guest (timeout ${TIMEOUT}s)"
 GTEST_ARGS=""
 for a in "$@"; do GTEST_ARGS="$GTEST_ARGS '$a'"; done
 $VMCTL send "clear; rm -f /tmp/wlcs/done; (cd /tmp/wlcs && timeout $TIMEOUT ./asuser.sh ./wlcs ./koan-wlcs-vm-integration.so --gtest_output=xml:/tmp/wlcs/wlcs.xml $GTEST_ARGS > /tmp/wlcs/wlcs.log 2>&1; echo \$? > /tmp/wlcs/done) &\r" 3 >/dev/null
-start=$(date +%s)
-until $VMCTL send "clear; test -f /tmp/wlcs/done && echo WLCS_DONE_\$(cat /tmp/wlcs/done)\r" 3 | grep -E -q 'WLCS_DONE_[0-9]'; do
-	[ $(( $(date +%s) - start )) -le $((TIMEOUT + 120)) ] || { echo "error: wlcs did not finish" >&2; exit 1; }
-	sleep 20
-done
+# Check every 5 s (not 20) whether it finished.
+$VMCTL send "clear; test -f /tmp/wlcs/done && echo WLCS_DONE_\$(cat /tmp/wlcs/done)\r" \
+	--until 'WLCS_DONE_[0-9]' --resend 5 --timeout $((TIMEOUT + 120)) >/dev/null ||
+	{ echo "error: wlcs did not finish" >&2; exit 1; }
 
-$VMCTL send "clear; cd /tmp/wlcs; curl -fsS -T wlcs.log $URL/wlcs.log; test -f wlcs.xml && curl -fsS -T wlcs.xml $URL/wlcs.xml; echo UPLOADED_\$((40+2)); cd /\r" 60 \
-	| grep -q UPLOADED_42 || echo "warning: upload may have failed" >&2
+$VMCTL send "clear; cd /tmp/wlcs; curl -fsS -T wlcs.log $URL/wlcs.log; test -f wlcs.xml && curl -fsS -T wlcs.xml $URL/wlcs.xml; echo UPLOADED_\$((40+2)); cd /\r" --until UPLOADED_42 --timeout 60 \
+	>/dev/null || echo "warning: upload may have failed" >&2
 
 grep -E "^\[  (PASSED|FAILED|SKIPPED) |tests ran|^\[==========\]" \
 	"$OUT_DIR/wlcs.log" | tail -5 > "$OUT_DIR/summary.txt" || true
