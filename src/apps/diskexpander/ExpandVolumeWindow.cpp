@@ -1,13 +1,15 @@
 /*
- * Copyright 2026, the Vitruvian project.
- * Distributed under the terms of the MIT License.
+ * Copyright 2026, Dario Casalinuovo. All rights reserved.
  */
 
 #include "ExpandVolumeWindow.h"
 
+#include <FlexibleLabels.h>
+
 #include <Alert.h>
 #include <Autolock.h>
 #include <Button.h>
+#include <CardLayout.h>
 #include <Catalog.h>
 #include <DiskDevice.h>
 #include <DiskDeviceRoster.h>
@@ -37,7 +39,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#include <RootMedia.h>
+#include <RootExpansion.h>
 
 #include "DiskDeviceJobQueue.h"
 #include "PartitionReference.h"
@@ -177,6 +179,14 @@ _ProbeRootPartition(ProbeResult& result)
 
 	result.currentSize = partition->Size();
 
+	// Capabilities and free space come from the delegates.
+	if (device->PrepareModifications() != B_OK) {
+		result.error = B_TRANSLATE("The disk did not report its free "
+			"space layout.");
+		delete device;
+		return;
+	}
+
 	bool canResizeContents = false;
 	if (!partition->CanResize(&canResizeContents,
 			&result.canResizeWhileMounted)
@@ -268,7 +278,7 @@ _ProbeRootPartition(ProbeResult& result)
 		delete device;
 		return;
 	}
-	if (proposed <= partition->Size()) {
+	if (proposed - partition->Size() < kMinRootExpansion) {
 		result.gapExplanation = B_TRANSLATE("The free space behind the "
 			"system partition is too small to be usable.");
 		delete device;
@@ -395,9 +405,18 @@ _ApplyThread(void* data)
 // #pragma mark - window
 
 
+// A long message truncates in the label and stays readable in the tip.
+static void
+_SetNotice(BStringView* view, const char* text)
+{
+	view->SetText(text);
+	view->SetToolTip(text);
+}
+
+
 ExpandVolumeWindow::ExpandVolumeWindow(bool onlyIfExpandable)
 	:
-	BWindow(BRect(0, 0, 460, 320), B_TRANSLATE("Expand Volume"),
+	BWindow(BRect(0, 0, 100, 100), B_TRANSLATE_SYSTEM_NAME("ExpandVolume"),
 		B_TITLED_WINDOW,
 		B_NOT_ZOOMABLE | B_NOT_MINIMIZABLE | B_AUTO_UPDATE_SIZE_LIMITS
 			| B_QUIT_ON_WINDOW_CLOSE),
@@ -422,7 +441,10 @@ ExpandVolumeWindow::ExpandVolumeWindow(bool onlyIfExpandable)
 	fApplyStartedAt(0)
 {
 	_BuildControls();
-	CenterOnScreen();
+	MakeLabelsFlexible(this);
+	ResizeTo(max_c(Bounds().Width(), GetLayout()->PreferredSize().width),
+		max_c(Bounds().Height(), GetLayout()->PreferredSize().height));
+	CenterOnScreen(B_MAIN_SCREEN_ID);
 	// Stays hidden until the probe finds something to claim.
 	if (fOnlyIfExpandable)
 		Run();
@@ -452,24 +474,46 @@ ExpandVolumeWindow::_BuildControls()
 	fClaimableView = new BStringView("claimable", " ");
 
 	fNoticeView = new BStringView("notice", " ");
+	// Long notices truncate; the full text is in the tooltip.
+	fNoticeView->SetExplicitMinSize(BSize(0, B_SIZE_UNSET));
+	fNoticeView->SetExplicitPreferredSize(BSize(0, B_SIZE_UNSET));
+	fNoticeView->SetTruncation(B_TRUNCATE_END);
 	fNoticeView->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, B_SIZE_UNSET));
-	fNoticeView->Hide();
 
 	fSizeSlider = new BSlider("sizeSlider", B_TRANSLATE("New size"),
 		new BMessage(MSG_SIZE_SLIDER), 0, 100, B_HORIZONTAL);
 	fSizeSlider->SetExplicitMinSize(
-		BSize(280, fSizeSlider->PreferredSize().height));
+		BSize(160, fSizeSlider->PreferredSize().height));
+	fSizeSlider->SetModificationMessage(new BMessage(MSG_SIZE_SLIDER));
 	fSizeSlider->SetEnabled(false);
 
-	fProgress = new BStatusBar("progress", B_TRANSLATE("Working"));
+	fSizeValueView = new BStringView("sizeValue", " ");
+
+	fProgress = new BStatusBar("progress",
+		B_TRANSLATE("Resizing" B_UTF8_ELLIPSIS));
 	fProgress->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, B_SIZE_UNSET));
-	fProgress->Hide();
+	// The notice line, or the progress bar while resizing.
+	fNoticeCard = new BCardLayout();
+	BView* noticeRow = new BView("noticeRow", 0, fNoticeCard);
+	fNoticeCard->AddView(fNoticeView);
+	fNoticeCard->AddView(fProgress);
+	fNoticeCard->SetVisibleItem((int32)0);
 
 	fUseAllButton = new BButton("useAll", B_TRANSLATE("Use all free space"),
 		new BMessage(MSG_USE_ALL));
 	fUseAllButton->SetEnabled(false);
 
-	fApplyButton = new BButton("apply", B_TRANSLATE("Apply"),
+	fDriveSetupButton = new BButton("driveSetup", B_TRANSLATE("Open DriveSetup"),
+		new BMessage(MSG_OPEN_DRIVESETUP));
+
+	// Never needed together: DriveSetup only when there is nothing to claim.
+	fButtonCard = new BCardLayout();
+	BView* buttonSlot = new BView("buttonSlot", 0, fButtonCard);
+	fButtonCard->AddView(fUseAllButton);
+	fButtonCard->AddView(fDriveSetupButton);
+	fButtonCard->SetVisibleItem((int32)0);
+
+	fApplyButton = new BButton("apply", B_TRANSLATE("Expand"),
 		new BMessage(MSG_APPLY));
 	fApplyButton->SetEnabled(false);
 
@@ -488,11 +532,11 @@ ExpandVolumeWindow::_BuildControls()
 			.Add(fClaimableView)
 		.End()
 		.Add(fSizeSlider)
-		.Add(fProgress)
-		.Add(fNoticeView)
+		.Add(fSizeValueView)
+		.Add(noticeRow)
 		.AddGlue()
 		.AddGroup(B_HORIZONTAL)
-			.Add(fUseAllButton)
+			.Add(buttonSlot)
 			.AddGlue()
 			.Add(fApplyButton)
 			.Add(fCloseButton)
@@ -582,8 +626,7 @@ ExpandVolumeWindow::_ApplyProbeResult(BMessage* message)
 			"volume only works for filesystems that support it (for "
 			"example btrfs); otherwise the partition manager will refuse "
 			"and nothing will be changed."), fVolumeName.String());
-		fNoticeView->SetText(notice.String());
-		fNoticeView->Show();
+		_SetNotice(fNoticeView, notice.String());
 	}
 }
 
@@ -596,8 +639,10 @@ ExpandVolumeWindow::_SetStateProbing()
 	fUseAllButton->SetEnabled(false);
 	fApplyButton->SetEnabled(false);
 	fCloseButton->SetEnabled(true);
-	fNoticeView->Hide();
-	fProgress->Hide();
+	_SetNotice(fNoticeView, " ");
+	fNoticeCard->SetVisibleItem((int32)0);
+	fButtonCard->SetVisibleItem((int32)0);
+	_UpdateSliderValue();
 }
 
 
@@ -609,9 +654,10 @@ ExpandVolumeWindow::_SetStateNoSpace(const BString& reason)
 	fUseAllButton->SetEnabled(false);
 	fApplyButton->SetEnabled(false);
 	fCloseButton->SetEnabled(true);
-	fProgress->Hide();
-	fNoticeView->SetText(reason.String());
-	fNoticeView->Show();
+	fNoticeCard->SetVisibleItem((int32)0);
+	_SetNotice(fNoticeView, reason.String());
+	fButtonCard->SetVisibleItem((int32)1);
+	_UpdateSliderValue();
 }
 
 
@@ -628,11 +674,12 @@ ExpandVolumeWindow::_SetStateReady()
 	fSizeSlider->SetLimits((int32)fCurrentSizeMiB, (int32)fMaxSizeMiB);
 	fSizeSlider->SetValue((int32)fMaxSizeMiB);
 	fPendingSizeMiB = fMaxSizeMiB;
+	_UpdateSliderValue();
 	fSizeSlider->SetEnabled(true);
 	fUseAllButton->SetEnabled(true);
 	fApplyButton->SetEnabled(true);
 	fCloseButton->SetEnabled(true);
-	fProgress->Hide();
+	fNoticeCard->SetVisibleItem((int32)0);
 }
 
 
@@ -644,8 +691,9 @@ ExpandVolumeWindow::_SetStateBusy()
 	fUseAllButton->SetEnabled(false);
 	fApplyButton->SetEnabled(false);
 	fCloseButton->SetEnabled(false);
-	fProgress->Show();
-	fProgress->Reset(B_TRANSLATE("Working"));
+	fNoticeCard->SetVisibleItem((int32)1);
+	_SetNotice(fNoticeView, " ");
+	fProgress->Reset(B_TRANSLATE("Resizing" B_UTF8_ELLIPSIS));
 	fProgress->SetMaxValue(1);
 	fProgress->SetTo(0);
 
@@ -662,13 +710,16 @@ ExpandVolumeWindow::_SetStateDone(const BString& summary)
 	fUseAllButton->SetEnabled(false);
 	fApplyButton->SetEnabled(false);
 	fCloseButton->SetEnabled(true);
-	fProgress->Hide();
-	fNoticeView->SetText(summary.String());
-	fNoticeView->Show();
+	fNoticeCard->SetVisibleItem((int32)0);
 
-	BAlert* alert = new BAlert(B_TRANSLATE("Expand volume"), summary.String(),
-		B_TRANSLATE("OK"), NULL, NULL, B_WIDTH_AS_USUAL, B_INFO_ALERT);
-	alert->Go(NULL);
+	// One surface per result: the alert only when the window is hidden.
+	if (IsHidden()) {
+		BAlert* alert = new BAlert(B_TRANSLATE("Expand system volume"),
+			summary.String(), B_TRANSLATE("OK"), NULL, NULL,
+			B_WIDTH_AS_USUAL, B_INFO_ALERT);
+		alert->Go(NULL);
+	} else
+		_SetNotice(fNoticeView, summary.String());
 
 	// The grow succeeded; keep the read-only lines honest.
 	fCurrentSize = fPendingApplySize > 0 ? fPendingApplySize : fMaxSize;
@@ -684,13 +735,33 @@ ExpandVolumeWindow::_SetStateError(const BString& detail)
 	fUseAllButton->SetEnabled(false);
 	fApplyButton->SetEnabled(false);
 	fCloseButton->SetEnabled(true);
-	fProgress->Hide();
-	fNoticeView->SetText(detail.String());
-	fNoticeView->Show();
+	fNoticeCard->SetVisibleItem((int32)0);
 
-	BAlert* alert = new BAlert(B_TRANSLATE("Expand volume"), detail.String(),
-		B_TRANSLATE("OK"), NULL, NULL, B_WIDTH_AS_USUAL, B_STOP_ALERT);
-	alert->Go(NULL);
+	if (IsHidden()) {
+		BAlert* alert = new BAlert(B_TRANSLATE("Expand system volume"),
+			detail.String(), B_TRANSLATE("OK"), NULL, NULL,
+			B_WIDTH_AS_USUAL, B_STOP_ALERT);
+		alert->Go(NULL);
+	} else
+		_SetNotice(fNoticeView, detail.String());
+}
+
+
+void
+ExpandVolumeWindow::_UpdateSliderValue()
+{
+	if (fState != kStateReady) {
+		fSizeValueView->SetText(" ");
+		return;
+	}
+	char valueBuffer[64];
+	char maxBuffer[64];
+	BString text;
+	text.SetToFormat(B_TRANSLATE("%s of %s"),
+		_FormatSize(MiBToBytes(fSizeSlider->Value()), valueBuffer,
+			sizeof(valueBuffer)),
+		_FormatSize(MiBToBytes(fMaxSizeMiB), maxBuffer, sizeof(maxBuffer)));
+	fSizeValueView->SetText(text.String());
 }
 
 
@@ -748,8 +819,8 @@ ExpandVolumeWindow::_StartApply()
 		_FormatSize(requested, requestedBuffer, sizeof(requestedBuffer)));
 
 	BAlert* alert = new(std::nothrow) BAlert(
-		B_TRANSLATE("Expand Volume"), question.String(),
-		B_TRANSLATE("Cancel"), B_TRANSLATE("Grow"), NULL,
+		B_TRANSLATE("Expand system volume"), question.String(),
+		B_TRANSLATE("Cancel"), B_TRANSLATE("Expand"), NULL,
 		B_WIDTH_AS_USUAL, B_INFO_ALERT);
 	if (alert == NULL)
 		return;
@@ -835,17 +906,10 @@ ExpandVolumeWindow::_FinishApply(BMessage* message)
 	else
 		text = B_TRANSLATE("The resize failed; nothing was changed.");
 
-	if (!failedOp.IsEmpty() && failedOp != "validate") {
-		BString withOp;
-		withOp.SetToFormat("%s (%s)", text.String(), failedOp.String());
-		text = withOp;
-	}
-
 	// The mounted-root case deserves a concrete remediation hint.
 	if (fMounted && !fCanResizeWhileMounted) {
-		text << " " << B_TRANSLATE("The volume is in use; unmount it "
-			"(or grow a btrfs volume, which supports online growth) and "
-			"try again.");
+		text << " " << B_TRANSLATE("The system volume can't be grown while "
+			"it is running. Use DriveSetup from the live media.");
 	}
 
 	_SetStateError(text);
@@ -918,8 +982,8 @@ ExpandVolumeWindow::MessageReceived(BMessage* message)
 				break;
 			bigtime_t elapsed = system_time() - fApplyStartedAt;
 			BString text;
-			text.SetToFormat(B_TRANSLATE("Working -- %ld s (the helper "
-				"may ask for confirmation)"), (long)(elapsed / 1000000));
+			text.SetToFormat(B_TRANSLATE("Resizing" B_UTF8_ELLIPSIS " (%ld s)"),
+				(long)(elapsed / 1000000));
 			fProgress->SetText(text.String());
 
 			if (elapsed < kApplyTimeout) {
@@ -940,11 +1004,17 @@ ExpandVolumeWindow::MessageReceived(BMessage* message)
 
 		case MSG_SIZE_SLIDER:
 			fPendingSizeMiB = fSizeSlider->Value();
+			_UpdateSliderValue();
+			break;
+
+		case MSG_OPEN_DRIVESETUP:
+			be_roster->Launch("application/x-vnd.vos-DriveSetup");
 			break;
 
 		case MSG_USE_ALL:
 			fSizeSlider->SetValue((int32)fMaxSizeMiB);
 			fPendingSizeMiB = fMaxSizeMiB;
+			_UpdateSliderValue();
 			break;
 
 		case MSG_APPLY:

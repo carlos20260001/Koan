@@ -120,6 +120,9 @@ public:
 
 	virtual bool IsFilePanel() const;
 	virtual bool IsDesktopView() const;
+	virtual BRect LayoutBounds() const;
+		// where icons are laid out; the view, but on the desktop only the
+		// main screen
 	virtual bool IsOpenWithView() const;
 	virtual bool IsQueryView() const;
 
@@ -533,6 +536,7 @@ protected:
 	virtual void DeleteSymLinkPoseTarget(const node_ref* itemNode, BPose* pose, int32 index);
 		// the pose itself wasn't deleted but it's target node was - the
 		// pose must be a symlink
+	bool fCreatingUnpinnedPose = false;
 	static void PoseHandleDeviceUnmounted(BPose* pose, Model* model, int32 index,
 		BPoseView* poseView, dev_t device);
 	static void RemoveNonBootDesktopModels(BPose*, Model* model, int32, BPoseView*, dev_t);

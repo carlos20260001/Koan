@@ -441,6 +441,10 @@ BEntry::SetTo(const entry_ref* ref, bool traverse)
 	// open the directory and let set() do the rest
 	int dirFD = _kern_open_dir_entry_ref(ref->vdevice(), ref->vdirectory(), NULL);
 
+	// A directory we may search but not read still resolves entries.
+	if (dirFD == B_PERMISSION_DENIED && ref->is_virtual())
+		dirFD = BPrivate::VRefCache::OpenPath((vref_id)ref->vdirectory());
+
 	if (dirFD < 0)
 		return (fCStatus = dirFD);
 	return (fCStatus = _SetTo(dirFD, ref->name, traverse));
@@ -597,8 +601,19 @@ BEntry::GetNodeRef(node_ref* ref) const
 	// stat + re-open liveness check that was here — path refs can go stale
 	// on any rename, unlike vref (fd-backed, inode kept alive) or fh
 	// (survives rename but not unlink).
-	int tempFd = _kern_open(fDirFd, fName,
-		O_RDONLY | O_NONBLOCK | O_NOTRAVERSE, 0);
+	// Special files are identified with O_PATH: opening a device needs
+	// permission (fresh /dev nodes are 0600 until udev widens them) and
+	// has side effects. Files and directories keep a readable open, since
+	// the vref reopens with the mode it was created with.
+	int openMode = O_RDONLY | O_NONBLOCK | O_NOTRAVERSE;
+	struct stat st;
+	if (fstatat(fDirFd >= 0 ? fDirFd : AT_FDCWD, fName, &st,
+			AT_SYMLINK_NOFOLLOW) == 0
+		&& (S_ISCHR(st.st_mode) || S_ISBLK(st.st_mode)
+			|| S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode))) {
+		openMode = O_PATH | O_NOTRAVERSE;
+	}
+	int tempFd = _kern_open(fDirFd, fName, openMode, 0);
 	if (tempFd < 0)
 		return tempFd;
 

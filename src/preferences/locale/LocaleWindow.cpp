@@ -104,12 +104,36 @@ LocaleWindow::LocaleWindow()
 			== B_OK) {
 		BString currentID;
 		LanguageListItem* currentToplevelItem = NULL;
+		BString currentToplevelID;
+
+		// Languages that ship per-script entries (zh_Hans, zh_Hant) get one
+		// top-level item per script instead of a script-less one.
+		BMessage scriptLanguages;
+		for (int i = 0; availableLanguages.FindString("language", i, &currentID)
+				== B_OK; i++) {
+			BLanguage language(currentID.String());
+			if (language.ScriptCode() != NULL && !language.IsCountrySpecific())
+				scriptLanguages.AddString("code", language.Code());
+		}
 
 		for (int i = 0; availableLanguages.FindString("language", i, &currentID)
 				== B_OK; i++) {
 			// Now get the human-readable, native name for each language
 			BString name;
 			BLanguage currentLanguage(currentID.String());
+			if (currentLanguage.ScriptCode() == NULL) {
+				bool hasScripts = false;
+				const char* code;
+				for (int32 j = 0; scriptLanguages.FindString("code", j, &code)
+						== B_OK; j++) {
+					if (strcmp(code, currentLanguage.Code()) == 0) {
+						hasScripts = true;
+						break;
+					}
+				}
+				if (hasScripts)
+					continue;
+			}
 			currentLanguage.GetNativeName(name);
 
 			int nameLength = name.CountChars();
@@ -128,21 +152,20 @@ LocaleWindow::LocaleWindow()
 				currentLanguage.IsCountrySpecific()
 					? currentLanguage.CountryCode() : NULL);
 
+			BString prefix(currentToplevelID);
+			prefix << "_";
 			if (currentLanguage.IsCountrySpecific()
 				&& currentToplevelItem != NULL
-				&& currentToplevelItem->Code() == item->Code()) {
+				&& currentToplevelItem->Code() == item->Code()
+				&& (currentLanguage.ScriptCode() == NULL
+					|| currentID.StartsWith(prefix))) {
 				fLanguageListView->AddUnder(item, currentToplevelItem);
-			} else if (currentLanguage.ScriptCode() != NULL
-				&& currentToplevelItem != NULL
-				&& currentToplevelItem->Code() == item->Code()) {
-				// This is a script for some language, skip it and add the
-				// country-specific variants to the parent directly
-				delete item;
 			} else {
-				// This is a generic language, add it at top-level
+				// Generic language or script, add it at top-level
 				fLanguageListView->AddItem(item);
 				item->SetExpanded(false);
 				currentToplevelItem = item;
+				currentToplevelID = currentID;
 			}
 		}
 
@@ -178,6 +201,8 @@ LocaleWindow::LocaleWindow()
 		.AddGroup(B_VERTICAL)
 			.Add(new BStringView("", B_TRANSLATE("Preferred languages")))
 			.Add(scrollViewEnabled)
+			.Add(new BStringView("", B_TRANSLATE("Other applications and new "
+				"shells use this at next login.")))
 			.End()
 		.SetInsets(B_USE_WINDOW_SPACING, B_USE_WINDOW_SPACING,
 			B_USE_WINDOW_SPACING, B_USE_DEFAULT_SPACING);
@@ -512,7 +537,6 @@ LocaleWindow::_PreferredLanguagesChanged()
 	MutableLocaleRoster::Default()->SetPreferredLanguages(&preferredLanguages);
 
 	_EnableDisableLanguages();
-	_SyncToLinuxLocale();
 }
 
 
@@ -627,7 +651,6 @@ LocaleWindow::_Defaults()
 	preferredLanguages.AddString("language", "en");
 	MutableLocaleRoster::Default()->SetPreferredLanguages(&preferredLanguages);
 	_SetPreferredLanguages(preferredLanguages);
-	_SyncToLinuxLocale();
 
 	BFormattingConventions conventions("en_US");
 	MutableLocaleRoster::Default()->SetDefaultFormattingConventions(
@@ -646,59 +669,3 @@ LocaleWindow::_Defaults()
  }
 
 
-void
-LocaleWindow::_SyncToLinuxLocale()
-{
-	BMessage preferredLanguages;
-	BLocaleRoster::Default()->GetPreferredLanguages(&preferredLanguages);
-
-	BString langCode;
-	if (preferredLanguages.FindString("language", 0, &langCode) != B_OK)
-		return;
-
-	BString linuxLocale;
-	if (langCode.Length() > 2) {
-		linuxLocale.SetToFormat("%s.UTF-8", langCode.String());
-	} else {
-		const char* countryCode = NULL;
-		char c0 = tolower(langCode.ByteAt(0));
-		char c1 = tolower(langCode.ByteAt(1));
-		int key = (c0 << 8) | c1;
-		switch (key) {
-			case 'be': countryCode = "BY"; break;
-			case 'cs': countryCode = "CZ"; break;
-			case 'da': countryCode = "DK"; break;
-			case 'el': countryCode = "GR"; break;
-			case 'en': countryCode = "GB"; break;
-			case 'hi': countryCode = "IN"; break;
-			case 'ja': countryCode = "JP"; break;
-			case 'ko': countryCode = "KR"; break;
-			case 'nb': countryCode = "NO"; break;
-			case 'pa': countryCode = "PK"; break;
-			case 'sv': countryCode = "SE"; break;
-			case 'uk': countryCode = "UA"; break;
-			case 'zh': countryCode = "CN"; break;
-			case 'de': case 'es': case 'fi': case 'fr': case 'hr':
-			case 'hu': case 'it': case 'lt': case 'nl': case 'pl':
-			case 'pt': case 'ro': case 'ru': case 'sk':
-				countryCode = langCode.String();
-				break;
-		}
-
-		if (countryCode != NULL)
-			linuxLocale.SetToFormat("%s_%s.UTF-8", langCode.String(), countryCode);
-		else
-			linuxLocale.SetToFormat("%s.UTF-8", langCode.String());
-	}
-
-	BString content;
-	content.SetToFormat("LANG=%s\n", linuxLocale.String());
-
-	FILE* fp = fopen("/etc/default/locale", "w");
-	if (fp != NULL) {
-		fputs(content.String(), fp);
-		fclose(fp);
-	}
-
-	setenv("LANG", linuxLocale.String(), 1);
-}

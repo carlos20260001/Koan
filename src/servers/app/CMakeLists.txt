@@ -20,6 +20,8 @@ endif()
 
 if(GBM_FOUND)
 	add_definitions(-DHAVE_GBM)
+	# The swap chain GPU copy.
+	pkg_check_modules(GPUCOPY REQUIRED egl glesv2)
 endif()
 
 # 2.4.97 is the committed floor: the last libdrm symbol the DRM backend
@@ -92,6 +94,7 @@ Server(
 		DisplayChangeTracker.cpp
 		DrawState.cpp
 		EventDispatcher.cpp
+		PortWaiter.cpp
 		PowerManager.cpp
 		EventStream.cpp
 		InputManager.cpp
@@ -118,6 +121,9 @@ Server(
 		ServerWindow.cpp
 		SystemPalette.cpp
 		View.cpp
+		BufferAllocator.cpp
+		SwapChainGpuCopy.cpp
+		ViewSwapChain.cpp
 		VirtualOutput.cpp
 		VirtualScreen.cpp
 		Window.cpp
@@ -160,6 +166,7 @@ Server(
 		drawing/Overlay.cpp
 		drawing/BitmapHWInterface.cpp
 		drawing/BBitmapBuffer.cpp
+		drawing/DisplayProfile.cpp
 		drawing/HWInterface.cpp
 
 		drawing/Painter/GlobalSubpixelSettings.cpp
@@ -186,6 +193,8 @@ Server(
 
 		drawing/interface/linux/drm/DrmHWInterface.cpp
 		drawing/interface/linux/drm/DrmBuffer.cpp
+		drawing/interface/linux/drm/DrmOutput.cpp
+		drawing/interface/linux/drm/DdcCi.cpp
 		drawing/interface/linux/drm/BufferAgeTracker.cpp
 		drawing/interface/linux/drm/modeset.c
 
@@ -213,27 +222,28 @@ Server(
 
 	LIBS localestub shared agg icon linprog systemd ${FREETYPE_LIBRARY}
 		${UDEV_LIBRARIES} ${DRM_LIBRARIES} ${SEAT_LIBRARIES}
-		${LIBEVDEV_LIBRARIES} ${GBM_LIBRARIES} backlight
+		${LIBEVDEV_LIBRARIES} ${GBM_LIBRARIES} ${GPUCOPY_LIBRARIES} backlight
 
 	RDEF app_server.rdef
 
 	INCLUDES
-		${DRM_INCLUDE_DIR}/libdrm/
-		${FREETYPE_INCLUDE_DIRS}
-		${LIBEVDEV_INCLUDE_DIRS}
-		${GBM_INCLUDE_DIRS}
-		"${PROJECT_SOURCE_DIR}/src/libs/backlight/"
-		"./drawing"
-		"./drawing/interface/linux"
-		"./drawing/interface/linux/drm"
-		"./drawing/interface/linux/fbdev"
-		"./drawing/interface/local"
-		"./drawing/interface/remote"
-		"./font"
-		"./stackandtile"
-		"./decorator"
-		"./drawing/Painter"
-		"./drawing/Painter/drawing_modes"
+	${DRM_INCLUDE_DIR}/libdrm/
+	${FREETYPE_INCLUDE_DIRS}
+	${LIBEVDEV_INCLUDE_DIRS}
+	${GBM_INCLUDE_DIRS}
+	${GPUCOPY_INCLUDE_DIRS}
+	"${PROJECT_SOURCE_DIR}/src/libs/backlight/"
+	"./drawing"
+	"./drawing/interface/linux"
+	"./drawing/interface/linux/drm"
+	"./drawing/interface/linux/fbdev"
+	"./drawing/interface/local"
+	"./drawing/interface/remote"
+	"./font"
+	"./stackandtile"
+	"./decorator"
+	"./drawing/Painter"
+	"./drawing/Painter/drawing_modes"
 )
 
 if(VOS_WITH_WLROOTS)

@@ -1,4 +1,4 @@
-1	portuguese (brazil)	x-vnd.vos-libbe	2491350405
+1	portuguese (brazil)	x-vnd.vos-libbe	159799712
 All Rights Reserved.	AboutWindow		Todos os direitos reservados.
 gold master	AboutWindow		cópia mestra
 Undo	TextView		Desfazer
@@ -6,7 +6,6 @@ OK	PrintJob		OK
 OK	Dragger		OK
 gamma	AboutWindow		gama
 development	AboutWindow		desenvolvimento
-Print Server is not responding.	PrintJob		Servidor de impressão não está respondendo.
 About %app%	AboutMenuItem		Sobre %app%
 Warning	Dragger		Aviso
 Green:	ColorControl		Verde:
@@ -20,7 +19,7 @@ Can't delete this replicant from its original application. Life goes on.	Dragger
 Error	ZombieReplicantView		Erro
 Paste	TextView		Colar
 OK	AboutWindow		OK
-Default Haiku window decorator.	Default decorator about box		Decorador de janela padrão do Haiku.
+Default V\\OS window decorator.	Default decorator about box		Decorador de janela padrão do V\\OS.
 Remove replicant	Dragger		Remover replicante
 Version	AboutWindow		Versão
 Red:	ColorControl		Vermelho:

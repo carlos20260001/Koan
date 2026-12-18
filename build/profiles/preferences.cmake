@@ -1,10 +1,10 @@
 # Target names (cmake-unique): used for ImageInclude and DEPENDS
 set(SYSTEM_PREFERENCES_TARGETS
+	Accessibility
 	Accounts
 	Appearance
 	Backgrounds
 	Bluetooth
-	Camera_prefs
 	DataTranslations
 	Deskbar_prefs
 	FileTypes
@@ -16,23 +16,26 @@ set(SYSTEM_PREFERENCES_TARGETS
 	Location
 	Media
 	Network
+	NetworkShares
 	Power
 	Printers
 	Screen
 	ScreenSaver
+	Security
+	Services
 	Shortcuts
 	Time
 	Tracker_prefs
-	User
+	Users
 )
 
 # Installed binary names (OUTPUT_NAME where it differs): used for symlinks and staging
 set(SYSTEM_PREFERENCES
+	Accessibility
 	Accounts
 	Appearance
 	Backgrounds
 	Bluetooth
-	Camera
 	DataTranslations
 	Deskbar
 	FileTypes
@@ -44,14 +47,17 @@ set(SYSTEM_PREFERENCES
 	Location
 	Media
 	Network
+	NetworkShares
 	Power
 	Printers
 	Screen
 	ScreenSaver
+	Security
+	Services
 	Shortcuts
 	Time
 	Tracker
-	User
+	Users
 )
 
 ImageInclude("/system/preferences" ${SYSTEM_PREFERENCES_TARGETS})

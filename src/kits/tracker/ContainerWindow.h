@@ -121,6 +121,7 @@ public:
 	virtual uint32 ShowDropContextMenu(BPoint, BPoseView* source = NULL);
 	virtual void MenusBeginning();
 	virtual void MenusEnded();
+	void ReleaseVolume(dev_t device);
 	virtual void MessageReceived(BMessage*);
 	virtual void FrameResized(float, float);
 	virtual void FrameMoved(BPoint);

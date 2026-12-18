@@ -1,11 +1,9 @@
 #!/bin/sh
 
-# testing's RT kernel builds no i915; RT stays on trixie only.
+# The RT kernel builds no i915; every suite ships the generic kernel.
 get_kernel_flavour() {
     if [ -n "${VOS_KERNEL_FLAVOUR:-}" ]; then
         printf '%s' "$VOS_KERNEL_FLAVOUR"
-    elif [ "${VOS_BASE_SUITE:-trixie}" = "trixie" ]; then
-        printf 'rt-amd64'
     else
         printf 'amd64'
     fi
@@ -23,8 +21,8 @@ get_kernel_package() {
     esac
 }
 
-# Kernel images a system may carry. amd64 lists both flavours (trixie RT,
-# testing generic): the deb is packed before the suite is known.
+# Kernel images a system may carry. amd64 lists both flavours: the deb is
+# packed before the flavour is known.
 get_kernel_packages() {
     _arch="$1"
     get_kernel_package "$_arch"
@@ -42,11 +40,27 @@ get_kernel_packages() {
 
 # Debian renamed the VP8 runtime in testing: libvpx9 on trixie, libvpx12 after.
 get_libvpx_runtime() {
-    if [ "${VOS_BASE_SUITE:-trixie}" = "trixie" ]; then
+    if [ "${VOS_BASE_SUITE:-testing}" = "trixie" ]; then
         printf '%s' 'libvpx9'
     else
         printf '%s' 'libvpx12'
     fi
+}
+
+# Opt-in NVIDIA proprietary lane: empty unless bake build gets --nvidia-proprietary.
+# Keep the list in sync with print-packages in nvidia-decide.sh.
+get_nvidia_image_packages() {
+    if [ "${VOS_NVIDIA_PROPRIETARY:-}" != "1" ]; then
+        return 0
+    fi
+    case "$1" in
+        amd64)
+            printf '%s' "nvidia-kernel-dkms nvidia-driver nvidia-egl-common firmware-nvidia-gsp"
+            ;;
+        *)
+            die "The NVIDIA proprietary lane is amd64 only (got $1)"
+            ;;
+    esac
 }
 
 get_base_packages() {
@@ -58,6 +72,8 @@ get_base_packages() {
                 " polkitd pkexec sudo dbus-user-session seatd zstd" \
                 " network-manager modemmanager libmm-glib0 libre1 $(get_libvpx_runtime) mobile-broadband-provider-info bluez bluez-obexd net-tools wireless-tools wireless-regdb wpasupplicant rfkill curl openssh-client" \
                 " network-manager-openvpn network-manager-l2tp network-manager-openconnect" \
+                " nftables iptables" \
+                " nfs-common cifs-utils avahi-daemon" \
                 " procps vim-tiny libbinutils openssh-server locales libnss-myhostname xdg-user-dirs ca-certificates iputils-ping linux-sysctl-defaults xfsprogs" \
                 " fdisk e2fsprogs btrfs-progs cryptsetup dosfstools" \
                 " fortune-mod ncurses-bin rsync" \
@@ -81,6 +97,8 @@ get_base_packages() {
                 " polkitd pkexec sudo dbus-user-session seatd zstd" \
                 " network-manager modemmanager libmm-glib0 libre1 $(get_libvpx_runtime) mobile-broadband-provider-info eg25-manager bluez bluez-obexd net-tools wireless-tools wireless-regdb wpasupplicant rfkill curl openssh-client" \
                 " network-manager-openvpn network-manager-l2tp network-manager-openconnect" \
+                " nftables iptables" \
+                " nfs-common cifs-utils avahi-daemon" \
                 " procps vim-tiny libbinutils openssh-server locales libnss-myhostname xdg-user-dirs ca-certificates iputils-ping linux-sysctl-defaults xfsprogs" \
                 " fdisk e2fsprogs btrfs-progs cryptsetup dosfstools" \
                 " fortune-mod ncurses-bin rsync" \
@@ -100,6 +118,8 @@ get_base_packages() {
                 "apt-utils dialog $(get_kernel_package arm32) systemd-sysv systemd-timesyncd" \
                 " polkitd pkexec sudo dbus-user-session seatd zstd" \
                 " network-manager modemmanager libmm-glib0 libre1 $(get_libvpx_runtime) mobile-broadband-provider-info bluez bluez-obexd net-tools wireless-tools wireless-regdb wpasupplicant rfkill curl openssh-client" \
+                " nftables iptables" \
+                " nfs-common cifs-utils avahi-daemon" \
                 " procps vim-tiny libbinutils openssh-server locales libnss-myhostname xdg-user-dirs ca-certificates iputils-ping linux-sysctl-defaults" \
                 " fdisk e2fsprogs" \
                 " fortune-mod ncurses-bin rsync" \
@@ -118,6 +138,8 @@ get_base_packages() {
                 "apt-utils dialog $(get_kernel_package riscv64) systemd-sysv systemd-timesyncd" \
                 " polkitd pkexec sudo dbus-user-session seatd zstd" \
                 " network-manager modemmanager libmm-glib0 libre1 $(get_libvpx_runtime) mobile-broadband-provider-info bluez bluez-obexd net-tools wireless-tools wireless-regdb wpasupplicant rfkill curl openssh-client" \
+                " nftables iptables" \
+                " nfs-common cifs-utils avahi-daemon" \
                 " procps vim-tiny libbinutils openssh-server locales libnss-myhostname xdg-user-dirs ca-certificates iputils-ping linux-sysctl-defaults xfsprogs" \
                 " fdisk e2fsprogs btrfs-progs cryptsetup dosfstools" \
                 " fortune-mod ncurses-bin rsync" \

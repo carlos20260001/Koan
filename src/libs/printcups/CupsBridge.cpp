@@ -16,6 +16,7 @@
 #include <fcntl.h>
 
 #include <File.h>
+#include <OS.h>
 #include <FindDirectory.h>
 #include <Message.h>
 #include <Path.h>
@@ -475,7 +476,16 @@ CupsBridge::QueueInfo(const char* name, printcups_queue_info* info)
 		return B_BAD_VALUE;
 
 	// cupsGetDest() only searches an array the caller already holds.
-	cups_dest_t* dest = cupsGetNamedDest(CUPS_HTTP_DEFAULT, name, NULL);
+	cups_dest_t* dest = NULL;
+	// cupsd can still be coming up; give it a moment before giving up.
+	for (int attempt = 0; attempt < 3 && dest == NULL; attempt++) {
+		dest = cupsGetNamedDest(CUPS_HTTP_DEFAULT, name, NULL);
+		if (dest == NULL
+			&& cupsLastError() == IPP_STATUS_ERROR_SERVICE_UNAVAILABLE)
+			snooze(500000);
+		else if (dest == NULL)
+			break;
+	}
 	if (dest == NULL) {
 		_SetError(cupsLastErrorString());
 		return B_ERROR;

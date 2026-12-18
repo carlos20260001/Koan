@@ -29,6 +29,7 @@ target_include_directories(WebMail PRIVATE
 	${PROJECT_SOURCE_DIR}/headers/os
 	${PROJECT_SOURCE_DIR}/headers/os/account
 	${PROJECT_SOURCE_DIR}/headers/private/preferences
+	${PROJECT_SOURCE_DIR}/headers/private/shared
 )
 
 find_package(PkgConfig)
@@ -55,3 +56,4 @@ set_target_properties(WebMail PROPERTIES
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/ui
 	DESTINATION /system/data/WebMail
 )
+DoCatalogs("x-vnd.vos-webmail" apps/webmail)

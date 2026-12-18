@@ -24,12 +24,13 @@ static const char *kTrackerSig = "application/x-vnd.Be-TRAK";
 
 int usage(int ret)
 {
-	printf("\nSend files to trash, or restore them.\nUsage:\n");
-	printf("trash [--restore|--empty|--list] file ...\n");
-	printf("\t--restore\trestore files (act as untrash)\n");
-	printf("\t--empty\t\tempty the Trash\n");
-	printf("\t--list\t\tlist what's already in the Trash\n");
-	printf("untrash [--all] [file ...]\n");
+	FILE *stream = ret != 0 ? stderr : stdout;
+	fprintf(stream, "\nSend files to trash, or restore them.\nUsage:\n");
+	fprintf(stream, "trash [--restore|--empty|--list] file ...\n");
+	fprintf(stream, "\t--restore\trestore files (act as untrash)\n");
+	fprintf(stream, "\t--empty\t\tempty the Trash\n");
+	fprintf(stream, "\t--list\t\tlist what's already in the Trash\n");
+	fprintf(stream, "untrash [--all] [file ...]\n");
 	//printf("restore [--all] [file ...]\n");
 	return ret;
 }
@@ -130,7 +131,7 @@ status_t foreach_in_trash(status_t (*iterator)(const char *))
 	char trash_dir[B_PATH_NAME_LENGTH];
 	for (;;) {
 		dev = next_dev(&cookie);
-		if (dev < B_OK)
+		if (dev == B_INVALID_DEV)
 			break;
 		//for each in trash_dir
 		err = find_directory(B_TRASH_DIRECTORY, dev, false, trash_dir, B_PATH_NAME_LENGTH);
@@ -196,14 +197,15 @@ int main(int argc, char **argv)
 	}
 	/* restore files... */
 	if (dountrash) {
+		int failed = 0;
 		for (; i < argc; i++) {
 			err = untrash(argv[i]);
 			if (err) {
 				fprintf(stderr, "%s: %s\n", argv[i], strerror(err));
-				return 1;
+				failed = 1;
 			}
 		}
-		return err;
+		return failed ? 1 : 0;
 	}
 	/* or trash them */
 	for (i = 1; i < argc; i++) {

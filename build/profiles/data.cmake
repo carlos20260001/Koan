@@ -9,7 +9,6 @@ set(SYSTEMD_SERVICES
   data/systemd/notification_server.service
   data/systemd/deskbar.service
   data/systemd/tracker.service
-  data/systemd/userbootscript@.service
   data/systemd/vos-login.target
   data/systemd/vos-pdf-printer.service
   data/systemd/vos-fsck-failed.service
@@ -22,15 +21,28 @@ set(SYSTEMD_SERVICES
 install(FILES data/tmpfiles.d/vos.conf
   DESTINATION /usr/lib/tmpfiles.d/ COMPONENT data)
 
+# Game input: uinput for Steam Input's virtual devices, hidraw ACLs
+# for controllers. uaccess, never a shared group.
+install(FILES data/udev/60-vos-gameinput.rules
+  DESTINATION /usr/lib/udev/rules.d/ COMPONENT data)
+install(FILES data/etc/modules-load.d/vos-gameinput.conf
+  DESTINATION /usr/lib/modules-load.d/ COMPONENT data)
+
 install(PROGRAMS data/libexec/vos-firstboot-commit
   DESTINATION /usr/libexec/)
 
+install(PROGRAMS data/libexec/vos-rotate-log
+  DESTINATION /usr/libexec/)
 install(PROGRAMS data/libexec/vos-pdf-printer
   DESTINATION /usr/libexec/)
 
 install(PROGRAMS data/libexec/vos-attrs-sync
   DESTINATION /usr/libexec/)
 install(DIRECTORY DESTINATION /usr/share/vos/attrs)
+install(FILES data/glib-2.0/schemas/90_vos.gschema.override
+  DESTINATION /usr/share/glib-2.0/schemas/ COMPONENT data)
+install(FILES data/etc/firefox-esr/vos.js
+  DESTINATION /etc/firefox-esr/ COMPONENT data)
 install(PROGRAMS data/libexec/vos-desktop-sync
   DESTINATION /usr/libexec/)
 
@@ -60,6 +72,18 @@ install(PROGRAMS data/etc/grub.d/15_vos
 install(FILES data/etc/default/grub
   DESTINATION /usr/share/vos/grub/ COMPONENT data)
 
+# NVIDIA opt-in: the decide tool, the enable helper and the kernel-postinst
+# hook ship (the hook only acts after vos-nvidia-enable installs it into
+# /etc/kernel/postinst.d); the modeset drop and /etc/vos/nvidia.conf never do.
+install(PROGRAMS build/scripts/lib/nvidia-decide.sh
+  DESTINATION /usr/libexec/)
+install(PROGRAMS data/libexec/vos-nvidia-enable
+  DESTINATION /usr/libexec/)
+install(PROGRAMS data/libexec/vos-nvidia-dkms-hook
+  DESTINATION /usr/libexec/)
+install(FILES data/polkit-1/actions/org.vitruvian.nvidia.policy
+  DESTINATION /usr/share/polkit-1/actions/ COMPONENT data)
+
 install(PROGRAMS data/libexec/vos-set-autologin
   DESTINATION /usr/libexec/)
 install(PROGRAMS data/libexec/vos-admin-helper
@@ -68,6 +92,8 @@ install(PROGRAMS data/libexec/vos-user-helper
   DESTINATION /usr/libexec/)
 install(FILES data/share/vos/user-default-groups
   DESTINATION /usr/share/vos/ COMPONENT data)
+install(FILES data/share/xdg-desktop-portal/portals.conf
+  DESTINATION /usr/share/xdg-desktop-portal/ COMPONENT data)
 install(FILES data/polkit-1/actions/org.vitruvian.user.policy
   DESTINATION /usr/share/polkit-1/actions/ COMPONENT data)
 install(PROGRAMS data/libexec/vos-set-power-actions
@@ -76,10 +102,19 @@ install(FILES data/polkit-1/actions/org.vitruvian.power.policy
   DESTINATION /usr/share/polkit-1/actions/ COMPONENT data)
 install(FILES data/polkit-1/actions/org.vitruvian.admin.policy
   DESTINATION /usr/share/polkit-1/actions/ COMPONENT data)
+install(PROGRAMS data/libexec/vos-firewall-helper
+  DESTINATION /usr/libexec/)
+install(PROGRAMS data/libexec/vos-firewall-status-helper
+  DESTINATION /usr/libexec/)
+install(FILES data/polkit-1/actions/org.vitruvian.firewall.policy
+  DESTINATION /usr/share/polkit-1/actions/ COMPONENT data)
+install(FILES data/polkit-1/actions/org.vitruvian.firewall-status.policy
+  DESTINATION /usr/share/polkit-1/actions/ COMPONENT data)
 install(FILES data/polkit-1/actions/org.vitruvian.installer.policy
   DESTINATION /usr/share/polkit-1/actions/ COMPONENT data)
+# Live session only: vos-live-session, purged by the installer.
 install(FILES data/polkit-1/rules.d/49-vitruvian-installer.rules
-  DESTINATION /usr/share/polkit-1/rules.d/ COMPONENT data)
+  DESTINATION /etc/polkit-1/rules.d/ RENAME 49-vos-live.rules COMPONENT live)
 
 install(PROGRAMS data/libexec/vos-drivesetup-helper
   DESTINATION /usr/libexec/)
@@ -123,10 +158,16 @@ install(PROGRAMS data/libexec/vos-set-proxy
 install(FILES data/polkit-1/actions/org.vitruvian.network.proxy.policy
   DESTINATION /usr/share/polkit-1/actions/ COMPONENT data)
 
-# Consulted only when /etc/vos/live exists; Installer strips it on commit.
+# Network shares preflet helper; writes systemd units and credential files.
+install(TARGETS vos-network-shares-helper
+  DESTINATION /usr/libexec/)
+install(FILES data/polkit-1/actions/org.vitruvian.networkshares.policy
+  DESTINATION /usr/share/polkit-1/actions/)
+
+# Live session only: vos-live-session, purged by the installer.
 install(FILES data/sudoers.d/vos-live
   DESTINATION /etc/sudoers.d/
-  PERMISSIONS OWNER_READ GROUP_READ COMPONENT data)
+  PERMISSIONS OWNER_READ GROUP_READ COMPONENT live)
 
 install(FILES data/systemd/sleep.conf.d/50-vos.conf
   DESTINATION /etc/systemd/sleep.conf.d/ COMPONENT data)
@@ -167,11 +208,15 @@ endif()
 # Read-only Linux befs driver; harmless if the kernel lacks the module.
 install(FILES data/etc/modules-load.d/befs.conf DESTINATION /etc/modules-load.d/ COMPONENT data)
 
+# DDC/CI monitor brightness needs /dev/i2c-* for the video group.
+install(FILES data/etc/modules-load.d/i2c-dev.conf DESTINATION /etc/modules-load.d/ COMPONENT data)
+install(FILES data/etc/udev/rules.d/60-vitruvian-i2c.rules DESTINATION /etc/udev/rules.d/ COMPONENT data)
+
 
 # Boot scripts
 ImageIncludeFile("data/system/boot/SetupEnvironment" "/system/boot")
 ImageIncludeFile("data/system/boot/PostInstallScript" "/system/boot")
-ImageIncludeDir("data/system/boot/post_install" "/system/boot/")
+ImageIncludeFile("data/system/boot/RegisterAppTypes" "/system/boot")
 ImageIncludeDir("data/system/boot/first_login" "/system/boot/")
 
 # System settings
@@ -188,6 +233,7 @@ ImageIncludeDir("data/system/data/fonts" "/system/data/")
 ImageIncludeDir("data/system/data/samples" "/system/data/")
 ImageIncludeDir("data/system/data/KeyboardLayouts" "/system/data/")
 ImageIncludeDir("data/system/data/sounds" "/system/data/")
+ImageIncludeDir("data/system/data/welcome" "/system/data/")
 
 # NetPlus starter extensions ship as their own apt package, so the
 # store can update them without an OS upgrade.

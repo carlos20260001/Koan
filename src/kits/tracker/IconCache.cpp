@@ -886,6 +886,8 @@ IconCache::GetNodeIcon(ModelNodeLazyOpener* modelOpener,
 	(*resultingOpenCache)->Lock();
 
 	entry = fNodeCache.FindItem(model->NodeRef());
+	if (entry != NULL)
+		source = kNode;
 	if (entry == NULL || !entry->HaveIconBitmap(NORMAL_ICON_ONLY, size)) {
 		modelOpener->OpenNode();
 
@@ -914,7 +916,8 @@ IconCache::GetNodeIcon(ModelNodeLazyOpener* modelOpener,
 			BBitmap* bitmap = lazyBitmap->Adopt();
 			PRINT_ADD_ITEM(("File %s; Line %d # adding entry for model %s\n",
 				__FILE__, __LINE__, model->Name()));
-			entry = fNodeCache.AddItem(model->NodeRef(), permanent);
+			if (entry == NULL)
+				entry = fNodeCache.AddItem(model->NodeRef(), permanent);
 			ASSERT(entry != NULL);
 			entry->SetIcon(bitmap, kNormalIcon, size);
 			if (mode != kNormalIcon) {
@@ -1733,7 +1736,8 @@ NodeCacheEntry::NodeCacheEntry(bool permanent)
 NodeCacheEntry::NodeCacheEntry(const node_ref* node, bool permanent)
 	:
 	fNext(NULL),
-	fRef(*node),
+	// only a key: a reference would hold the node's volume
+	fRef(node->device(), node->node()),
 	fPermanent(permanent)
 {
 	// Snapshot physical identity: hash table requires stable keys.

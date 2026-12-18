@@ -1,4 +1,4 @@
-1	esperanto	x-vnd.vos-libbe	2491350405
+1	esperanto	x-vnd.vos-libbe	159799712
 All Rights Reserved.	AboutWindow		Ĉiuj rajtoj estas rezervitaj.
 gold master	AboutWindow		ora mastro
 Undo	TextView		Malfari
@@ -6,7 +6,6 @@ OK	PrintJob		Bone
 OK	Dragger		Bone
 gamma	AboutWindow		gamo
 development	AboutWindow		kostrukciado
-Print Server is not responding.	PrintJob		Servilo de presado ne respondas.
 About %app%	AboutMenuItem		Pri %app%
 Warning	Dragger		Averto
 Green:	ColorControl		Verda:
@@ -20,7 +19,7 @@ Can't delete this replicant from its original application. Life goes on.	Dragger
 Error	ZombieReplicantView		Eraro
 Paste	TextView		Alglui
 OK	AboutWindow		Bone
-Default Haiku window decorator.	Default decorator about box		Defaŭlta dekoraciilo por fenestroj de la Hajko
+Default V\\OS window decorator.	Default decorator about box		Defaŭlta dekoraciilo por fenestroj de la Hajko
 Remove replicant	Dragger		Forigi replikilon
 Version	AboutWindow		Versio
 Red:	ColorControl		Ruĝa:

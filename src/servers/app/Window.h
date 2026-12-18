@@ -17,14 +17,17 @@
 
 
 #include "RegionPool.h"
+#include "ServerBitmap.h"
 #include "ServerWindow.h"
 #include "View.h"
 #include "WindowList.h"
 
 #include <AutoDeleter.h>
+#include <Locker.h>
 #include <ObjectList.h>
 #include <Referenceable.h>
 #include <Region.h>
+#include <vector>
 #include <String.h>
 
 
@@ -74,6 +77,8 @@ class Decorator;
 class Desktop;
 class DrawingEngine;
 class EventDispatcher;
+class OverlayPlane;
+class ViewSwapChain;
 class Screen;
 class WindowBehaviour;
 class WorkspacesView;
@@ -117,6 +122,7 @@ public:
 			// you need to have ReadLock()ed the clipping!
 	inline	BRegion&			VisibleRegion() { return fVisibleRegion; }
 			BRegion&			VisibleContentRegion();
+			const BRegion&		ExposeHold() const { return fExposeHold; }
 
 			// TODO: not protected by a lock, but no one should need this anyways
 			// make private? when used inside Window, it has the ReadLock()
@@ -143,11 +149,45 @@ public:
 									BRegion& region);
 			bool				DrawingRegionChanged(View* view) const;
 
+			// VOS_OVERLAY_GL: a fully visible, unscaled GBM bitmap scans out
+			// on a plane. True when the plane shows it and the caller must
+			// not draw it. Call with the desktop window lock held.
+			bool				TryOverlayBitmap(View* view,
+									ServerBitmap* bitmap,
+									const BRect& source,
+									const BRect& screenRect);
+			void				ReleaseOverlay(bool redraw = false);
+			void				ReleaseBitmapOverlay(bool redraw);
+
+			// Swap chains of the window's views that may sit on planes.
+			// Shows the frames the CPU path holds back.
+			void				FlushSwapChains();
+			void				AddSwapChain(ViewSwapChain* chain);
+			void				RemoveSwapChain(ViewSwapChain* chain);
+			// Nothing of the rect is clipped or covered. Desktop window
+			// lock held.
+			bool				IsRectFullyVisible(View* view,
+									const BRect& screenRect);
+
+			// Taken before the drawing engine's exclusive lock, never after:
+			// a flush holds it while waiting for the engine.
+			void				LockSwapChains() { fSwapChainLock.Lock(); }
+			void				UnlockSwapChains() { fSwapChainLock.Unlock(); }
+			// Draws the chains and the bitmap that sit on planes into a
+			// screen read.
+			void				ComposeSwapChains(ServerBitmap* target,
+									const BRect& bounds);
+	static	bool				BitmapOverlayEnabled();
+			// What of the view can be seen. Desktop window lock held.
+			void				VisibleViewRegion(View* view,
+									BRegion& region);
+
 			// generic version, used by the Desktop
 			void				ProcessDirtyRegion(const BRegion& dirtyRegion,
 									const BRegion& exposeRegion);
 			void				ProcessDirtyRegion(const BRegion& exposeRegion)
 									{ ProcessDirtyRegion(exposeRegion, exposeRegion); }
+			void				DrawExposedBorder(BRegion& dirty);
 			void				RedrawDirtyRegion();
 
 			// can be used from inside classes that don't
@@ -335,6 +375,8 @@ public:
 			bool				MoveToStackPosition(int32 index,
 									bool isMoving);
 protected:
+			void				_SetExposeHold();
+			void				_ReleaseExposeHold();
 			void				_ShiftPartOfRegion(BRegion* region,
 									BRegion* regionToShift, int32 xOffset,
 									int32 yOffset);
@@ -365,6 +407,13 @@ protected:
 			BRect				fFrame;
 			const ::Screen*		fScreen;
 
+			OverlayPlane*		fOverlayPlane;
+			BLocker				fSwapChainLock;
+			std::vector<ViewSwapChain*> fSwapChains;
+			BReference<ServerBitmap> fOverlayBitmap;
+			BRect				fOverlayRect;
+			BRect				fOverlayFrame;
+
 			window_anchor		fAnchor[kListCount];
 
 			// the visible region is only recalculated from the
@@ -373,6 +422,7 @@ protected:
 
 			BRegion				fVisibleRegion;
 			BRegion				fVisibleContentRegion;
+			BRegion				fExposeHold;
 
 			// Our part of the "global" dirty region (what needs to be redrawn).
 			// It is calculated from the desktop thread, but we can write to it when we read locked
@@ -443,6 +493,7 @@ protected:
 			// and consistent update session
 			bool				fUpdateRequested : 1;
 			bool				fInUpdate : 1;
+			bool				fResized : 1;
 			bool				fUpdatesEnabled : 1;
 
 			bool				fHidden : 1;

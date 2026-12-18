@@ -69,6 +69,12 @@ public:
 			bool				ZoomToDisplay() const;
 			void				SetDisplaysMessage(const BMessage& message);
 			const BMessage*		DisplaysMessage() const;
+			void				SetVariableRefresh(bool enable);
+			bool				VariableRefresh() const;
+
+			// 0 means the cursor scale follows the default bold font size.
+			void				SetCursorScale(float scale);
+			float				CursorScale() const;
 
 			void				SetWorkspacesLayout(int32 columns,
 									int32 rows, bool save = true);
@@ -124,6 +130,8 @@ private:
 			bool				fShowAllDraggers;
 			bool				fZoomToDisplay;
 			BMessage			fDisplaysMessage;
+			bool				fVariableRefresh;
+			float				fCursorScale;
 			int32				fWorkspacesColumns;
 			int32				fWorkspacesRows;
 			BMessage			fWorkspaceMessages[kMaxWorkspaces];

@@ -6,6 +6,7 @@
 #define _NOTIFICATION_SERVER_H
 
 
+#include <MessageRunner.h>
 #include <Server.h>
 #include <systemd/sd-bus.h>
 
@@ -51,6 +52,9 @@ private:
 			BLocker				fNotificationLock;
 			std::map<uint32, BString> fNotificationMessages;
 			uint32				fNextNotificationID;
+			void				_SyncMonoAudio();
+			BMessageRunner*		fSettingsRunner;
+			bool				fMonoApplied;
 };
 
 

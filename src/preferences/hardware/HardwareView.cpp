@@ -52,12 +52,16 @@ HardwareView::HardwareView()
 	BFont summaryFont = be_plain_font;
 	summaryFont.SetSize(12);
 	fSummaryView->SetFont(&summaryFont);
+	// Long machine strings truncate instead of widening the window.
+	fSummaryView->SetTruncation(B_TRUNCATE_END);
+	fSummaryView->SetExplicitMinSize(BSize(0, B_SIZE_UNSET));
+	fSummaryView->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, B_SIZE_UNSET));
 
 	fPlayView = new DeviceTreeView(Hardware::kTabPlugPlay, this);
 	fPlatformView = new DeviceTreeView(Hardware::kTabPlatform, this);
 
 	fTabView = new BTabView("tabs", B_WIDTH_FROM_WIDEST,
-		B_WILL_DRAW | B_FRAME_EVENTS);
+		B_WILL_DRAW | B_FRAME_EVENTS | B_FULL_UPDATE_ON_RESIZE);
 	BTab* playTab = new BTab();
 	fTabView->AddTab(fPlayView, playTab);
 	playTab->SetLabel(B_TRANSLATE("Plug and Play"));

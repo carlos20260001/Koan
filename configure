@@ -16,6 +16,8 @@
 #                                 VOS_WITH_WLROOTS environment variable
 #                                 (ON/OFF/1/0) if set, else the tree's
 #                                 cached value, else OFF.
+#   --tests, --no-tests         Build the unit tests in src/tests2
+#                                 (default: only for Debug builds)
 
 set -e
 
@@ -37,6 +39,7 @@ case "${VOS_WITH_WLROOTS:-}" in
     *) echo "Error: VOS_WITH_WLROOTS must be ON or OFF (got $VOS_WITH_WLROOTS)." >&2
        exit 1 ;;
 esac
+BUILD_TESTS=""
 
 for arg in "$@"; do
     case "$arg" in
@@ -72,6 +75,12 @@ for arg in "$@"; do
             ;;
         --without-wlroots)
             WITH_WLROOTS=OFF
+            ;;
+        --tests)
+            BUILD_TESTS="ON"
+            ;;
+        --no-tests)
+            BUILD_TESTS="OFF"
             ;;
         --help|-h)
             head -n 22 "$0" | grep "^#" | sed 's/^# \?//'
@@ -287,6 +296,10 @@ fi
 if [ -n "$SANITIZE" ]; then
     CMAKE_OPTS="$CMAKE_OPTS -DVITRUVIAN_SANITIZE=$SANITIZE"
     echo "Note: $SANITIZE sanitizer instrumentation enabled for the whole tree."
+fi
+
+if [ -n "$BUILD_TESTS" ]; then
+    CMAKE_OPTS="$CMAKE_OPTS -DBUILD_TESTS=$BUILD_TESTS"
 fi
 
 if [ $CHROOT_BUILD -eq 1 ]; then

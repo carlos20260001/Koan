@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <AppDefs.h>
@@ -238,7 +239,13 @@ public:
 			void				HandleSeatMessage(uint32 what);
 
 			void				UpdateScreenBounds(BRect frame,
-									int32 orientation, int32 reflection);
+									int32 orientation, int32 reflection,
+									BRect panel = BRect(),
+									int32 panelOrientation
+										= B_PANEL_ORIENTATION_NORMAL,
+									int32 panelReflection
+										= B_PANEL_REFLECTION_NONE,
+									BRect main = BRect());
 
 			// Hardware name, distinct from fDeviceRef.name (the
 			// identity/settings key).
@@ -263,6 +270,8 @@ private:
 			friend class MouseInputDevice;
 
 			char*				_BuildShortName() const;
+			const char*			_HardwareName() const;
+			void				_SetName(const BString& name);
 
 	static	status_t			_ControlThreadEntry(void* arg);
 			void				_ControlThread();
@@ -303,6 +312,25 @@ private:
 										outU = u;
 										outV = v;
 									}
+								}
+
+			// A normalized point of the device as a point on the desktop.
+			BPoint				_AbsolutePoint(float u, float v) const
+								{
+									float outU, outV;
+									if (fFollowsPanel && fPanelRect.IsValid()) {
+										rotate_panel_point(fPanelOrientation,
+											u, v, outU, outV,
+											fPanelReflection);
+										return BPoint(fPanelRect.left
+												+ outU * fPanelRect.Width(),
+											fPanelRect.top
+												+ outV * fPanelRect.Height());
+									}
+
+									_RotatePoint(u, v, outU, outV);
+									return BPoint(outU * (fScreenW - 1),
+										outV * (fScreenH - 1));
 								}
 
 			BPoint				_TouchPoint(
@@ -378,6 +406,13 @@ private:
 			int32				fLastAbsX, fLastAbsY;
 			BPoint				fCursorPosition;
 			int32				fScreenW, fScreenH;
+			// Main screen width: pad scaling ignores the rest of the desktop.
+			int32				fMainScreenW;
+			BRect				fMainRect;
+			bool				fScreenBoundsKnown;
+			// guards the screen size between app_server's notice and the
+			// control thread's own question
+			BLocker				fBoundsLock;
 			// DRM_MODE_PANEL_ORIENTATION_*, see PanelOrientationTransform.h
 			int32				fOrientation;
 			// B_PANEL_REFLECTION_*, see PanelOrientationTransform.h
@@ -386,6 +421,11 @@ private:
 			// panel (INPUT_PROP_DIRECT) or a VM absolute pointer. False for
 			// pen tablets, which keep their own orientation.
 			bool				fFollowsPanel;
+			// The laptop's own panel on a multi-screen desktop, which the
+			// devices that follow the panel map onto; invalid without one.
+			BRect				fPanelRect;
+			int32				fPanelOrientation;
+			int32				fPanelReflection;
 
 			input_device_ref	fDeviceRef;
 			mouse_settings		fSettings;
@@ -478,9 +518,14 @@ MouseDevice::MouseDevice(MouseInputDevice& target, const char* driverPath)
 	fCursorPosition(0, 0),
 	fScreenW(1280),
 	fScreenH(800),
+	fMainScreenW(0),
+	fScreenBoundsKnown(false),
 	fOrientation(B_PANEL_ORIENTATION_NORMAL),
 	fReflection(B_PANEL_REFLECTION_NONE),
 	fFollowsPanel(false),
+	fPanelRect(),
+	fPanelOrientation(B_PANEL_ORIENTATION_NORMAL),
+	fPanelReflection(B_PANEL_REFLECTION_NONE),
 	fDeviceRemapsButtons(false),
 	fSerial(atomic_add(&sNextMouseDeviceSerial, 1)),
 	fDeviceInode(0),
@@ -604,6 +649,11 @@ MouseDevice::_Classify()
 		close(fd);
 		return B_BAD_TYPE;
 	}
+
+	// Events become the messages' "when", which counts as system_time() does;
+	// the kernel stamps them with the calendar clock unless told otherwise.
+	if (libevdev_set_clock_id(evdev, CLOCK_BOOTTIME) != 0)
+		LOG_ERROR("MouseDevice: cannot set the event clock of %s\n", fPath.String());
 
 	struct stat st;
 	if (fstat(fd, &st) == 0)
@@ -822,12 +872,24 @@ MouseDevice::UpdateTouchpadSettings(const BMessage* message)
 
 void
 MouseDevice::UpdateScreenBounds(BRect frame, int32 orientation,
-	int32 reflection)
+	int32 reflection, BRect panel, int32 panelOrientation,
+	int32 panelReflection, BRect main)
 {
+	const BPoint oldCentre(fScreenW / 2.0f, fScreenH / 2.0f);
+	const bool mainFirst = main.IsValid() && !fMainRect.IsValid();
+	BAutolock boundsLocker(fBoundsLock);
+	fMainRect = main;
+	if (main.IsValid())
+		fMainScreenW = (int32)(main.Width() + 1);
+
 	fScreenW = (int32)(frame.Width() + 1);
 	fScreenH = (int32)(frame.Height() + 1);
+	fScreenBoundsKnown = true;
 	fOrientation = orientation;
 	fReflection = reflection;
+	fPanelRect = panel;
+	fPanelOrientation = panelOrientation;
+	fPanelReflection = panelReflection;
 
 	_UpdateTouchpadScale();
 
@@ -835,6 +897,16 @@ MouseDevice::UpdateScreenBounds(BRect frame, int32 orientation,
 	fCursorPosition.y = std::min(fCursorPosition.y, (float)(fScreenH - 1));
 	fLibinputLastPos.x = std::min(fLibinputLastPos.x, (float)(fScreenW - 1));
 	fLibinputLastPos.y = std::min(fLibinputLastPos.y, (float)(fScreenH - 1));
+
+	// Still at the default start: begin on the main screen.
+	if (mainFirst && fTarget.fCursorLock.Lock()) {
+		if (fTarget.fCursorPosition == oldCentre) {
+			fTarget.fCursorPosition.Set(main.left + main.Width() / 2,
+				main.top + main.Height() / 2);
+			fCursorPosition = fLibinputLastPos = fTarget.fCursorPosition;
+		}
+		fTarget.fCursorLock.Unlock();
+	}
 }
 
 
@@ -916,6 +988,25 @@ MouseDevice::_BuildShortName() const
 }
 
 
+const char*
+MouseDevice::_HardwareName() const
+{
+	if (fEvdevHandle != NULL)
+		return libevdev_get_name(fEvdevHandle);
+	if (fUseLibinput && fLibinputDev != NULL)
+		return libinput_device_get_name(fLibinputDev);
+	return NULL;
+}
+
+
+void
+MouseDevice::_SetName(const BString& name)
+{
+	free(fDeviceRef.name);
+	fDeviceRef.name = strdup(name.String());
+}
+
+
 // #pragma mark - control thread
 
 
@@ -934,16 +1025,37 @@ MouseDevice::_ControlThread()
 	CALLED();
 
 	// Initialize screen size and sync cursor position
-	{
+	// The desktop bounds from app_server may have come in already.
+	if (!fScreenBoundsKnown) {
+		// every screen, as BScreen alone answers for the main one
 		BScreen screen;
 		BRect frame = screen.Frame();
-		fScreenW = (int32)(frame.Width() + 1);
-		fScreenH = (int32)(frame.Height() + 1);
+		while (screen.SetToNext() == B_OK)
+			frame = frame | screen.Frame();
+
+		// app_server's notice may have arrived while this waited for the
+		// answer, and must not be overwritten
+		BAutolock boundsLocker(fBoundsLock);
+		if (!fScreenBoundsKnown) {
+			fScreenW = (int32)(frame.Width() + 1);
+			fScreenH = (int32)(frame.Height() + 1);
+		}
+	}
+	{
+		BScreen main(B_MAIN_SCREEN_ID);
+		if (!fMainRect.IsValid() && main.IsValid())
+			fMainScreenW = (int32)(main.Frame().Width() + 1);
 	}
 	_UpdateTouchpadScale();
 	if (fTarget.fCursorLock.Lock()) {
-		if (fTarget.fCursorPosition.x < 0)
-			fTarget.fCursorPosition.Set(fScreenW / 2.0f, fScreenH / 2.0f);
+		if (fTarget.fCursorPosition.x < 0) {
+			if (fMainRect.IsValid()) {
+				fTarget.fCursorPosition.Set(
+					fMainRect.left + fMainRect.Width() / 2,
+					fMainRect.top + fMainRect.Height() / 2);
+			} else
+				fTarget.fCursorPosition.Set(fScreenW / 2.0f, fScreenH / 2.0f);
+		}
 		if (!fTarget.fScreenFrame.IsValid())
 			fTarget.fScreenFrame.Set(0, 0, fScreenW - 1, fScreenH - 1);
 		fCursorPosition = fTarget.fCursorPosition;
@@ -1217,10 +1329,7 @@ MouseDevice::_ControlThread()
 					// logical (landscape) space, then scale.
 					float u = (float)(currentAbsX - fAbsMinX) / spanX;
 					float v = (float)(currentAbsY - fAbsMinY) / spanY;
-					float outU, outV;
-					_RotatePoint(u, v, outU, outV);
-					fCursorPosition.x = outU * (fScreenW - 1);
-					fCursorPosition.y = outV * (fScreenH - 1);
+					fCursorPosition = _AbsolutePoint(u, v);
 				}
 
 				fCursorPosition.x = std::max(0.0f,
@@ -1691,12 +1800,13 @@ MouseDevice::_UpdateTouchpadScale()
 
 	int32 spanX = fAbsMaxX - fAbsMinX;
 	int32 spanY = fAbsMaxY - fAbsMinY;
-	if (spanX <= 0 || spanY <= 0 || fScreenW <= 1 || fScreenH <= 1)
+	int32 scaleW = fMainScreenW > 1 ? fMainScreenW : fScreenW;
+	if (spanX <= 0 || spanY <= 0 || scaleW <= 1 || fScreenH <= 1)
 		return;
 
 	// One scale for both axes, so a diagonal stroke stays diagonal; Y
 	// follows X through the pad's own units per mm when it reports them.
-	fTouchpadScaleX = (float)(fScreenW - 1) / (float)spanX;
+	fTouchpadScaleX = (float)(scaleW - 1) / (float)spanX;
 	fTouchpadScaleY = fTouchpadScaleX;
 	if (fAbsResX > 0 && fAbsResY > 0)
 		fTouchpadScaleY = fTouchpadScaleX * fAbsResX / fAbsResY;
@@ -1797,9 +1907,7 @@ MouseDevice::_TouchPoint(struct libinput_event_touch* tev) const
 {
 	float u = (float)libinput_event_touch_get_x_transformed(tev, 1);
 	float v = (float)libinput_event_touch_get_y_transformed(tev, 1);
-	float outU, outV;
-	_RotatePoint(u, v, outU, outV);
-	return BPoint(outU * (fScreenW - 1), outV * (fScreenH - 1));
+	return _AbsolutePoint(u, v);
 }
 
 
@@ -1958,11 +2066,7 @@ MouseDevice::_LibinputHandleEvent(struct libinput_event* event)
 				pev, 1);
 			double v = libinput_event_pointer_get_absolute_y_transformed(
 				pev, 1);
-			float outU, outV;
-			_RotatePoint((float)u, (float)v, outU, outV);
-
-			fLibinputLastPos.x = outU * (fScreenW - 1);
-			fLibinputLastPos.y = outV * (fScreenH - 1);
+			fLibinputLastPos = _AbsolutePoint((float)u, (float)v);
 			_ConstrainMotion(fLibinputLastPos, 0.0f, 0.0f);
 
 			// Sync shared cursor position
@@ -2525,7 +2629,20 @@ MouseInputDevice::_UpdateScreenBounds(MouseDevice* device, BMessage* message)
 		fCursorLock.Unlock();
 	}
 
-	device->UpdateScreenBounds(frame, orientation, reflection);
+	BRect panel;
+	if (message->FindRect("panel_rect", &panel) != B_OK)
+		panel = BRect();
+	int32 panelOrientation = B_PANEL_ORIENTATION_NORMAL;
+	message->FindInt32("panel_orientation", &panelOrientation);
+	int32 panelReflection = B_PANEL_REFLECTION_NONE;
+	message->FindInt32("panel_reflection", &panelReflection);
+
+	BRect main;
+	if (message->FindRect("main_rect", &main) != B_OK)
+		main = BRect();
+
+	device->UpdateScreenBounds(frame, orientation, reflection, panel,
+		panelOrientation, panelReflection, main);
 	return B_OK;
 }
 
@@ -2733,6 +2850,29 @@ MouseInputDevice::_AddDevice(const char* path)
 	if (classifyStatus != B_OK) {
 		delete device;
 		return classifyStatus;
+	}
+
+	// Settings are saved under the device's name, so take it from the
+	// hardware: the event node's number changes with the port and the order
+	// of discovery.
+	const char* hardware = device->_HardwareName();
+	if (hardware != NULL && hardware[0] != '\0') {
+		BString base(hardware);
+		base.Trim();
+		if (device->IsTouchpad() && !_NameSaysTouchpad(base))
+			base << " Touchpad";
+
+		// two of the same model get a number
+		BString name(base);
+		int32 number = 2;
+		for (int32 i = 0; i < fDevices.CountItems(); i++) {
+			if (name == fDevices.ItemAt(i)->DeviceRef()->name) {
+				name = base;
+				name << ' ' << number++;
+				i = -1;
+			}
+		}
+		device->_SetName(name);
 	}
 
 	if (!fDevices.AddItem(device)) {

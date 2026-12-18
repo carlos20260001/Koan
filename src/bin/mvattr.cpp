@@ -43,29 +43,31 @@ status_t
 moveAttribute(const char* fromFile, const char* fromAttr, const char* toFile,
 	const char* toAttr, uint32 flags)
 {
-	int fromFileFD = open(fromFile, O_RDONLY);
+	int openFlags = O_RDONLY;
+	if ((flags & FLAG_DO_NOT_FOLLOW_LINKS) != 0)
+		openFlags |= O_NOFOLLOW;
+
+	int fromFileFD = open(fromFile, openFlags);
 	if (fromFileFD < 0)
-		return -errno;
+		return errno == ELOOP ? B_NOT_SUPPORTED : -errno;
 
 	FileDescriptorCloser fromFileFDCloser(fromFileFD);
 	FileDescriptorCloser toFileFDCloser;
 
 	int toFileFD = fromFileFD;
 	if (strcmp(fromFile, toFile) != 0) {
-		toFileFD = open(toFile, O_RDONLY);
+		toFileFD = open(toFile, openFlags);
 		if (toFileFD < 0)
-			return -errno;
+			return errno == ELOOP ? B_NOT_SUPPORTED : -errno;
 
 		toFileFDCloser.SetTo(toFileFD);
 	}
 
 	attr_info fromInfo;
 	if (fs_stat_attr(fromFileFD, fromAttr, &fromInfo) != 0) {
-		// TODO: optionally fail
-		if ((flags & FLAG_VERBOSE) != 0)
-			fprintf(stderr, "Warning: file \"%s\" does not have attribute "
-				"\"%s\"\n", fromFile, fromAttr);
-		return B_OK;
+		fprintf(stderr, "Warning: file \"%s\" does not have attribute "
+			"\"%s\"\n", fromFile, fromAttr);
+		return B_ENTRY_NOT_FOUND;
 	}
 
 	attr_info toInfo;
@@ -124,6 +126,7 @@ moveAttributes(const char* fromFile, const char* toFile,
 	const char* attrPattern, uint32 flags)
 {
 	// TODO: implement me (with pattern support)
+	fprintf(stderr, "%s: -x is not implemented\n", kProgramName);
 	return EXIT_FAILURE;
 }
 

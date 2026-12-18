@@ -83,7 +83,7 @@ reset_in_child()
 
 
 static void
-register_fork_handler()
+install_fork_handler()
 {
 	pthread_atfork(NULL, NULL, reset_in_child);
 }
@@ -129,7 +129,7 @@ holder_thread(void*)
 static status_t
 submit_request(shared_liveness_state* state, int kind)
 {
-	pthread_once(&sForkHandlerOnce, register_fork_handler);
+	pthread_once(&sForkHandlerOnce, install_fork_handler);
 	pthread_mutex_lock(&sHolderLock);
 
 	if (!sHolderStarted) {

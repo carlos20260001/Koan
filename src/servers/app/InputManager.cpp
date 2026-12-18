@@ -105,6 +105,23 @@ InputManager::UpdateScreenBounds(BRect bounds, int32 orientation,
 }
 
 void
+InputManager::UpdateScreenLayout(const BRect* frames, int32 count,
+	const BRect& panel, int32 panelOrientation, int32 panelReflection,
+	const BRect& main)
+{
+	BAutolock _(this);
+
+	for (int32 i = fUsedStreams.CountItems(); i-- > 0;)
+		fUsedStreams.ItemAt(i)->UpdateScreenLayout(frames, count, panel,
+			panelOrientation, panelReflection, main);
+
+	for (int32 i = fFreeStreams.CountItems(); i-- > 0;)
+		fFreeStreams.ItemAt(i)->UpdateScreenLayout(frames, count, panel,
+			panelOrientation, panelReflection, main);
+}
+
+
+void
 InputManager::SetPointerConstraint(uint32 flags, const BRect& rect)
 {
 	BAutolock _(this);

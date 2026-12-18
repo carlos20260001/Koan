@@ -142,7 +142,7 @@ public:
 
 	~DrawTransaction()
 	{
-		if (fEngine->fCopyToFront)
+		if (fEngine->CopyToFrontEnabled())
 			fEngine->fGraphicsCard->InvalidateRegion(fDirty);
 		if (fOverlaysHidden)
 			fEngine->fGraphicsCard->ShowFloatingOverlays();
@@ -183,7 +183,7 @@ DrawingEngine::DrawingEngine(HWInterface* interface)
 	:
 	fPainter(new Painter()),
 	fGraphicsCard(NULL),
-	fCopyToFront(true)
+	fReadOverlay(NULL)
 {
 	SetHWInterface(interface);
 }
@@ -281,10 +281,13 @@ DrawingEngine::SetHWInterface(HWInterface* interface)
 }
 
 
+__thread bool sCopyToFrontOff = false;
+
+
 void
 DrawingEngine::SetCopyToFrontEnabled(bool enable)
 {
-	fCopyToFront = enable;
+	sCopyToFrontOff = !enable;
 }
 
 
@@ -684,7 +687,8 @@ DrawingEngine::_CopyRegion(/*const*/ BRegion* region, int32 xOffset,
 		inDegreeZeroNodes.pop();
 
 		BRect touched = CopyRect(n->rect, xOffset, yOffset);
-		fGraphicsCard->Invalidate(touched);
+		if (CopyToFrontEnabled())
+			fGraphicsCard->Invalidate(touched);
 
 		for (int32 k = 0; k < n->next_pointer; k++) {
 			n->pointers[k]->in_degree--;
@@ -1721,7 +1725,7 @@ DrawingEngine::ReadBitmap(ServerBitmap* bitmap, bool drawCursor, BRect bounds)
 	// themselves, so it holds the complete desktop. Read its RAM copy
 	// instead of pulling the high-resolution frame back across the GPU bus.
 	RenderingBuffer* buffer = scale != 1
-		? fGraphicsCard->DrawingBuffer() : fGraphicsCard->FrontBuffer();
+		? fGraphicsCard->DrawingBuffer() : fGraphicsCard->PublishedBuffer();
 	if (buffer == NULL)
 		return B_ERROR;
 
@@ -1899,6 +1903,9 @@ DrawingEngine::ReadBitmap(ServerBitmap* bitmap, bool drawCursor, BRect bounds)
 		buffer->BytesPerRow(), buffer->ColorSpace(),
 		bounds.LeftTop(), BPoint(0, 0),
 		bounds.IntegerWidth() + 1, bounds.IntegerHeight() + 1);
+
+	if (fReadOverlay != NULL)
+		fReadOverlay->Compose(bitmap, bounds);
 
 	if (drawCursor) {
 		ServerCursorReference cursorRef = fGraphicsCard->Cursor();

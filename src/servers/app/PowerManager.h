@@ -27,12 +27,14 @@ private:
 			void				_Run();
 			void				_LoadSettings();
 			void				_SetIdleHint(bool idle);
+			void				_ApplyTemperatureSchedule();
 
 			Desktop*			fDesktop;
 			thread_id			fThread;
 			int32				fQuit;
 			bigtime_t			fDisplayOff;
 			bigtime_t			fSettingsTime;
+			bool				fScheduleActive;
 			bool				fIdleHint;
 			sd_bus*				fBus;
 };

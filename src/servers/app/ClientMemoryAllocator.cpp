@@ -24,6 +24,13 @@
 #include <stdlib.h>
 
 #include <Autolock.h>
+#include <OS.h>
+
+#ifdef HAVE_GBM
+#include <gbm.h>
+#endif
+
+#include <BufferAllocator.h>
 
 #include "ServerApp.h"
 #include "ServerMemoryAllocator.h"
@@ -413,3 +420,146 @@ ClonedAreaMemory::AreaOffset()
 {
 	return fOffset;
 }
+
+
+#ifdef HAVE_GBM
+
+GbmMemory::GbmMemory()
+	:
+	fBo(NULL),
+	fMapData(NULL),
+	fArea(-1),
+	fBase(NULL),
+	fKeepModifier(false)
+{
+}
+
+
+GbmMemory::~GbmMemory()
+{
+	if (fArea >= 0)
+		delete_area(fArea);
+
+	if (fBo != NULL) {
+		if (fMapData != NULL)
+			BPrivate::BufferAllocator::Unmap(fBo, fMapData);
+
+		BPrivate::BufferAllocator::Destroy(fBo);
+	}
+}
+
+
+/*!	Takes ownership of the buffer object, its mapping cookie and the
+	dma-buf backed area. Any NULL input aborts the adoption and the
+	caller keeps ownership of what was not adopted.
+*/
+status_t
+GbmMemory::Adopt(struct gbm_bo* bo, area_id area, uint8* base, void* mapData)
+{
+	if (fBo != NULL || bo == NULL || (area < B_OK) != (base == NULL))
+		return B_BAD_VALUE;
+
+	fBo = bo;
+	fArea = area >= B_OK ? area : -1;
+	fBase = base;
+	fMapData = mapData;
+	return B_OK;
+}
+
+
+area_id
+GbmMemory::Area()
+{
+	return fArea;
+}
+
+
+uint8*
+GbmMemory::Address()
+{
+	return fBase;
+}
+
+
+size_t
+GbmMemory::AreaOffset()
+{
+	return 0;
+}
+
+
+int
+GbmMemory::ExportFd() const
+{
+	return BPrivate::BufferAllocator::Export(fBo);
+}
+
+
+uint32
+GbmMemory::Width() const
+{
+	return fBo != NULL ? gbm_bo_get_width(fBo) : 0;
+}
+
+
+uint32
+GbmMemory::Height() const
+{
+	return fBo != NULL ? gbm_bo_get_height(fBo) : 0;
+}
+
+
+uint32
+GbmMemory::Stride() const
+{
+	return fBo != NULL ? gbm_bo_get_stride(fBo) : 0;
+}
+
+
+uint32
+GbmMemory::Format() const
+{
+	return fBo != NULL ? gbm_bo_get_format(fBo) : 0;
+}
+
+
+uint64
+GbmMemory::Modifier() const
+{
+	if (fBo == NULL)
+		return 0;
+
+	// A buffer made without a list is linear, whatever the driver reports.
+	const uint64 modifier = gbm_bo_get_modifier(fBo);
+	return modifier == 0x00ffffffffffffffULL && !fKeepModifier ? 0 : modifier;
+}
+
+
+bool
+GbmMemory::IsLinear() const
+{
+	return Modifier() == 0;
+}
+
+
+uint32
+GbmMemory::Offset() const
+{
+	return fBo != NULL ? gbm_bo_get_offset(fBo, 0) : 0;
+}
+
+
+uint32
+GbmMemory::Handle() const
+{
+	return fBo != NULL ? gbm_bo_get_handle(fBo).u32 : 0;
+}
+
+
+int
+GbmMemory::DeviceFd() const
+{
+	return fBo != NULL ? gbm_device_get_fd(gbm_bo_get_device(fBo)) : -1;
+}
+
+#endif	// HAVE_GBM

@@ -35,6 +35,7 @@
 #include <DiskDeviceList.h>
 #include <DiskDeviceTypes.h>
 #include <DiskSystem.h>
+#include <Entry.h>
 #include <FindDirectory.h>
 #include <fs_info.h>
 #include <fs_volume.h>
@@ -58,6 +59,7 @@
 #define B_TRANSLATION_CONTEXT "AutoMounter"
 
 
+static const char* kAutoCreatedMarker = "_HaikuAutoCreated";
 static const char* kMountServerSettings = "mount_server";
 static const char* kMountFlagsKeyExtension = " mount flags";
 
@@ -911,9 +913,15 @@ AutoMounter::_UnmountAndEjectVolume(BPartition* partition, BPath& mountPoint,
 			device->Eject();
 	}
 
-	// remove the directory if it's a directory in rootfs
-	if (dev_for_path(mountPoint.Path()) == dev_for_path("/"))
-		rmdir(mountPoint.Path());
+	// only remove mount points that BPartition::Mount() created
+	if (dev_for_path(mountPoint.Path()) == dev_for_path("/")) {
+		BPath markerPath(mountPoint.Path(), kAutoCreatedMarker);
+		if (markerPath.InitCheck() == B_OK
+			&& BEntry(markerPath.Path()).Exists()) {
+			rmdir(markerPath.Path());
+			rmdir(mountPoint.Path());
+		}
+	}
 
 	return B_OK;
 }
@@ -1191,16 +1199,15 @@ AutoMounter::_SuggestMountFlags(const BPartition* partition, uint32* _flags)
 	}
 
 	if (askReadOnly) {
-		// Suggest to the user to mount read-only until Haiku is more mature.
+		// Suggest to the user to mount read-only until support is mature.
 		BString string;
 		string.SetToFormat(B_TRANSLATE("Mounting volume '%s'\n\n"),
 			partition->ContentName().String());
 
-		// TODO: Use distro name instead of "Haiku"...
 		string << B_TRANSLATE("The file system on this volume is not the "
 			"Be file system. It is recommended to mount it in read-only "
 			"mode, to prevent unintentional data loss because of bugs "
-			"in Haiku.");
+			"in V\\OS.");
 
 		BAlert* alert = new BAlert(B_TRANSLATE("Mount warning"),
 			string.String(), B_TRANSLATE("Mount read/write"),

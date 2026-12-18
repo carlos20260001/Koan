@@ -20,18 +20,20 @@ ImageIncludeFile("${CMAKE_SOURCE_DIR}/src/servers/notification/org.freedesktop.N
 set(INPUT_SERVER_ADDONS
 	keyboard
 	mouse
+	gamepad
 )
 ImageInclude("/system/add-ons/input_server/devices" ${INPUT_SERVER_ADDONS})
 
 
 # Every filter runs on every input message, so this list is hot-path.
-# shortcut_catcher still stays out until its feature is wired up.
 set(INPUT_SERVER_FILTERS
+	a11y
 	switch_workspace
 	minimize_all
 	screen_saver
 	xvitruvian
-#	shortcut_catcher
+	shortcut_catcher
+	brightness_hotkey
 )
 ImageInclude("/system/add-ons/input_server/filters" ${INPUT_SERVER_FILTERS})
 
@@ -195,6 +197,18 @@ foreach(_app ${SYSTEM_APPS})
     )
 endforeach()
 
+foreach(_app ${SYSTEM_APPS_UNLISTED})
+    list(APPEND _ARRANGE_CMDS
+        COMMAND cp -a "${_FLAT}/${_app}" "${_FINAL}/system/apps/${_app}"
+    )
+endforeach()
+
+foreach(_app ${SYSTEM_APPS_PREFS})
+    list(APPEND _ARRANGE_CMDS
+        COMMAND cp -a "${_FLAT}/${_app}" "${_FINAL}/system/apps/${_app}"
+    )
+endforeach()
+
 foreach(_app ${DESKBAR_DEMOS_TARGETS})
     list(APPEND _ARRANGE_CMDS
         COMMAND cp -a "${_FLAT}/${_app}" "${_FINAL}/system/apps/${_app}"
@@ -245,14 +259,49 @@ foreach(_translator ${SYSTEM_TRANSLATORS})
     )
 endforeach()
 
+# The welcome page shows the book icon (also on its Desktop link).
+# BEOS:ICON is the 'VICN' type code followed by the HVIF data.
+file(READ "${CMAKE_SOURCE_DIR}/data/artwork/icons/Misc_Book.hvif" _WELCOME_ICON HEX)
+list(APPEND _ARRANGE_CMDS
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${_FINAL}/system/data/welcome"
+    COMMAND ${CMAKE_COMMAND} -E touch "${_FINAL}/system/data/welcome/index.html"
+    COMMAND setfattr -n user.beos.BEOS:ICON -v "0x4e434956${_WELCOME_ICON}"
+        "${_FINAL}/system/data/welcome/index.html"
+)
+
+# The samples sit in a read-only directory, so Tracker can't store
+# the sniffed type; give them one. BEOS:TYPE is 'MIMS' plus the string.
+set(_SAMPLE_TYPES
+    "C major scale (MIDI).mid=audio/midi"
+    "Color bars (VP9).webm=video/webm"
+    "Pink noise (FLAC).flac=audio/x-flac"
+    "Rising chord (Vorbis).ogg=audio/ogg"
+    "Test pattern (H.264).mp4=video/mp4"
+    "Tone C5 (MP3).mp3=audio/mpeg"
+)
+list(APPEND _ARRANGE_CMDS
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${_FINAL}/system/data/samples"
+)
+foreach(_entry ${_SAMPLE_TYPES})
+    string(REGEX REPLACE "=.*" "" _file "${_entry}")
+    string(REGEX REPLACE ".*=" "" _type "${_entry}")
+    string(HEX "${_type}" _type_hex)
+    list(APPEND _ARRANGE_CMDS
+        COMMAND ${CMAKE_COMMAND} -E touch "${_FINAL}/system/data/samples/${_file}"
+        COMMAND setfattr -n user.beos.BEOS:TYPE -v "0x534d494d${_type_hex}00"
+            "${_FINAL}/system/data/samples/${_file}"
+    )
+endforeach()
+
 list(APPEND _ARRANGE_CMDS
     COMMAND tar --xattrs -cf "${_TAR}" -C "${_FINAL}" .
 )
 
 add_custom_target(apps_attrs ALL
     ${_ARRANGE_CMDS}
-    DEPENDS ${SYSTEM_APPS} ${DESKBAR_DEMOS_TARGETS} ${DESKBAR_APPLETS} ${CORE_APPLICATIONS} ${SYSTEM_SERVERS} ${SYSTEM_PREFERENCES_TARGETS} ${TRACKER_ADDONS} ${SYSTEM_TRANSLATORS} web
+    DEPENDS ${SYSTEM_APPS} ${SYSTEM_APPS_UNLISTED} ${SYSTEM_APPS_PREFS} ${DESKBAR_DEMOS_TARGETS} ${DESKBAR_APPLETS} ${CORE_APPLICATIONS} ${SYSTEM_SERVERS} ${SYSTEM_PREFERENCES_TARGETS} ${TRACKER_ADDONS} ${SYSTEM_TRANSLATORS} web
     COMMENT "Packaging app attrs"
+    VERBATIM
 )
 
 install(FILES "${_TAR}" DESTINATION /usr/share/vos COMPONENT data)
@@ -283,9 +332,10 @@ math(EXPR _ntpl_last "${_ntpl} - 1")
 foreach(_i RANGE ${_ntpl_last})
     list(GET _TPL_NAMES      ${_i} _name)
     list(GET _TPL_MIME_TYPES ${_i} _mime)
+    string(HEX "${_mime}" _mime_hex)
     list(APPEND _TPL_CMDS
         COMMAND ${CMAKE_COMMAND} -E copy "${_TPL_SRC}/${_name}" "${_TPL_STAGE}/${_name}"
-        COMMAND setfattr -n user.beos.BEOS:TYPE -v "SMIM${_mime}" "${_TPL_STAGE}/${_name}"
+        COMMAND setfattr -n user.beos.BEOS:TYPE -v "0x534d494d${_mime_hex}00" "${_TPL_STAGE}/${_name}"
     )
 endforeach()
 list(APPEND _TPL_CMDS

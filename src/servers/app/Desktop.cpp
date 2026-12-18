@@ -24,6 +24,7 @@
 
 
 #include "Desktop.h"
+#include "DisplayProfile.h"
 #include "PowerManager.h"
 
 #include <math.h>
@@ -62,9 +63,11 @@
 #include "GlobalFontManager.h"
 #include "HWInterface.h"
 #include "InputManager.h"
+#include "ProfileMessageSupport.h"
 #include "Screen.h"
 #include "ScreenManager.h"
 #include "ScreenRelayout.h"
+#include <DeskbarPrivate.h>
 #include "ServerApp.h"
 #include "ServerConfig.h"
 #include "ServerCursor.h"
@@ -503,6 +506,8 @@ Desktop::Desktop(uid_t userID, const char* targetScreen)
 	fCurrentWorkspace(0),
 	fPreviousWorkspace(0),
 	fWindowDrags(0),
+	fMainScreenID(0),
+	fStoredMainScreenID(0),
 	fAllWindows(kAllWindowList),
 	fSubsetWindows(kSubsetList),
 	fFocusList(kFocusList),
@@ -624,6 +629,18 @@ Desktop::Init()
 	// geometry. The stored rotation is relative to the panel mounting; an
 	// absolute one from an older version is converted once here, while the
 	// scanout still shows the bare mounting.
+	{
+		const BMessage& outputs = *fSettings->WorkspacesMessage(0);
+		if (outputs.FindInt32("main screen", &fStoredMainScreenID) != B_OK)
+			fStoredMainScreenID = 0;
+		BString name;
+		for (int32 i = 0; outputs.FindString("disabled output", i, &name)
+				== B_OK; i++) {
+			fDisabledOutputs.AddItem(new(std::nothrow) BString(name));
+			gScreenManager->SetOutputEnabled(name.String(), false);
+		}
+	}
+
 	ScreenConfigurations& storedScreens
 		= fWorkspaces[0].StoredScreenConfiguration();
 	gScreenManager->Lock();
@@ -678,6 +695,11 @@ Desktop::Init()
 	}
 
 	HWInterface()->SetDPMSMode(B_DPMS_ON);
+	HWInterface()->SetVariableRefresh(fSettings->VariableRefresh());
+	DumpDisplayProfile(HWInterface(), "startup");
+
+	if (fVirtualScreen.ScreenByID(fStoredMainScreenID) != NULL)
+		fMainScreenID = fVirtualScreen.ScreenByID(fStoredMainScreenID)->ID();
 
 	{
 		AutoWriteLocker screenLocker(fScreenLock);
@@ -775,12 +797,15 @@ Desktop::Init()
 	}
 #endif
 
-	fCursorManager.InitializeCursors(fSettings->DefaultBoldFont().Size() / 12.0f,
+	fCursorManager.InitializeCursors(_CursorScale(),
 		HWInterface() != NULL ? HWInterface()->RenderScaleFactor() : 1.0f);
 
+	Screen* mainScreen = fVirtualScreen.ScreenByID(fMainScreenID);
+	const BRect mainFrame = mainScreen != NULL
+		? mainScreen->Frame() : fVirtualScreen.ScreenFrameAt(0);
 	fVirtualScreen.HWInterface()->MoveCursorTo(
-		fVirtualScreen.Frame().Width() / 2,
-		fVirtualScreen.Frame().Height() / 2);
+		mainFrame.left + mainFrame.Width() / 2,
+		mainFrame.top + mainFrame.Height() / 2);
 
 #if TEST_MODE
 	gInputManager->AddStream(new InputServerStream);
@@ -792,8 +817,11 @@ Desktop::Init()
 
 	fEventDispatcher.SetDesktop(this);
 	fEventDispatcher.SetTo(stream);
-	if (fEventDispatcher.InitCheck() != B_OK)
+	if (fEventDispatcher.InitCheck() != B_OK) {
+		syslog(LOG_WARNING, "app_server: no event stream yet, waiting for "
+			"input_server\n");
 		_LaunchInputServer();
+	}
 
 	fEventDispatcher.SetHWInterface(fVirtualScreen.HWInterface());
 
@@ -806,16 +834,15 @@ Desktop::Init()
 
 	// draw the background
 
-	fScreenRegion = fVirtualScreen.Frame();
+	fVirtualScreen.Normalize();
+	fScreenRegion = fVirtualScreen.Region();
 
 	// _ScreenChanged() normally does this, but nothing calls it at cold
 	// boot, only on later mode changes.
 	{
 		AutoReadLocker screenLocker(fScreenLock);
 		BRegion displays = fDisplays.Region();
-		gInputManager->UpdateScreenBounds(fVirtualScreen.Frame(),
-			HWInterface()->PanelScanoutOrientation(),
-			HWInterface()->PanelReflection(), &displays);
+		_UpdateInputBounds(&displays);
 	}
 
 	BRegion stillAvailableOnScreen;
@@ -1167,13 +1194,13 @@ Desktop::RevertScreenModes(uint32 workspaces)
 status_t
 Desktop::SetBrightness(int32 id, float brightness)
 {
-	status_t result = HWInterface()->SetBrightness(brightness);
+	status_t result = _InterfaceFor(id)->SetBrightness(brightness);
 
 	if (result == B_OK) {
 		screen_configuration* current
 			= fWorkspaces[0].CurrentScreenConfiguration().CurrentByID(id);
 		if (current != NULL) {
-			HWInterface()->GetBrightness(&brightness);
+			_InterfaceFor(id)->GetBrightness(&brightness);
 			current->brightness = brightness;
 
 			// Save brightness for next boot
@@ -1197,7 +1224,7 @@ Desktop::SetRotation(int32 id, int32 rotation)
 	// lock so nothing draws with the old clipping in between. The
 	// synchronous ScreenChanged() nests it.
 	AutoWriteLocker windowLocker(fWindowLock);
-	status_t result = HWInterface()->SetPanelOrientation(rotation);
+	status_t result = _InterfaceFor(id)->SetPanelOrientation(rotation);
 	windowLocker.Unlock();
 
 	// While an unconfirmed change is pending, only the live state moves;
@@ -1209,6 +1236,8 @@ Desktop::SetRotation(int32 id, int32 rotation)
 		if (stored.CurrentByID(id) == NULL) {
 			screen_configuration* current
 				= fWorkspaces[0].CurrentScreenConfiguration().CurrentByID(id);
+			if (current == NULL)
+				return result;
 			stored.Set(id, current->has_info ? &current->info : NULL,
 				current->frame, current->mode);
 		}
@@ -1224,7 +1253,7 @@ Desktop::SetRotation(int32 id, int32 rotation)
 int32
 Desktop::Rotation(int32 id) const
 {
-	return HWInterface()->PanelOrientation();
+	return _InterfaceFor(id)->PanelOrientation();
 }
 
 
@@ -1233,7 +1262,7 @@ Desktop::SetReflection(int32 id, int32 reflection)
 {
 	// Not locked: HWInterface notifies listeners synchronously and
 	// Desktop::ScreenChanged() takes the window lock for writing.
-	status_t result = HWInterface()->SetPanelReflection(reflection);
+	status_t result = _InterfaceFor(id)->SetPanelReflection(reflection);
 
 	// Same rule as SetRotation: pending changes touch live state only.
 	if (result == B_OK && !_ScreenChangeStoreDeferred()) {
@@ -1242,6 +1271,8 @@ Desktop::SetReflection(int32 id, int32 reflection)
 		if (stored.CurrentByID(id) == NULL) {
 			screen_configuration* current
 				= fWorkspaces[0].CurrentScreenConfiguration().CurrentByID(id);
+			if (current == NULL)
+				return result;
 			stored.Set(id, current->has_info ? &current->info : NULL,
 				current->frame, current->mode);
 		}
@@ -1256,7 +1287,7 @@ Desktop::SetReflection(int32 id, int32 reflection)
 int32
 Desktop::Reflection(int32 id) const
 {
-	return HWInterface()->PanelReflection();
+	return _InterfaceFor(id)->PanelReflection();
 }
 
 
@@ -1402,6 +1433,30 @@ Desktop::_TakeScreenChangeSnapshot(screen_change_snapshot& snapshot)
 		}
 		snapshot.modeCount = workspace + 1;
 	}
+
+	AutoReadLocker locker(fScreenLock);
+
+	snapshot.mainScreen = fMainScreenID;
+	snapshot.screenCount = 0;
+	for (int32 i = 0; i < fVirtualScreen.CountScreens()
+			&& i < screen_change_snapshot::kMaxScreens; i++) {
+		Screen* screen = fVirtualScreen.ScreenAt(i);
+		const int32 n = snapshot.screenCount++;
+		snapshot.screenIDs[n] = screen->ID();
+		snapshot.originX[n] = screen->Frame().left;
+		snapshot.originY[n] = screen->Frame().top;
+		snapshot.rotations[n] = screen->HWInterface()->PanelOrientation();
+		snapshot.reflections[n] = screen->HWInterface()->PanelReflection();
+		screen->GetMode(snapshot.screenModes[n]);
+	}
+
+	snapshot.disabledCount = 0;
+	for (int32 i = 0; i < fDisabledOutputs.CountItems()
+			&& i < screen_change_snapshot::kMaxScreens; i++) {
+		strlcpy(snapshot.disabled[snapshot.disabledCount++],
+			fDisabledOutputs.ItemAt(i)->String(),
+			sizeof(snapshot.disabled[0]));
+	}
 }
 
 
@@ -1414,6 +1469,25 @@ Desktop::_RestoreScreenChange()
 		snapshot = fScreenChangeSnapshot;
 	}
 
+	// Outputs first: they add and remove the screens the rest is about.
+	{
+		BObjectList<ScreenManager::output_info, true> outputs;
+		gScreenManager->GetOutputs(outputs);
+		for (int32 i = 0; i < outputs.CountItems(); i++) {
+			ScreenManager::output_info* output = outputs.ItemAt(i);
+			if (output->first)
+				continue;
+
+			bool wasDisabled = false;
+			for (int32 j = 0; j < snapshot.disabledCount; j++) {
+				if (output->name == snapshot.disabled[j])
+					wasDisabled = true;
+			}
+			if (wasDisabled == output->enabled)
+				SetOutputEnabled(output->name.String(), !wasDisabled);
+		}
+	}
+
 	for (int32 workspace = 0; workspace < snapshot.modeCount; workspace++) {
 		if (snapshot.hasModes[workspace])
 			SetScreenMode(workspace, 0, snapshot.modes[workspace], true);
@@ -1423,6 +1497,31 @@ Desktop::_RestoreScreenChange()
 		SetRotation(0, snapshot.rotation);
 		SetReflection(0, snapshot.reflection);
 	}
+
+	int32 ids[screen_change_snapshot::kMaxScreens];
+	BPoint origins[screen_change_snapshot::kMaxScreens];
+	int32 placed = 0;
+	for (int32 i = 0; i < snapshot.screenCount; i++) {
+		const int32 id = snapshot.screenIDs[i];
+		if (id != 0 && fVirtualScreen.ScreenByID(id) != NULL) {
+			SetScreenMode(fCurrentWorkspace, id, snapshot.screenModes[i],
+				true);
+			SetRotation(id, snapshot.rotations[i]);
+			SetReflection(id, snapshot.reflections[i]);
+		}
+
+		if (fVirtualScreen.ScreenByID(id) != NULL) {
+			ids[placed] = id;
+			origins[placed++]
+				= BPoint(snapshot.originX[i], snapshot.originY[i]);
+		}
+	}
+	if (placed > 0)
+		SetScreenLayout(ids, origins, placed);
+
+	if (snapshot.screenCount > 0
+			&& snapshot.mainScreen != fMainScreenID)
+		SetMainScreen(snapshot.mainScreen);
 
 	// The display scales, for the displays still there whose scale moved.
 	BMessage request;
@@ -1482,6 +1581,29 @@ Desktop::_StoreScreenChange()
 
 		StoreWorkspaceConfiguration(workspace);
 	}
+
+	// The other screens, their places, the main one and the disabled outputs.
+	for (int32 i = 1; i < fVirtualScreen.CountScreens(); i++) {
+		Screen* other = fVirtualScreen.ScreenAt(i);
+		for (int32 workspace = 0; workspace < workspaces; workspace++) {
+			display_mode mode;
+			if (GetScreenMode(workspace, other->ID(), mode) != B_OK)
+				continue;
+
+			ScreenConfigurations& stored
+				= fWorkspaces[workspace].StoredScreenConfiguration();
+			monitor_info otherInfo;
+			bool hasOtherInfo = other->GetMonitorInfo(otherInfo) == B_OK;
+			stored.Set(other->ID(), hasOtherInfo ? &otherInfo : NULL,
+				other->Frame(), mode);
+			stored.SetRotation(other->ID(),
+				other->HWInterface()->PanelOrientation());
+			stored.SetReflection(other->ID(),
+				other->HWInterface()->PanelReflection());
+		}
+	}
+
+	_StoreScreenLayout();
 
 	// The display scales confirmed with the rest.
 	AutoWriteLocker screenLocker(fScreenLock);
@@ -1563,7 +1685,7 @@ Desktop::_ScreenChangeTimer(uint32 generation)
 status_t
 Desktop::SetTemperature(int32 id, float kelvin)
 {
-	status_t result = HWInterface()->SetTemperature(kelvin);
+	status_t result = _InterfaceFor(id)->SetTemperature(kelvin);
 
 	if (result == B_OK) {
 		ScreenConfigurations& stored
@@ -1571,6 +1693,8 @@ Desktop::SetTemperature(int32 id, float kelvin)
 		if (stored.CurrentByID(id) == NULL) {
 			screen_configuration* current
 				= fWorkspaces[0].CurrentScreenConfiguration().CurrentByID(id);
+			if (current == NULL)
+				return result;
 			stored.Set(id, current->has_info ? &current->info : NULL,
 				current->frame, current->mode);
 		}
@@ -1586,8 +1710,240 @@ float
 Desktop::Temperature(int32 id) const
 {
 	float temp = 6500.0f;
-	HWInterface()->GetTemperature(&temp);
+	_InterfaceFor(id)->GetTemperature(&temp);
 	return temp;
+}
+
+
+::HWInterface*
+Desktop::_InterfaceFor(int32 id) const
+{
+	Screen* screen = fVirtualScreen.ScreenByID(id);
+	if (screen != NULL)
+		return screen->HWInterface();
+
+	return HWInterface();
+}
+
+
+int32
+Desktop::MapScreenID(int32 id) const
+{
+	const int32 main = fMainScreenID;
+	if (id == 0)
+		return main;
+	if (id == main)
+		return 0;
+
+	return id;
+}
+
+
+/*!	The Deskbar follows the main screen, keeping its place on it. The
+	desktop windows span every screen and stay where they are; they are told.
+*/
+void
+Desktop::_MoveDesktopWindows(const BRect& from, const BRect& to)
+{
+	ASSERT_BRW_WRITE_LOCKED(fWindowLock);
+
+	if (from == to)
+		return;
+
+	for (Window* window = fAllWindows.FirstWindow(); window != NULL;
+			window = window->NextWindow(kAllWindowList)) {
+		const char* signature = NULL;
+		if (window->ServerWindow() != NULL
+				&& window->ServerWindow()->App() != NULL)
+			signature = window->ServerWindow()->App()->Signature();
+		if (signature == NULL
+				|| strcasecmp(signature, kDeskbarSignature) != 0)
+			continue;
+
+		Window* topWindow = window->TopLayerStackWindow();
+		if (topWindow != NULL && topWindow != window)
+			continue;
+
+		BRect footprint = window->Frame();
+		if (::Decorator* decorator = window->Decorator())
+			footprint = decorator->GetFootprint().Frame();
+		const BPoint inset = window->Frame().LeftTop() - footprint.LeftTop();
+
+		for (int32 i = 0; i < kMaxWorkspaces; i++) {
+			if (!window->InWorkspace(i))
+				continue;
+
+			window_anchor& anchor = window->Anchor(i);
+			BRect placed = footprint;
+			if (i != fCurrentWorkspace) {
+				if (anchor.position == kInvalidWindowPosition)
+					continue;
+				placed.OffsetTo(anchor.position - inset);
+			}
+
+			const relayout_placement placement = RelayoutCapture(placed, from);
+			const BPoint origin = RelayoutOrigin(placement, placed, to);
+			if (i == fCurrentWorkspace) {
+				window->MoveBy((int32)(origin.x - placed.left),
+					(int32)(origin.y - placed.top));
+			} else
+				anchor.position = origin + inset;
+		}
+	}
+}
+
+
+status_t
+Desktop::SetMainScreen(int32 id)
+{
+	AutoWriteLocker windowLocker(fWindowLock);
+
+	Screen* screen = fVirtualScreen.ScreenByID(id);
+	if (screen == NULL)
+		return B_NAME_NOT_FOUND;
+
+	id = screen->ID();
+	fStoredMainScreenID = id;
+	if (id != fMainScreenID) {
+		Screen* old = fVirtualScreen.ScreenByID(fMainScreenID);
+		const BRect from = old != NULL ? old->Frame() : screen->Frame();
+		fMainScreenID = id;
+		_MoveDesktopWindows(from, screen->Frame());
+		_ScreenChanged(screen);
+		_NotifyAllWindows();
+	}
+
+	_StoreScreenLayout();
+	return B_OK;
+}
+
+
+/*!	Tells every window to look at its screen again, e.g. after the main one
+	changed.
+*/
+void
+Desktop::_NotifyAllWindows()
+{
+	ASSERT_BRW_WRITE_LOCKED(fWindowLock);
+
+	for (Window* window = fAllWindows.FirstWindow(); window != NULL;
+			window = window->NextWindow(kAllWindowList)) {
+		const Screen* screen = window->Screen();
+		if (screen == NULL || window->ServerWindow() == NULL)
+			continue;
+
+		BMessage update(B_SCREEN_CHANGED);
+		update.AddInt64("when", real_time_clock_usecs());
+		update.AddRect("frame", screen->Frame());
+		update.AddInt32("mode", screen->ColorSpace());
+		window->ServerWindow()->ScreenChanged(&update);
+	}
+}
+
+
+status_t
+Desktop::SetScreenLayout(const int32* ids, const BPoint* origins, int32 count)
+{
+	AutoWriteLocker windowLocker(fWindowLock);
+
+	if (count < 1 || count > kMaxLayoutScreens)
+		return B_BAD_VALUE;
+
+	BPoint minimum(origins[0]);
+	for (int32 i = 0; i < count; i++) {
+		if (fVirtualScreen.ScreenByID(ids[i]) == NULL)
+			return B_NAME_NOT_FOUND;
+
+		minimum.x = min_c(minimum.x, origins[i].x);
+		minimum.y = min_c(minimum.y, origins[i].y);
+	}
+
+	{
+		AutoWriteLocker screenLocker(fScreenLock);
+		for (int32 i = 0; i < count; i++) {
+			fVirtualScreen.ScreenByID(ids[i])->HWInterface()->SetOrigin(
+				BPoint(floorf(origins[i].x - minimum.x),
+					floorf(origins[i].y - minimum.y)));
+		}
+	}
+
+	_ScreenChanged(fVirtualScreen.ScreenAt(0));
+	_StoreScreenLayout();
+	return B_OK;
+}
+
+
+status_t
+Desktop::SetOutputEnabled(const char* name, bool enabled)
+{
+	// Not under the window lock: the screen manager takes it back when it
+	// adds or removes the screen.
+	status_t status = gScreenManager->SetOutputEnabled(name, enabled);
+	if (status != B_OK)
+		return status;
+
+	AutoWriteLocker windowLocker(fWindowLock);
+	{
+		AutoWriteLocker screenLocker(fScreenLock);
+		for (int32 i = fDisabledOutputs.CountItems(); i-- > 0;) {
+			if (*fDisabledOutputs.ItemAt(i) == name)
+				delete fDisabledOutputs.RemoveItemAt(i);
+		}
+		if (!enabled)
+			fDisabledOutputs.AddItem(new(std::nothrow) BString(name));
+	}
+
+	_StoreScreenLayout();
+	return B_OK;
+}
+
+
+void
+Desktop::_AddOutputSettings(BMessage& settings)
+{
+	settings.RemoveName("main screen");
+	settings.RemoveName("disabled output");
+
+	settings.AddInt32("main screen", fStoredMainScreenID);
+
+	AutoReadLocker _(fScreenLock);
+	for (int32 i = 0; i < fDisabledOutputs.CountItems(); i++)
+		settings.AddString("disabled output", *fDisabledOutputs.ItemAt(i));
+}
+
+
+/*!	Writes where the screens are, and the output settings, to every
+	workspace. Pending unconfirmed changes are stored when they are
+	confirmed.
+*/
+void
+Desktop::_StoreScreenLayout()
+{
+	if (_ScreenChangeStoreDeferred())
+		return;
+
+	int32 workspaces = fSettings->WorkspacesCount();
+	if (workspaces > kMaxWorkspaces)
+		workspaces = kMaxWorkspaces;
+
+	for (int32 workspace = 0; workspace < workspaces; workspace++) {
+		ScreenConfigurations& stored
+			= fWorkspaces[workspace].StoredScreenConfiguration();
+
+		for (int32 i = 0; i < fVirtualScreen.CountScreens(); i++) {
+			Screen* screen = fVirtualScreen.ScreenAt(i);
+			display_mode mode;
+			if (GetScreenMode(workspace, screen->ID(), mode) != B_OK)
+				continue;
+
+			monitor_info info;
+			bool hasInfo = screen->GetMonitorInfo(info) == B_OK;
+			stored.Set(screen->ID(), hasInfo ? &info : NULL, screen->Frame(),
+				mode);
+		}
+
+		StoreWorkspaceConfiguration(workspace);
+	}
 }
 
 
@@ -1688,22 +2044,50 @@ Desktop::SetWorkspacesLayout(int32 newColumns, int32 newRows)
 }
 
 
+/*!	Returns the frames of the screens of the workspace specified by \a index.
+*/
+int32
+Desktop::WorkspaceScreens(int32 index, BRect* frames, int32 max) const
+{
+	int32 count = 0;
+	if (index == fCurrentWorkspace) {
+		for (int32 i = 0; i < fVirtualScreen.CountScreens() && count < max;
+				i++)
+			frames[count++] = fVirtualScreen.ScreenAt(i)->Frame();
+	} else if (index >= 0 && index < fSettings->WorkspacesCount()) {
+		BMessage screenData;
+		for (int32 i = 0; count < max && fSettings->WorkspacesMessage(index)
+				->FindMessage("screen", i, &screenData) == B_OK; i++) {
+			// Settings of screens that are gone are kept for their return.
+			int32 id;
+			BRect frame;
+			if (screenData.FindInt32("id", &id) == B_OK
+				&& screenData.FindRect("frame", &frame) == B_OK
+				&& fVirtualScreen.ScreenByID(id) != NULL)
+				frames[count++] = frame;
+		}
+	}
+
+	return count;
+}
+
+
 /*!	Returns the virtual screen frame of the workspace specified by \a index.
 */
 BRect
 Desktop::WorkspaceFrame(int32 index) const
 {
-	BRect frame;
 	if (index == fCurrentWorkspace)
-		frame = fVirtualScreen.Frame();
-	else if (index >= 0 && index < fSettings->WorkspacesCount()) {
-		BMessage screenData;
-		if (fSettings->WorkspacesMessage(index)->FindMessage("screen",
-				&screenData) != B_OK
-			|| screenData.FindRect("frame", &frame) != B_OK) {
-			frame = fVirtualScreen.Frame();
-		}
-	}
+		return fVirtualScreen.Frame();
+
+	BRect frames[kMaxLayoutScreens];
+	const int32 count = WorkspaceScreens(index, frames, kMaxLayoutScreens);
+	if (count == 0)
+		return fVirtualScreen.Frame();
+
+	BRect frame = frames[0];
+	for (int32 i = 1; i < count; i++)
+		frame = frame | frames[i];
 
 	return frame;
 }
@@ -1719,6 +2103,8 @@ Desktop::StoreWorkspaceConfiguration(int32 index)
 
 	BMessage settings;
 	fWorkspaces[index].StoreConfiguration(settings);
+	if (index == 0)
+		_AddOutputSettings(settings);
 
 	// and store them
 
@@ -2033,6 +2419,9 @@ Desktop::HideWindow(Window* window, bool fromMinimize)
 	window->SetHidden(true);
 	fFocusList.RemoveWindow(window);
 
+	// A hidden window cannot be a grab target; its events go nowhere.
+	_ReleaseGrabsForTarget(&window->EventTarget());
+
 	if (fMouseEventWindow == window) {
 		// Make its decorator lose the current mouse action
 		BMessage message;
@@ -2174,12 +2563,18 @@ Desktop::MoveWindowBy(Window* window, float x, float y, int32 workspace)
 
 	// NOTE: Having all windows locked should prevent any
 	// problems with locking the drawing engine here.
-	if (GetDrawingEngine()->LockParallelAccess()) {
-		bool copied = GetDrawingEngine()->CopyRegion(&copyRegion, (int32)x,
-			(int32)y);
+	// The moved bits, the new background and the exposed areas are
+	// published as one snapshot; held parts wait for the client.
+	DrawingEngine* engine = GetDrawingEngine();
+	bool batch = engine->BeginPublishBatch();
+	bool copyToFront = engine->CopyToFrontEnabled();
+	if (engine->LockParallelAccess()) {
+		engine->SetCopyToFrontEnabled(false);
+		bool copied = engine->CopyRegion(&copyRegion, (int32)x, (int32)y);
 		if (!copied && fWindowDrags > 0)
 			copied = _CopyWindowApproximately(window, copyRegion, x, y);
-		GetDrawingEngine()->UnlockParallelAccess();
+		engine->SetCopyToFrontEnabled(copyToFront);
+		engine->UnlockParallelAccess();
 		if (!copied)
 			copyRegion.MakeEmpty();
 	} else
@@ -2189,10 +2584,31 @@ Desktop::MoveWindowBy(Window* window, float x, float y, int32 workspace)
 	// could move by blitting
 	copyRegion.OffsetBy((int32)x, (int32)y);
 	newDirtyRegion.Exclude(&copyRegion);
+	copyRegion.Exclude(&window->ExposeHold());
+
+	// borders exposed on other windows are drawn here, inside the batch,
+	// instead of by each window thread in its own publish
+	if (batch) {
+		for (Window* other = CurrentWindows().LastWindow(); other != NULL;
+				other = other->PreviousWindow(fCurrentWorkspace)) {
+			if (other != window && !other->IsHidden())
+				other->DrawExposedBorder(newDirtyRegion);
+		}
+	}
 
 	MarkDirty(newDirtyRegion);
 	_SetBackground(background);
 	_WindowChanged(window);
+
+	if (engine->LockParallelAccess()) {
+		if (copyToFront && copyRegion.CountRects() > 0)
+			engine->CopyToFront(copyRegion);
+		HWInterface::SetPublishKind("move");
+		engine->EndPublishBatch(batch);
+		HWInterface::SetPublishKind(NULL);
+		engine->UnlockParallelAccess();
+	} else if (batch)
+		HWInterface()->FinishPublishBatch();
 
 	// resume direct frame buffer access
 	if (direct) {
@@ -2580,8 +2996,58 @@ Desktop::FontsChanged(Window* window)
 
 	RebuildAndRedrawAfterWindowChange(window, dirty);
 
-	fCursorManager.InitializeCursors(fSettings->DefaultBoldFont().Size() / 12.0f,
+	_ReinitCursors();
+}
+
+
+void
+Desktop::_ReinitCursors()
+{
+	// The active cursor holds the old object; remap it to the rebuilt one.
+	int32 id = -1;
+	int32 managementId = -1;
+	for (int32 i = 0; i <= B_CURSOR_ID_ZOOM_OUT; i++) {
+		ServerCursor* standard = fCursorManager.GetCursor((BCursorID)i);
+		if (standard == NULL)
+			continue;
+		if (standard == fCursor.Get())
+			id = i;
+		if (standard == fManagementCursor.Get())
+			managementId = i;
+	}
+
+	fCursorManager.InitializeCursors(_CursorScale(),
 		HWInterface() != NULL ? HWInterface()->RenderScaleFactor() : 1.0f);
+
+	if (id >= 0) {
+		fCursor.SetTo(fCursorManager.GetCursor((BCursorID)id), false);
+		if (!fManagementCursor.IsSet())
+			HWInterface()->SetCursor(fCursor.Get());
+	}
+	if (managementId >= 0) {
+		fManagementCursor.SetTo(
+			fCursorManager.GetCursor((BCursorID)managementId), false);
+		HWInterface()->SetCursor(fManagementCursor.Get());
+	}
+}
+
+
+float
+Desktop::_CursorScale() const
+{
+	// Accessibility override wins; otherwise follow the default bold font.
+	float scale = fSettings->CursorScale();
+	if (scale > 0.0f)
+		return scale;
+	return fSettings->DefaultBoldFont().Size() / 12.0f;
+}
+
+
+void
+Desktop::RefreshCursors()
+{
+	AutoWriteLocker _(fWindowLock);
+	_ReinitCursors();
 }
 
 
@@ -3653,7 +4119,7 @@ void
 Desktop::_GetLooperName(char* name, size_t length)
 {
 	snprintf(name, length, "d:%d:%s", fUserID,
-		fTargetScreen == NULL ? "baron" : fTargetScreen);
+		fTargetScreen == NULL ? "default" : fTargetScreen);
 }
 
 
@@ -3917,6 +4383,18 @@ Desktop::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			break;
 		}
 
+		case AS_SET_CURSOR_SCALE:
+		{
+			// DesktopLink clients (set_cursor_scale) talk to the desktop.
+			float scale;
+			if (link.Read<float>(&scale) == B_OK) {
+				LockedDesktopSettings settings(this);
+				settings.SetCursorScale(scale);
+			}
+			RefreshCursors();
+			break;
+		}
+
 		case AS_SET_UI_COLOR:
 		{
 			color_which which;
@@ -3979,8 +4457,23 @@ Desktop::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 		}
 
 		default:
-			printf("Desktop %d:%s received unexpected code %" B_PRId32 "\n", 0,
-				"baron", code);
+		{
+			// Once per code; a misrouted sender must not flood the log.
+			static int32 sSeen[16];
+			static int32 sSeenCount = 0;
+			bool known = false;
+			for (int32 i = 0; i < sSeenCount; i++) {
+				if (sSeen[i] == code)
+					known = true;
+			}
+			if (!known && sSeenCount < 16) {
+				sSeen[sSeenCount++] = code;
+				const char* name = string_for_message_code(code);
+				printf("Desktop %d:%s received unexpected code %" B_PRId32
+					" (%s)\n", (int)fUserID,
+					fTargetScreen != NULL ? fTargetScreen : "", code,
+					name != NULL ? name : "unknown");
+			}
 
 			if (link.NeedsReply()) {
 				// the client is now blocking and waiting for a reply!
@@ -3988,6 +4481,7 @@ Desktop::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				fLink.Flush();
 			}
 			break;
+		}
 	}
 }
 
@@ -4544,8 +5038,78 @@ Desktop::_DetermineScreenFor(BRect frame)
 {
 	AutoReadLocker _(fScreenLock);
 
-	// TODO: choose the screen depending on where most of the area is
-	return fVirtualScreen.ScreenAt(0);
+	// The screen most of the frame is on.
+	Screen* best = fVirtualScreen.ScreenAt(0);
+	float bestArea = 0;
+	for (int32 i = 0; i < fVirtualScreen.CountScreens(); i++) {
+		const BRect part = frame & fVirtualScreen.ScreenFrameAt(i);
+		if (!part.IsValid())
+			continue;
+
+		const float area = (part.Width() + 1) * (part.Height() + 1);
+		if (area > bestArea) {
+			bestArea = area;
+			best = fVirtualScreen.ScreenAt(i);
+		}
+	}
+
+	return best;
+}
+
+
+/*!	Absolute devices span the whole desktop. A panel's rotation only maps
+	a device glued to it when that panel is the only screen.
+*/
+void
+Desktop::_UpdateInputBounds(const BRegion* displays)
+{
+	// displays: the monitors of a display layout (NULL: the whole frame).
+	// A layout describes the first screen alone; with several screens
+	// UpdateScreenLayout() below keeps the pointer on them instead.
+	if (fVirtualScreen.CountScreens() > 1) {
+		gInputManager->UpdateScreenBounds(fVirtualScreen.Frame(),
+			B_PANEL_ORIENTATION_NORMAL, B_PANEL_REFLECTION_NONE);
+	} else {
+		gInputManager->UpdateScreenBounds(fVirtualScreen.Frame(),
+			HWInterface()->PanelScanoutOrientation(),
+			HWInterface()->PanelReflection(), displays);
+	}
+
+	// The pointer stays on the screens, which need not fill their frame.
+	BRect frames[kMaxLayoutScreens];
+	int32 count = 0;
+	for (int32 i = 0; i < fVirtualScreen.CountScreens()
+			&& count < kMaxLayoutScreens; i++)
+		frames[count++] = fVirtualScreen.ScreenAt(i)->Frame();
+
+	// A touch device glued to the laptop's own panel reaches that panel
+	// only, not the whole desktop.
+	BRect panel;
+	int32 panelOrientation = B_PANEL_ORIENTATION_NORMAL;
+	int32 panelReflection = B_PANEL_REFLECTION_NONE;
+	for (int32 i = 0; fVirtualScreen.CountScreens() > 1
+			&& i < fVirtualScreen.CountScreens(); i++) {
+		Screen* screen = fVirtualScreen.ScreenAt(i);
+		if (screen->HWInterface()->IsInternalPanel()) {
+			panel = screen->Frame();
+			panelOrientation = screen->HWInterface()->PanelScanoutOrientation();
+			panelReflection = screen->HWInterface()->PanelReflection();
+			break;
+		}
+	}
+
+	Screen* main = fVirtualScreen.ScreenByID(fMainScreenID);
+	gInputManager->UpdateScreenLayout(frames, count, panel, panelOrientation,
+		panelReflection, main != NULL ? main->Frame() : BRect());
+}
+
+
+void
+Desktop::UpdateInputBounds()
+{
+	AutoReadLocker _(fScreenLock);
+	BRegion displays = fDisplays.Region();
+	_UpdateInputBounds(&displays);
 }
 
 
@@ -4734,18 +5298,100 @@ Desktop::_UpdateCursorDensity()
 	if (renderScale == fCursorRenderScale)
 		return;
 	fCursorRenderScale = renderScale;
-	fCursorManager.InitializeCursors(
-		fSettings->DefaultBoldFont().Size() / 12.0f,
-		HWInterface()->RenderScaleFactor());
-	ServerCursor* cursor = fCursorManager.GetCursor(B_CURSOR_ID_SYSTEM_DEFAULT);
-	if (cursor != NULL)
-		HWInterface()->SetCursor(cursor);
+	_ReinitCursors();
+}
+
+
+void
+Desktop::ScreenAdded(Screen* screen)
+{
+	AutoWriteLocker windowLocker(fWindowLock);
+	DumpDisplayProfile(HWInterface(), "screen added");
+
+	AutoWriteLocker screenLocker(fScreenLock);
+	if (fVirtualScreen.ScreenIndex(screen) >= 0
+		|| fVirtualScreen.AddScreen(screen,
+			fWorkspaces[fCurrentWorkspace].StoredScreenConfiguration(),
+			fWorkspaces[fCurrentWorkspace].CurrentScreenConfiguration())
+				!= B_OK)
+		return;
+	screenLocker.Unlock();
+
+	// What the user set for this monitor the last time.
+	{
+		monitor_info info;
+		bool hasInfo = screen->GetMonitorInfo(info) == B_OK;
+		screen_configuration* config = fWorkspaces[0]
+			.StoredScreenConfiguration().BestFit(screen->ID(),
+				hasInfo ? &info : NULL);
+		::HWInterface* interface = screen->HWInterface();
+		if (config != NULL && config->id == screen->ID()) {
+			if (config->brightness > 0)
+				interface->SetBrightness(config->brightness);
+			if (config->temperature > 0 && config->temperature != 6500.0f)
+				interface->SetTemperature(config->temperature);
+			if (config->reflection != interface->PanelReflection())
+				interface->SetPanelReflection(config->reflection);
+			if (config->rotation != interface->PanelOrientation()) {
+				// Changing it resets the mode to the preferred one.
+				const display_mode mode = config->mode;
+				if (interface->SetPanelOrientation(config->rotation) == B_OK)
+					screen->SetMode(mode);
+			}
+		}
+	}
+
+	if (screen->ID() == fStoredMainScreenID && screen->ID() != fMainScreenID) {
+		Screen* old = fVirtualScreen.ScreenByID(fMainScreenID);
+		const BRect from = old != NULL ? old->Frame() : screen->Frame();
+		fMainScreenID = screen->ID();
+		_MoveDesktopWindows(from, screen->Frame());
+	}
+
+	_ScreenChanged(screen);
+}
+
+
+void
+Desktop::ScreenRemoved(Screen* screen)
+{
+	AutoWriteLocker windowLocker(fWindowLock);
+	DumpDisplayProfile(HWInterface(), "screen removed");
+
+	// The first screen is the one everything is drawn through; it stays.
+	const int32 index = fVirtualScreen.ScreenIndex(screen);
+	Screen* main = fVirtualScreen.ScreenAt(0);
+	if (index <= 0 || main == NULL)
+		return;
+
+	// Its windows go to the main screen, placed as they were.
+	_RelayoutWindowsForScreen(screen, fVirtualScreen.ScreenFrameAt(index),
+		fVirtualScreen.ScreenFrameAt(0), true);
+
+	if (screen->ID() == fMainScreenID) {
+		fMainScreenID = 0;
+		_MoveDesktopWindows(screen->Frame(), main->Frame());
+	}
+
+	for (Window* window = fAllWindows.FirstWindow(); window != NULL;
+			window = window->NextWindow(kAllWindowList)) {
+		if (window->Screen() == screen) {
+			window->ReleaseOverlay(true);
+			window->SetScreen(main);
+		}
+	}
+
+	AutoWriteLocker screenLocker(fScreenLock);
+	fVirtualScreen.RemoveScreen(screen);
+	screenLocker.Unlock();
+
+	_ScreenChanged(main);
 }
 
 
 void
 Desktop::_RelayoutWindowsForScreen(Screen* screen, const BRect& oldFrame,
-	const BRect& newFrame)
+	const BRect& newFrame, bool byPlace)
 {
 	ASSERT_BRW_WRITE_LOCKED(fWindowLock);
 
@@ -4754,7 +5400,9 @@ Desktop::_RelayoutWindowsForScreen(Screen* screen, const BRect& oldFrame,
 
 	for (Window* window = fAllWindows.FirstWindow(); window != NULL;
 			window = window->NextWindow(kAllWindowList)) {
-		if (window->Screen() != screen)
+		// byPlace takes the windows that sit in the old frame, in any
+		// workspace, whatever screen they were last clipped to.
+		if (!byPlace && window->Screen() != screen)
 			continue;
 
 		const char* signature = NULL;
@@ -4771,7 +5419,7 @@ Desktop::_RelayoutWindowsForScreen(Screen* screen, const BRect& oldFrame,
 			continue;
 
 		const BRect frame = window->Frame();
-		if (RelayoutFillsScreen(frame, oldFrame))
+		if (!byPlace && RelayoutFillsScreen(frame, oldFrame))
 			continue;
 
 		BRect footprint = frame;
@@ -4792,6 +5440,11 @@ Desktop::_RelayoutWindowsForScreen(Screen* screen, const BRect& oldFrame,
 					continue;
 				placed.OffsetTo(anchor.position - inset);
 			}
+
+			if (byPlace && !oldFrame.Contains(BPoint(
+					(placed.left + placed.right) / 2,
+					(placed.top + placed.bottom) / 2)))
+				continue;
 
 			relayout_placement& placement = anchor.placement;
 			if (!placement.valid || placement.placedAt != placed.LeftTop())
@@ -4815,33 +5468,54 @@ Desktop::_ScreenChanged(Screen* screen)
 {
 	ASSERT_BRW_WRITE_LOCKED(fWindowLock);
 
-	// item->frame is still the old size; Screen::Frame() is already the new.
-	const int32 screenIndex = fVirtualScreen.ScreenIndex(screen);
+	DumpDisplayProfile(HWInterface(), "screen changed");
+
+	// A screen that left or shrank may leave nothing at the top left.
+	fVirtualScreen.Normalize();
+
+	// item->frame is still the old one; Screen::Frame() is already the new.
+	// The other screens may have moved with this one.
+	ScreenList moved;
+	for (int32 i = 0; i < fVirtualScreen.CountScreens(); i++) {
+		Screen* each = fVirtualScreen.ScreenAt(i);
+		const BRect oldFrame = fVirtualScreen.ScreenFrameAt(i);
+		const BRect eachFrame = each->Frame();
+		if (each != screen && oldFrame == eachFrame)
+			continue;
+
+		_RelayoutWindowsForScreen(each, oldFrame, eachFrame);
+		fVirtualScreen.SetScreenFrame(i, eachFrame);
+		moved.AddItem(each);
+	}
+	fVirtualScreen.UpdateFrame();
+
 	const BRect newFrame = screen->Frame();
 
-	if (screenIndex >= 0) {
-		const BRect oldFrame = fVirtualScreen.ScreenFrameAt(screenIndex);
-		_RelayoutWindowsForScreen(screen, oldFrame, newFrame);
-		fVirtualScreen.SetScreenFrame(screenIndex, newFrame);
-	}
-
-	// the entire screen is dirty, because we're actually
-	// operating on an all new buffer in memory
-	BRegion dirty(newFrame);
-
 	// update our cached screen region
-	fScreenRegion.Set(newFrame);
+	fScreenRegion = fVirtualScreen.Region();
 	{
 		AutoWriteLocker screenLocker(fScreenLock);
 		_UpdateDisplays();
 		BRegion displays = fDisplays.Region();
-		gInputManager->UpdateScreenBounds(newFrame,
-			screen->HWInterface()->PanelScanoutOrientation(),
-			screen->HWInterface()->PanelReflection(), &displays);
+		_UpdateInputBounds(&displays);
 	}
+
+	// the entire screen is dirty, because we're actually
+	// operating on an all new buffer in memory; with several screens
+	// that buffer is the one they share
+	BRegion dirty(newFrame);
+	if (fVirtualScreen.CountScreens() > 1)
+		dirty = fScreenRegion;
 
 	// windows that would be left where no monitor is come along
 	_KeepWindowsOnDisplays();
+
+	// planes are bound to the old mode
+	for (Window* window = fAllWindows.FirstWindow(); window != NULL;
+			window = window->NextWindow(kAllWindowList)) {
+		if (moved.HasItem(const_cast<Screen*>(window->Screen())))
+			window->ReleaseOverlay(true);
+	}
 
 	BRegion background;
 	_RebuildClippingForAllWindows(background);
@@ -4854,26 +5528,58 @@ Desktop::_ScreenChanged(Screen* screen)
 	dirty.Exclude(&background);
 	_TriggerWindowRedrawing(dirty, dirty);
 
-	// send B_SCREEN_CHANGED to windows on that screen
 	_PublishDeviceScale();
-	BMessage update(B_SCREEN_CHANGED);
-	update.AddInt64("when", real_time_clock_usecs());
-	update.AddRect("frame", newFrame);
-	update.AddInt32("mode", screen->ColorSpace());
-	update.AddFloat("device scale", fServerReadOnlyMemory->device_scale);
-
-	fVirtualScreen.UpdateFrame();
 
 #ifdef VOS_WITH_WLROOTS
-	// Wayland clients see the screen as the Koan wl_output.
-	if (gWaylandWindowBridge != NULL && screenIndex == 0)
-		gWaylandWindowBridge->ScreenChanged(screen);
+	// Wayland clients see the first screen as the Koan wl_output.
+	if (gWaylandWindowBridge != NULL && moved.HasItem(fVirtualScreen.ScreenAt(0)))
+		gWaylandWindowBridge->ScreenChanged(fVirtualScreen.ScreenAt(0));
 #endif
 
-	for (Window* window = fAllWindows.FirstWindow(); window != NULL;
-			window = window->NextWindow(kAllWindowList)) {
-		if (window->Screen() == screen)
-			window->ServerWindow()->ScreenChanged(&update);
+	// send B_SCREEN_CHANGED to windows on the screens that changed
+	for (int32 i = 0; i < moved.CountItems(); i++) {
+		Screen* each = moved.ItemAt(i);
+
+		BMessage update(B_SCREEN_CHANGED);
+		update.AddInt64("when", real_time_clock_usecs());
+		update.AddRect("frame", each->Frame());
+		update.AddInt32("mode", each->ColorSpace());
+		update.AddFloat("device scale", fServerReadOnlyMemory->device_scale);
+
+		for (Window* window = fAllWindows.FirstWindow(); window != NULL;
+				window = window->NextWindow(kAllWindowList)) {
+			if (window->Screen() == each)
+				window->ServerWindow()->ScreenChanged(&update);
+		}
+	}
+
+	// The desktop windows span every screen, so any of them concerns them.
+	if (moved.CountItems() > 0) {
+		BMessage update(B_SCREEN_CHANGED);
+		update.AddInt64("when", real_time_clock_usecs());
+		update.AddRect("frame", fVirtualScreen.Frame());
+		update.AddInt32("mode", screen->ColorSpace());
+		update.AddFloat("device scale", fServerReadOnlyMemory->device_scale);
+
+		for (Window* window = fAllWindows.FirstWindow(); window != NULL;
+				window = window->NextWindow(kAllWindowList)) {
+			if (window->Feel() == kDesktopWindowFeel
+				&& !moved.HasItem(const_cast<Screen*>(window->Screen())))
+				window->ServerWindow()->ScreenChanged(&update);
+		}
+	}
+
+	// Screen preferences shows every output, so any change concerns it:
+	// a private notice, as B_SCREEN_CHANGED would move the window.
+	if (moved.CountItems() > 0) {
+		BMessage notice('sOch');
+		for (Window* window = fAllWindows.FirstWindow(); window != NULL;
+				window = window->NextWindow(kAllWindowList)) {
+			ServerApp* app = window->ServerWindow()->App();
+			if (app != NULL
+				&& strcmp(app->Signature(), "application/x-vnd.vos-Screen") == 0)
+				window->ServerWindow()->SendMessageToClient(&notice);
+		}
 	}
 }
 
@@ -4993,6 +5699,11 @@ Desktop::_RememberScreenMode(Screen* screen)
 void
 Desktop::_KeepWindowsOnDisplays()
 {
+	// The display layout describes the first screen alone; several screens
+	// keep their windows through _RelayoutWindowsForScreen().
+	if (fVirtualScreen.CountScreens() > 1)
+		return;
+
 	BRegion displays;
 	{
 		AutoReadLocker screenLocker(fScreenLock);
@@ -5185,6 +5896,26 @@ Desktop::DisplayFrameFor(BRect frame, bool forZoom)
 
 	if (forZoom && !fSettings->ZoomToDisplay())
 		return fVirtualScreen.Frame();
+
+	if (fVirtualScreen.CountScreens() > 1) {
+		// Several screens: the one the frame is mostly on, else the main
+		// one. The display layout describes the first screen alone.
+		Screen* best = fVirtualScreen.ScreenByID(fMainScreenID);
+		float bestArea = 0;
+		for (int32 i = 0; frame.IsValid()
+				&& i < fVirtualScreen.CountScreens(); i++) {
+			Screen* each = fVirtualScreen.ScreenAt(i);
+			const BRect part = frame & each->Frame();
+			if (!part.IsValid())
+				continue;
+			const float area = (part.Width() + 1) * (part.Height() + 1);
+			if (area > bestArea) {
+				best = each;
+				bestArea = area;
+			}
+		}
+		return best != NULL ? best->Frame() : fVirtualScreen.Frame();
+	}
 
 	// an invalid frame asks for the main display
 	const DisplayInfo* display = frame.IsValid()

@@ -405,53 +405,6 @@ query_for_app(const char* signature, entry_ref* appRef)
 			break;
 	}
 
-#ifdef __VOS__
-	// Vitruvian fast path: the kernel-side query is currently a depth-5
-	// recursive scan (correct but too slow for interactive app launch).
-	// Hardcoded-paths fallback as the fast common case. Drop once BQuery
-	// is the only path.
-	if (error != B_OK && signature != NULL) {
-		const char* searchPaths[] = {
-			"/system/apps",
-			"/system/preferences",
-			"/system/demos",
-			"/system/servers",
-			"/system",
-			"/system/lib",
-			"/system/bin",
-			NULL
-		};
-
-		for (int i = 0; searchPaths[i] != NULL; i++) {
-			BDirectory dir(searchPaths[i]);
-			if (dir.InitCheck() != B_OK)
-				continue;
-
-			entry_ref ref;
-			BEntry entry;
-			while (dir.GetNextEntry(&entry) == B_OK) {
-				if (entry.GetRef(&ref) != B_OK)
-					continue;
-
-				BFile file(&ref, B_READ_ONLY);
-				BAppFileInfo appFileInfo(&file);
-				if (appFileInfo.InitCheck() != B_OK)
-					continue;
-
-				char fileSig[B_MIME_TYPE_LENGTH];
-				if (appFileInfo.GetSignature(fileSig) != B_OK)
-					continue;
-
-				if (strcasecmp(fileSig, signature) == 0
-					&& can_app_be_used(&ref) == B_OK) {
-					*appRef = ref;
-					return B_OK;
-				}
-			}
-		}
-	}
-#endif
-
 	return error;
 }
 
@@ -790,6 +743,9 @@ BRoster::GetRunningAppInfo(team_id team, app_info* info) const
 	status_t error = (info ? B_OK : B_BAD_VALUE);
 	if (error == B_OK && team < 0)
 		error = B_BAD_TEAM_ID;
+	// the registrar cannot ask itself; its looper would never answer
+	if (error == B_OK && fMessenger.Team() == BPrivate::current_team())
+		error = B_NOT_ALLOWED;
 	// compose the request message
 	BMessage request(B_REG_GET_APP_INFO);
 	if (error == B_OK)
@@ -2077,7 +2033,20 @@ BRoster::_LaunchApp(const char* mimeType, const entry_ref* ref,
 		// B_ARGV_ONLY apps get no refs messages: pass the files as arguments
 		std::vector<BString> fileArgs;
 		std::vector<const char*> launchArgs(args, args + (argc > 0 ? argc : 0));
-		const entry_ref* argvDoc = wasDocument ? docRef : NULL;
+		// A script is its own document, also through a symlink: never pass
+		// it its own path.
+		bool docIsApp = false;
+		if (docRef != NULL) {
+			entry_ref resolvedDoc;
+			entry_ref resolvedApp;
+			BEntry docEntry(docRef, true);
+			BEntry appEntry(&appRef, true);
+			docIsApp = *docRef == appRef
+				|| (docEntry.GetRef(&resolvedDoc) == B_OK
+					&& appEntry.GetRef(&resolvedApp) == B_OK
+					&& resolvedDoc == resolvedApp);
+		}
+		const entry_ref* argvDoc = wasDocument && !docIsApp ? docRef : NULL;
 		if ((appFlags & B_ARGV_ONLY) != 0) {
 			entry_ref fileRef;
 			BPath filePath;
@@ -2091,7 +2060,7 @@ BRoster::_LaunchApp(const char* mimeType, const entry_ref* ref,
 						fileArgs.push_back(filePath.Path());
 				}
 			}
-			if (docRef != NULL && wasDocument && !(appRef == *docRef)
+			if (docRef != NULL && wasDocument && !docIsApp
 					&& filePath.SetTo(docRef) == B_OK) {
 				fileArgs.push_back(filePath.Path());
 			}
@@ -2610,14 +2579,6 @@ BRoster::_TranslateType(const char* mimeType, BMimeType* appMeta,
 			if (type.GetPreferredApp(primarySignature) != B_OK) {
 				// The type is installed, but has no preferred app.
 				primarySignature[0] = '\0';
-#ifdef __VOS__
-				// No BQuery fallback; for application/* types the sig IS
-				// the app, so seed primarySignature and let GetAppHint resolve.
-				if (strncmp(mimeType, "application/", 12) == 0) {
-					strlcpy(primarySignature, mimeType,
-						sizeof(primarySignature));
-				}
-#endif
 			} else if (!strcmp(primarySignature, secondarySignature)) {
 				// Both types have the same preferred app, there is
 				// no point in testing it twice.

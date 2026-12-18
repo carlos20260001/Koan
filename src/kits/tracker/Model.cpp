@@ -144,7 +144,7 @@ Model::Model(const Model& other)
 	if (fStatus == B_OK) {
 		ASSERT(fNode);
 		_ReadStat(fNode);
-		fNode->GetNodeRef(&fNodeRef);
+		_ReadNodeRef();
 	}
 	if (!other.IsNodeOpen())
 		CloseNode();
@@ -152,7 +152,7 @@ Model::Model(const Model& other)
 
 
 Model::Model(const node_ref* dirNode, const node_ref* node, const char* name,
-	bool open, bool writable)
+	bool open, bool writable, int dirFd)
 	:
 	fPreferredAppName(NULL),
 	fWritable(false),
@@ -160,7 +160,7 @@ Model::Model(const node_ref* dirNode, const node_ref* node, const char* name,
 	fHasLocalizedName(false),
 	fLocalizedNameIsCached(false)
 {
-	SetTo(dirNode, node, name, open, writable);
+	SetTo(dirNode, node, name, open, writable, dirFd);
 }
 
 
@@ -292,8 +292,6 @@ Model::SetTo(const BEntry* entry, bool open, bool writable)
 		return fStatus;
 
 	fStatus = OpenNode(writable);
-	if (fStatus == B_OK && fNode != NULL)
-		fNode->GetNodeRef(&fNodeRef);
 	if (!open)
 		CloseNode();
 
@@ -326,8 +324,6 @@ Model::SetTo(const entry_ref* newRef, bool traverse, bool open, bool writable)
 		return fStatus;
 
 	fStatus = OpenNode(writable);
-	if (fStatus == B_OK && fNode != NULL)
-		fNode->GetNodeRef(&fNodeRef);
 	if (!open)
 		CloseNode();
 
@@ -337,7 +333,7 @@ Model::SetTo(const entry_ref* newRef, bool traverse, bool open, bool writable)
 
 status_t
 Model::SetTo(const node_ref* dirNode, const node_ref* nodeRef,
-	const char* name, bool open, bool writable)
+	const char* name, bool open, bool writable, int dirFd)
 {
 	delete fNode;
 	fNode = NULL;
@@ -350,21 +346,24 @@ Model::SetTo(const node_ref* dirNode, const node_ref* nodeRef,
 
 	// Open the parent dir fd directly to fstatat the entry — avoids opening
 	// and vref-creating the child just to get its stat.
-	if (dirNode->is_virtual()) {
-		int dirFd = BPrivate::VRefCache::OpenPath(dirNode->id());
-		if (dirFd < 0) {
-			fStatus = (status_t)dirFd;
+	// A caller listing the dir passes its fd so it is opened once.
+	if (dirFd >= 0 || dirNode->is_virtual()) {
+		int fd = dirFd >= 0 ? dirFd
+			: BPrivate::VRefCache::OpenPath(dirNode->id());
+		if (fd < 0) {
+			fStatus = (status_t)fd;
 			return fStatus;
 		}
 		struct statx stx;
-		if (statx(dirFd, name, AT_SYMLINK_NOFOLLOW | AT_STATX_SYNC_AS_STAT,
+		if (statx(fd, name, AT_SYMLINK_NOFOLLOW | AT_STATX_SYNC_AS_STAT,
 				STATX_BASIC_STATS | STATX_BTIME, &stx) < 0) {
 			fStatus = (status_t)-errno;
 		} else {
 			_SetStat(stx);
 			fStatus = B_OK;
 		}
-		close(dirFd);
+		if (fd != dirFd)
+			close(fd);
 	} else {
 		BEntry tmpNode(&fEntryRef);
 		fStatus = tmpNode.InitCheck();
@@ -375,8 +374,6 @@ Model::SetTo(const node_ref* dirNode, const node_ref* nodeRef,
 		return fStatus;
 
 	fStatus = OpenNode(writable);
-	if (fStatus == B_OK && fNode != NULL)
-		fNode->GetNodeRef(&fNodeRef);
 
 	if (!open)
 		CloseNode();
@@ -587,16 +584,30 @@ Model::OpenNodeCommon(bool writable)
 
 	fStatus = fNode->InitCheck();
 	if (fStatus != B_OK) {
-		fprintf(stderr, "Model::OpenNodeCommon: fNode->InitCheck() failed: %s (%" B_PRId32
-			") name=%s baseType=%d\n",
-			strerror(fStatus), fStatus, Name(), fBaseType);
+		// a refused write open is expected on read-only files
+		if (!(writable && fStatus == B_PERMISSION_DENIED)) {
+			fprintf(stderr, "Model::OpenNodeCommon: fNode->InitCheck() failed: %s (%" B_PRId32
+				") name=%s baseType=%d\n",
+				strerror(fStatus), fStatus, Name(), fBaseType);
+		}
 		delete fNode;
 		fNode = NULL;
 		// original code snoozed an error here and returned B_OK
 		return fStatus;
 	}
 
-	fNode->GetNodeRef(&fNodeRef);
+	if (fBaseType == kVolumeNode && fNodeRef.device() != B_INVALID_DEV) {
+		// the empty mount point directory is not the volume
+		node_ref opened;
+		if (fNode->GetNodeRef(&opened) == B_OK
+			&& opened.device() != fNodeRef.device()) {
+			delete fNode;
+			fNode = NULL;
+			return fStatus = B_ENTRY_NOT_FOUND;
+		}
+	}
+
+	_ReadNodeRef();
 
 	fWritable = writable;
 
@@ -623,6 +634,24 @@ Model::OpenNodeCommon(bool writable)
 		CacheLocalizedName();
 
 	return fStatus;
+}
+
+
+void
+Model::_ReadNodeRef()
+{
+	fNode->GetNodeRef(&fNodeRef);
+	if (fUnpinned)
+		fNodeRef = node_ref(fNodeRef.device(), fNodeRef.node());
+}
+
+
+void
+Model::Unpin()
+{
+	CloseNode();
+	fUnpinned = true;
+	fNodeRef = node_ref(fNodeRef.device(), fNodeRef.node());
 }
 
 
@@ -827,8 +856,10 @@ Model::FinishSettingUpType()
 			break;
 
 		default:
-			if (fMimeType.Length() <= 0)
+			if (fMimeType.Length() <= 0) {
 				fMimeType = B_FILE_MIMETYPE;
+				SniffMimeIfNeeded();
+			}
 			break;
 	}
 }
@@ -1376,8 +1407,15 @@ Model::SniffMimeIfNeeded()
 	if (fMimeType != B_FILE_MIMETYPE)
 		return;
 
+	// sniff in memory when the type can't be stored
 	BVolume volume(fStatBuf.st_dev);
-	if (volume.InitCheck() == B_OK && !volume.KnowsMime()) {
+	bool canStore = volume.InitCheck() == B_OK && volume.KnowsMime();
+	if (canStore) {
+		BPath path;
+		GetPath(&path);
+		canStore = path.InitCheck() == B_OK && access(path.Path(), W_OK) == 0;
+	}
+	if (volume.InitCheck() == B_OK && !canStore) {
 		BMimeType mimeType;
 		if (BMimeType::GuessMimeType(&fEntryRef, &mimeType) == B_OK)
 			fMimeType = mimeType.Type();

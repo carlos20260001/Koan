@@ -1,4 +1,4 @@
-1	hungarian	x-vnd.vos-libbe	310849835
+1	hungarian	x-vnd.vos-libbe	2274266438
 All Rights Reserved.	AboutWindow		Minden jog fenntartva.
 gold master	AboutWindow		arany fokozatú
 Undo	TextView		Visszavonás
@@ -7,7 +7,6 @@ OK	Dragger		Rendben
 gamma	AboutWindow		gamma
 development	AboutWindow		fejlesztés
 {0, plural, one{%s byte/s} other{%s bytes/s}}	StringForRate	units per second	{0, plural, one{%s bájt/mp} other{%s bájt/mp}}
-Print Server is not responding.	PrintJob		A nyomtatókiszolgáló nem válaszol.
 About %app%	AboutMenuItem		%app% névjegye
 Warning	Dragger		Figyelmeztetés
 Green:	ColorControl		Zöld
@@ -25,7 +24,7 @@ Paste	TextView		Beillesztés
 OK	AboutWindow		Rendben
 %s MiB/s	StringForRate	units per second	%s MiB/s
 %s TiB	StringForSize	size unit	%s TiB
-Default Haiku window decorator.	Default decorator about box		Alapértelmezett Haiku ablak-dekoráció
+Default V\\OS window decorator.	Default decorator about box		Alapértelmezett V\\OS ablak-dekoráció
 %s GiB	StringForSize	size unit	%s GiB
 %s B	StringForSize	size unit, narrow space	%s B
 Remove replicant	Dragger		Replikáns eltávolítása

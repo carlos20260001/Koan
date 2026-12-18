@@ -28,6 +28,7 @@
 
 #include "EventDispatcher.h"
 #include "MessageLooper.h"
+#include "ProfileMessageSupport.h"
 
 
 class BString;
@@ -136,6 +137,10 @@ private:
 									BPrivate::LinkReceiver &link);
 			void				_DispatchViewMessage(int32 code,
 									BPrivate::LinkReceiver &link);
+			void				_DispatchSwapChainMessage(int32 code,
+									BPrivate::LinkReceiver& link);
+			void				_PresentSwapChain(
+									BPrivate::LinkReceiver& link);
 			void				_DispatchViewDrawingMessage(int32 code,
 									BPrivate::LinkReceiver &link);
 			bool				_DispatchPictureMessage(int32 code,
@@ -152,6 +157,11 @@ private:
 			void				_UpdateDrawState(View* view);
 			void				_UpdateCurrentDrawingRegion();
 
+			bool				_BeginDrawBatch();
+			void				_EndDrawBatch();
+	static	bool				_IsDrawMessage(int32 code);
+	static	bool				_KeepsDrawBatch(int32 code);
+			bigtime_t			_RefreshPeriod() const;
 			bool				_MessageNeedsAllWindowsLocked(
 									uint32 code) const;
 
@@ -168,6 +178,7 @@ private:
 			team_id				fPresentedTeam;
 
 			port_id				fMessagePort;
+			ReplyStats			fReplyStats;
 			port_id				fClientReplyPort;
 			port_id				fClientLooperPort;
 			BMessenger			fFocusMessenger;

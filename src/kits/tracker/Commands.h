@@ -84,6 +84,7 @@ const uint32 kRebuildAddOnMenus = 'Trba';
 const uint32 kEmptyTrash = 'Tetr';
 const uint32 kAddPrinter = 'Tadp';
 const uint32 kMakeActivePrinter = 'Tmap';
+const uint32 kConnectToServer = 'Tcsv';
 
 const uint32 kRunAutomounterSettings = 'Tram';
 
@@ -112,6 +113,7 @@ const uint32 kMIMETypeItem = 'Tmim';
 const uint32 kAddCurrentDir = 'Tadd';
 const uint32 kEditFavorites = 'Tedf';
 const uint32 kSwitchDirectory = 'Tswd';
+const uint32 kReleaseVolume = 'Trlv';
 const uint32 kQuitTracker = 'Tqit';
 
 const uint32 kSwitchToDesktop = 'TswD';

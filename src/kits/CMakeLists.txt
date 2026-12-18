@@ -4,11 +4,12 @@ AddOn(
 	be
 	SHARED
 
-	LIBS root icon ${ICU_LIBRARIES} agg ${ZLIB_LIBRARIES} ${OPENSSL_LIBRARIES} pthread localestub shared systemd
+	LIBS root icon ${ICU_LIBRARIES} agg ${ZLIB_LIBRARIES} ${PNG_LIBRARIES} ${OPENSSL_LIBRARIES} pthread localestub shared systemd
 
 	RDEF
 	CountryFlags.rdef
 	LanguageFlags.rdef
+	AlertIcons.rdef
 )
 
 UsePrivateHeaders(be app interface kernel print shared locale libroot shared system)

@@ -24,6 +24,7 @@
 #include <Application.h>
 #include <Autolock.h>
 #include <Bitmap.h>
+#include <InterfaceDefs.h>
 #include <Locker.h>
 #include <ObjectList.h>
 #include <String.h>
@@ -103,6 +104,16 @@ BPrivateScreen::Get(BWindow* window)
 		status_t status;
 		if (link.FlushWithReply(status) == B_OK && status == B_OK)
 			link.Read<int32>(&id);
+		else {
+			// Not on the desktop yet: the screen the pointer is on.
+			BPoint where;
+			uint32 buttons;
+			if (get_mouse(&where, &buttons) == B_OK) {
+				const int32 found = ScreenAt(where);
+				if (found >= 0)
+					id = found;
+			}
+		}
 	}
 
 	return _Get(id, false);
@@ -150,6 +161,7 @@ BPrivateScreen::_Get(int32 id, bool check)
 		return NULL;
 
 	screens->list.AddItem(screen);
+	screen->_Acquire();
 	return screen;
 }
 
@@ -190,6 +202,131 @@ BPrivateScreen::GetNext(BPrivateScreen* screen)
 
 	Put(screen);
 	return nextScreen;
+}
+
+
+int32
+BPrivateScreen::ScreenAt(BPoint where)
+{
+	int32 id = B_MAIN_SCREEN_ID.id;
+	while (true) {
+		BPrivateScreen* screen = _Get(id, true);
+		if (screen == NULL)
+			return -1;
+
+		const bool found = screen->Frame().Contains(where);
+		int32 next;
+		const bool more = !found && screen->GetNextID(next) == B_OK;
+		Put(screen);
+
+		if (found)
+			return id;
+		if (!more)
+			return -1;
+
+		id = next;
+	}
+}
+
+
+status_t
+BPrivateScreen::GetOutputs(BMessage* outputs)
+{
+	if (outputs == NULL)
+		return B_BAD_VALUE;
+
+	BPrivate::AppServerLink link;
+	link.StartMessage(AS_GET_OUTPUTS);
+
+	status_t status;
+	if (link.FlushWithReply(status) != B_OK)
+		return B_ERROR;
+	if (status != B_OK)
+		return status;
+
+	int32 count = 0;
+	link.Read<int32>(&count);
+	for (int32 i = 0; i < count; i++) {
+		BString name;
+		bool enabled = false;
+		bool first = false;
+		bool main = false;
+		int32 screen = -1;
+		BRect frame;
+		if (link.ReadString(name) != B_OK
+			|| link.Read<bool>(&enabled) != B_OK
+			|| link.Read<bool>(&first) != B_OK
+			|| link.Read<int32>(&screen) != B_OK
+			|| link.Read<BRect>(&frame) != B_OK
+			|| link.Read<bool>(&main) != B_OK)
+			return B_ERROR;
+
+		outputs->AddString("name", name);
+		outputs->AddBool("enabled", enabled);
+		outputs->AddBool("first", first);
+		outputs->AddInt32("screen", screen);
+		outputs->AddRect("frame", frame);
+		outputs->AddBool("main", main);
+	}
+
+	return B_OK;
+}
+
+
+status_t
+BPrivateScreen::SetOutputEnabled(const char* name, bool enabled)
+{
+	if (name == NULL)
+		return B_BAD_VALUE;
+
+	BPrivate::AppServerLink link;
+	link.StartMessage(AS_SET_OUTPUT_ENABLED);
+	link.AttachString(name);
+	link.Attach<bool>(enabled);
+
+	status_t status;
+	if (link.FlushWithReply(status) != B_OK)
+		return B_ERROR;
+
+	return status;
+}
+
+
+status_t
+BPrivateScreen::SetLayout(const int32* ids, const BPoint* origins,
+	int32 count)
+{
+	if (ids == NULL || origins == NULL || count < 1)
+		return B_BAD_VALUE;
+
+	BPrivate::AppServerLink link;
+	link.StartMessage(AS_SET_SCREEN_LAYOUT);
+	link.Attach<int32>(count);
+	for (int32 i = 0; i < count; i++) {
+		link.Attach<int32>(ids[i]);
+		link.Attach<BPoint>(origins[i]);
+	}
+
+	status_t status;
+	if (link.FlushWithReply(status) != B_OK)
+		return B_ERROR;
+
+	return status;
+}
+
+
+status_t
+BPrivateScreen::SetMainScreen(int32 id)
+{
+	BPrivate::AppServerLink link;
+	link.StartMessage(AS_SET_MAIN_SCREEN);
+	link.Attach<int32>(id);
+
+	status_t status;
+	if (link.FlushWithReply(status) != B_OK)
+		return B_ERROR;
+
+	return status;
 }
 
 

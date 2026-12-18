@@ -37,12 +37,18 @@ enum {
 	MSG_ZOOM_OUT		= 'zmou',
 	MSG_ZOOM_RESET		= 'zmrz',
 	MSG_DOWNLOADS		= 'dlst',
+	MSG_DOWNLOAD_OPEN	= 'dlop',
 	MSG_SUGGEST_ACCEPTED = 'sgac',
-	MSG_SET_ENGINE		= 'engs',
+	// Suggestion popup's "Search with" row; "engine" int32 index
+	// into the UrlInput engine list.
+	MSG_SUGGEST_SEARCH_WITH = 'sgsw',
 	MSG_INSTALL_APP		= 'inpa',
 	MSG_INSTALL_CONFIRM = 'incf',
 	MSG_ICON_FETCHED	= 'icfl',
 	MSG_ICON_FETCH_JS	= 'icjs',
+	// Image documents: EvaluateJavaScript reply, "widthxheight"
+	// string in the result field.
+	MSG_IMAGE_FIT_JS	= 'imgf',
 	// Extensions window and per-site toggles.
 	MSG_SHOW_EXTENSIONS = 'xtrw',
 	// The registry changed; re-apply to the view and refresh the
@@ -56,7 +62,23 @@ enum {
 	// site state for the window's current host.
 	MSG_SITE_EXT_TOGGLE = 'xtst',
 	// Reader mode: run the reader extension's toggle on the page.
-	MSG_READER_TOGGLE	= 'rdrm'
+	MSG_READER_TOGGLE	= 'rdrm',
+	// Escape twice: drop focus to the page.
+	MSG_FOCUS_PAGE		= 'fpgs',
+	// Ctrl+K: focus the bar in search mode.
+	MSG_URL_SEARCH_MODE	= 'ubsm',
+	// Bar context menu: paste the clipboard and go.
+	MSG_PASTE_AND_GO	= 'pngs',
+	// Identity button; "anchor" BPoint in screen coords.
+	MSG_SHOW_SITE_INFO	= 'sinf',
+	// Identity menu: drop this site's stored data.
+	MSG_SITE_CLEAR_DATA	= 'scld',
+	// Identity menu; "permission" string.
+	MSG_SITE_REVOKE_PERM = 'srpm',
+	// Suggestion row; "url" string.
+	MSG_HISTORY_REMOVE	= 'hsrm',
+	// Suggestion row; "url" string.
+	MSG_SWITCH_TO_WINDOW = 'swwn'
 };
 
 

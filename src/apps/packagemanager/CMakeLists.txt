@@ -5,6 +5,7 @@ Application(PackageManager
 	ChangeSummaryWindow.cpp
 	FilterView.cpp
 	MainWindow.cpp
+	PackageErrors.cpp
 	PackageInfo.cpp
 	PackageInfoView.cpp
 	PackageListView.cpp
@@ -18,4 +19,4 @@ Application(PackageManager
 	RDEF PackageManager.rdef
 )
 UsePrivateHeaders(PackageManager app interface shared storage tracker)
-DoCatalogs("application/x-vnd.vos-PackageManager" apps/packagemanager)
+DoCatalogs("x-vnd.vos-PackageManager" apps/packagemanager)

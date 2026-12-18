@@ -8,6 +8,7 @@
 
 #include <Application.h>
 #include <String.h>
+#include <StringList.h>
 
 #include "MainWindow.h"
 
@@ -31,11 +32,17 @@ public:
 
 			void				OpenWindow(const char* url,
 									bool privateWindow,
-									const PwaLaunchInfo* pwa = NULL);
+									const PwaLaunchInfo* pwa = NULL,
+									const BPoint* where = NULL);
 
 			// Called by MainWindow when it closes; the app quits
 			// when the last window is gone.
 			void				WindowClosed(MainWindow* window);
+
+			// Open browser windows in window order.
+			int32_t				CountBrowserWindows() const;
+			const char*			BrowserWindowURLAt(int32_t index) const;
+			const char*			BrowserWindowTitleAt(int32_t index) const;
 
 			void				BroadcastSettingsChanged();
 			void				BroadcastBookmarksChanged();
@@ -60,7 +67,7 @@ private:
 	BWebBookmarks*				fBookmarks;
 	BWebExtensions*				fExtensions;
 			int32				fWindowCount;
-			BString				fStartupURL;
+			BStringList			fStartupURLs;
 			PwaLaunchInfo		fPwa;
 			bool				fReady = false;
 };

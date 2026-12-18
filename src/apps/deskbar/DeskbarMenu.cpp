@@ -48,6 +48,7 @@ All rights reserved.
 #include <Locale.h>
 #include <Menu.h>
 #include <MenuItem.h>
+#include <MimeType.h>
 #include <Roster.h>
 #include <RosterPrivate.h>
 #include <stdio.h>
@@ -418,6 +419,9 @@ TDeskbarMenu::ResetTargets()
 		if (item == NULL)
 			break;
 
+		// a hung Tracker must not freeze the menu
+		item->SetTimeout(kTrackerSendTimeout);
+
 		if (item->Message()) {
 			switch (item->Message()->what) {
 				case kFindButton:
@@ -632,6 +636,15 @@ TRecentsMenu::AddRecents(int32 count)
 					|| appInfo.GetSignature(signature) != B_OK)
 					continue;
 
+				// Foreign programs: the launcher's title, not the file name.
+				BString name(model.Name());
+				char title[B_MIME_TYPE_LENGTH];
+				if (strncasecmp(signature, "application/x-vnd.vos-x-", 24) == 0
+					&& BMimeType(signature).GetShortDescription(title) == B_OK
+					&& title[0] != '\0') {
+					name = title;
+				}
+
 				ModelMenuItem* item = NULL;
 				BMessage doc;
 				be_roster->GetRecentDocuments(&doc, 1, NULL, signature);
@@ -641,14 +654,14 @@ TRecentsMenu::AddRecents(int32 count)
 				if (doc.CountNames(B_REF_TYPE) > 0) {
 					// create recents menu that will contain the recent docs of
 					// this app
-					TRecentsMenu* docs = new TRecentsMenu(model.Name(),
+					TRecentsMenu* docs = new TRecentsMenu(name.String(),
 						fBarView, kRecentAppDocuments, signature, &ref);
 					docs->SetTypesList(TypesList());
 					docs->SetTarget(Target());
 
 					item = new ModelMenuItem(&model, docs);
 				} else
-					item = new ModelMenuItem(&model, model.Name(), NULL);
+					item = new ModelMenuItem(&model, name.String(), NULL);
 
 				if (item) {
 					// add refs-message so that the recent app can be launched

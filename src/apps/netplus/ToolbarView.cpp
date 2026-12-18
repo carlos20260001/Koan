@@ -9,6 +9,7 @@
 #include "ToolbarView.h"
 #include "UrlBarView.h"
 
+#include <Catalog.h>
 #include <Bitmap.h>
 #include <Button.h>
 #include <ControlLook.h>
@@ -18,6 +19,10 @@
 #include <Message.h>
 #include <String.h>
 #include <ToolBar.h>
+
+
+#undef B_TRANSLATION_CONTEXT
+#define B_TRANSLATION_CONTEXT "ToolbarView"
 
 
 static BBitmap*
@@ -37,7 +42,8 @@ _LoadIcon(const uint8* hvif, size_t size)
 }
 
 
-ToolbarView::ToolbarView(BRect frame, HistoryStore* history)
+ToolbarView::ToolbarView(BRect frame, HistoryStore* history,
+	BWebBookmarks* bookmarks)
 	:
 	BView(frame, "toolbar", B_FOLLOW_LEFT_RIGHT | B_FOLLOW_TOP,
 		B_WILL_DRAW | B_FRAME_EVENTS),
@@ -65,6 +71,7 @@ ToolbarView::ToolbarView(BRect frame, HistoryStore* history)
 
 	fURLBar = new UrlBarView(BRect(0, 0, 0, 0));
 	fURLBar->SetHistorySource(history);
+	fURLBar->SetBookmarkSource(bookmarks);
 
 	BLayoutBuilder::Group<>(this, B_HORIZONTAL, 0)
 		.SetInsets(0)
@@ -92,15 +99,15 @@ ToolbarView::AttachedToWindow()
 		return;
 
 	fToolBar->AddAction(MSG_NAV_BACK, Window(), kNetPlusBackIcon,
-		kNetPlusBackIconSize, "Back");
+		kNetPlusBackIconSize, B_TRANSLATE("Back"));
 	fToolBar->AddAction(MSG_NAV_FORWARD, Window(), kNetPlusForwardIcon,
-		kNetPlusForwardIconSize, "Forward");
+		kNetPlusForwardIconSize, B_TRANSLATE("Forward"));
 	fToolBar->AddAction(new BMessage(MSG_NAV_RELOAD), Window(), fReloadIcon,
-		"Reload");
+		B_TRANSLATE("Reload"));
 	fToolBar->AddAction(MSG_NAV_HOME, Window(), kNetPlusHomeIcon,
-		kNetPlusHomeIconSize, "Home");
+		kNetPlusHomeIconSize, B_TRANSLATE("Home"));
 	fToolBar->AddAction(MSG_READER_TOGGLE, Window(), kNetPlusReaderIcon,
-		kNetPlusReaderIconSize, "Reader mode");
+		kNetPlusReaderIconSize, B_TRANSLATE("Reader mode"));
 
 	// BToolBar hosts buttons, not arbitrary controls: the address
 	// field is embedded with AddView, so it shares the strip and the
@@ -108,10 +115,10 @@ ToolbarView::AttachedToWindow()
 	// itself (only actions do).
 	fToolBar->AddView(fURLBar);
 
-	fToolBar->AddAction(MSG_DOWNLOADS, Window(), fDownloadIcon,
-		"Downloads");
+	fToolBar->AddAction(MSG_DOWNLOADS, this, fDownloadIcon,
+		B_TRANSLATE("Downloads"));
 	fToolBar->AddAction(MSG_APP_MENU, this, kNetPlusMenuIcon,
-		kNetPlusMenuIconSize, "Main menu");
+		kNetPlusMenuIconSize, B_TRANSLATE("Main menu"));
 
 	fToolBar->SetActionEnabled(MSG_NAV_BACK, false);
 	fToolBar->SetActionEnabled(MSG_NAV_FORWARD, false);
@@ -123,6 +130,7 @@ ToolbarView::MessageReceived(BMessage* message)
 {
 	switch (message->what) {
 		case MSG_APP_MENU:
+		case MSG_DOWNLOADS:
 		{
 			// Anchor under the pressed button, like BToolBar's own
 			// overflow popup does.
@@ -132,8 +140,15 @@ ToolbarView::MessageReceived(BMessage* message)
 			BPoint point = button->Bounds().LeftBottom() + BPoint(0, 1);
 			button->ConvertToScreen(&point);
 
+			// The panel needs the button's rect too: a press on it
+			// must toggle the open panel, not close it out from
+			// under the toggle message that follows on mouse-up.
+			BRect toggle = button->Bounds();
+			button->ConvertToScreen(&toggle);
+
 			BMessage show(message->what);
 			show.AddPoint("anchor", point);
+			show.AddRect("toggle", toggle);
 			Window()->PostMessage(&show);
 			break;
 		}
@@ -150,18 +165,40 @@ ToolbarView::SetURL(const char* url)
 {
 	if (fURLBar != NULL)
 		fURLBar->SetText(url);
+}
 
-	// The scheme is all the security state the bridge exposes today;
-	// certificate details need TLS plumbing first.
-	uint8 security = 0;
-	if (url != NULL) {
-		if (BString(url).StartsWith("https:"))
-			security = 2;
-		else if (BString(url).StartsWith("http:"))
-			security = 1;
-	}
+
+void
+ToolbarView::SetSecurityState(uint8 state)
+{
 	if (fURLBar != NULL)
-		fURLBar->SetSecurityState(security);
+		fURLBar->SetSecurityState(state);
+}
+
+
+void
+ToolbarView::SetBookmarked(bool bookmarked)
+{
+	if (fURLBar != NULL)
+		fURLBar->SetBookmarked(bookmarked);
+}
+
+
+void
+ToolbarView::SetPageIcon(BBitmap* icon)
+{
+	if (fURLBar != NULL)
+		fURLBar->SetPageIcon(icon);
+	else
+		delete icon;
+}
+
+
+void
+ToolbarView::SetPermissionLabels(const std::vector<std::string>& labels)
+{
+	if (fURLBar != NULL)
+		fURLBar->SetPermissionLabels(labels);
 }
 
 
@@ -183,10 +220,10 @@ ToolbarView::SetLoading(bool loading)
 
 	if (loading) {
 		button->SetIcon(fStopIcon);
-		button->SetToolTip("Stop");
+		button->SetToolTip(B_TRANSLATE("Stop"));
 	} else {
 		button->SetIcon(fReloadIcon);
-		button->SetToolTip("Reload");
+		button->SetToolTip(B_TRANSLATE("Reload"));
 	}
 }
 
@@ -214,21 +251,52 @@ ToolbarView::SetDownloadsActive(int32 count)
 
 	if (count > 0) {
 		button->SetIcon(fDownloadActiveIcon);
-		BString tip("Downloads (");
-		tip << count << " in progress)";
+		BString tip(B_TRANSLATE("Downloads (%count% in progress)"));
+		BString number;
+		number << count;
+		tip.ReplaceFirst("%count%", number.String());
 		button->SetToolTip(tip.String());
 	} else {
 		button->SetIcon(fDownloadIcon);
-		button->SetToolTip("Downloads");
+		button->SetToolTip(B_TRANSLATE("Downloads"));
 	}
 }
 
 
 void
-ToolbarView::SetSearchEngine(int32 engine)
+ToolbarView::SetSearchTemplate(const char* urlTemplate)
 {
 	if (fURLBar != NULL)
-		fURLBar->SetSearchEngine(engine);
+		fURLBar->SetSearchTemplate(urlTemplate);
+}
+
+
+void
+ToolbarView::SetLoadProgress(double progress)
+{
+	if (fURLBar != NULL)
+		fURLBar->SetLoadProgress(progress);
+}
+
+
+void
+ToolbarView::HideSuggestions()
+{
+	if (fURLBar != NULL)
+		fURLBar->HideSuggestions();
+}
+
+
+void
+ToolbarView::HideSuggestionsUnless(BView* target)
+{
+	if (fURLBar == NULL)
+		return;
+	for (BView* v = target; v != NULL; v = v->Parent()) {
+		if (v == fURLBar)
+			return;
+	}
+	fURLBar->HideSuggestions();
 }
 
 
@@ -240,4 +308,12 @@ ToolbarView::FocusURL()
 
 	fURLBar->MakeFocus(true);
 	fURLBar->SelectAll();
+}
+
+
+void
+ToolbarView::FocusURLSearch()
+{
+	if (fURLBar != NULL)
+		fURLBar->FocusSearch();
 }

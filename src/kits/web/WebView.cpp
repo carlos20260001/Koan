@@ -8,6 +8,11 @@
 #include <web/WebView.h>
 #include <web/WebDefs.h>
 #include <web/WebExtensions.h>
+#include <private/web/WebProfile.h>
+#include <private/web/WebNavigation.h>
+#include <private/web/WebPermissions.h>
+#include <private/web/WebSecurity.h>
+#include <private/web/WebSiteData.h>
 
 #include <Alert.h>
 #include <Application.h>
@@ -55,6 +60,9 @@ static const bigtime_t kResizeSettleDelay = 150000;
 #include "clipboard_dragdrop.h"
 #include "notifications_bridge.h"
 #include "compositor_adapter.h"
+#ifdef HAS_WPE_PLATFORM
+#include "DmabufPresenter.h"
+#endif
 #include "download_handler.h"
 #include "event_adapter.h"
 #include "frame_notifier.h"
@@ -63,6 +71,7 @@ static const bigtime_t kResizeSettleDelay = 150000;
 #include "url_scheme_adapter.h"
 #include "webkit_bridge.h"
 #include "process_manager.h"
+#include "WebEngine.h"
 
 
 // Private messages: view thread only, not part of WebDefs.
@@ -91,20 +100,154 @@ struct FileChooserState {
 	BFilePanel*					panel;
 };
 
+// Profile per view, set before the view is attached.
+static std::mutex sProfileMutex;
+static std::map<const BWebView*, int> sProfiles;
+static std::map<const BWebView*, std::string> sInitialURLs;
+
+static int
+profile_of(const BWebView* view)
+{
+	std::lock_guard<std::mutex> lock(sProfileMutex);
+	auto it = sProfiles.find(view);
+	return it != sProfiles.end() ? it->second : 0;
+}
+
+
+static std::string
+initial_url_of(const BWebView* view)
+{
+	std::lock_guard<std::mutex> lock(sProfileMutex);
+	auto it = sInitialURLs.find(view);
+	return it != sInitialURLs.end() ? it->second : std::string();
+}
+
+
+void
+BPrivate::SetWebViewInitialURL(BWebView* view, const char* url)
+{
+	std::lock_guard<std::mutex> lock(sProfileMutex);
+	if (url != NULL && url[0] != '\0')
+		sInitialURLs[view] = url;
+	else
+		sInitialURLs.erase(view);
+}
+
+
+void
+BPrivate::SetWebViewProfile(BWebView* view, web_profile profile)
+{
+	std::lock_guard<std::mutex> lock(sProfileMutex);
+	sProfiles[view] = (int)profile;
+}
+
+
+// Navigation veto per view, set before the view is attached.
+static std::map<const BWebView*, BPrivate::web_navigation_filter>
+sNavFilters;
+
+
+static BPrivate::web_navigation_filter
+navigation_filter_of(const BWebView* view)
+{
+	std::lock_guard<std::mutex> lock(sProfileMutex);
+	auto it = sNavFilters.find(view);
+	return it != sNavFilters.end() ? it->second : nullptr;
+}
+
+
+void
+BPrivate::SetWebViewNavigationFilter(BWebView* view,
+	web_navigation_filter filter)
+{
+	std::lock_guard<std::mutex> lock(sProfileMutex);
+	if (filter != nullptr)
+		sNavFilters[view] = filter;
+	else
+		sNavFilters.erase(view);
+}
+
+
+// Permission handler per view; the app decides and records.
+static std::map<const BWebView*, BPrivate::web_permission_handler>
+sPermissionHandlers;
+
+
+static BPrivate::web_permission_handler
+permission_handler_of(const BWebView* view)
+{
+	std::lock_guard<std::mutex> lock(sProfileMutex);
+	auto it = sPermissionHandlers.find(view);
+	return it != sPermissionHandlers.end() ? it->second : nullptr;
+}
+
+
+void
+BPrivate::SetWebViewPermissionHandler(BWebView* view,
+	web_permission_handler handler)
+{
+	std::lock_guard<std::mutex> lock(sProfileMutex);
+	if (handler != nullptr)
+		sPermissionHandlers[view] = handler;
+	else
+		sPermissionHandlers.erase(view);
+}
+
+
+// Bridges per view, for the security and site-data hooks.
+static std::map<const BWebView*, WebKitBridge*> sBridges;
+
+
+static WebKitBridge*
+bridge_of(const BWebView* view)
+{
+	std::lock_guard<std::mutex> lock(sProfileMutex);
+	auto it = sBridges.find(view);
+	return it != sBridges.end() ? it->second : nullptr;
+}
+
+
+void
+BPrivate::GetWebViewTLSInfo(BWebView* view, WebTLSInfo* info)
+{
+	if (info == NULL)
+		return;
+	*info = WebTLSInfo();
+	WebKitBridge* bridge = bridge_of(view);
+	if (bridge != NULL)
+		bridge->GetTLSInfo(info);
+}
+
+
+void
+BPrivate::ClearWebViewWebsiteData(BWebView* view, const char* origin)
+{
+	WebKitBridge* bridge = bridge_of(view);
+	if (bridge != NULL)
+		bridge->ClearWebsiteData(origin != NULL ? origin : "");
+}
+
+
 static SessionAdapter* sDefaultSession = NULL;
 static std::string sDefaultProfileDir;
 // One app-level download sink: the default session is shared by every
 // window, so its events must not fan out once per view.
 static BMessenger sDownloadTarget;
 
-// GM.* shim for userscripts: every call answers through the
-// netplusGM script message handler's reply promise.
+// GM.* shim for userscripts: every call answers through its extension's
+// netplusGM.<id> script message handler's reply promise.
 static const char* kGMPreludeSource =
 	"window.__netplusGM = (function () {\n"
 	"	function post(ext, method, args) {\n"
+	"		var handler\n"
+	"			= window.webkit.messageHandlers['netplusGM.' + ext];\n"
+	"		if (!handler)\n"
+	"			return Promise.resolve(\n"
+	"				{ ok: false, error: 'not allowed' });\n"
 	"		var payload = { ext: ext, method: method };\n"
-	"		for (var k in (args || {})) payload[k] = args[k];\n"
-	"		return window.webkit.messageHandlers.netplusGM\n"
+	"		for (var k in (args || {}))\n"
+	"			if (k !== 'ext' && k !== 'method') payload[k] = args[k];\n"
+	"		return handler\n"
 	"			.postMessage(JSON.stringify(payload))\n"
 	"			.then(function (text) {\n"
 	"				try { return JSON.parse(text); }\n"
@@ -131,7 +274,9 @@ static const char* kGMPreludeSource =
 	"					{ key: String(key), value: String(value) });\n"
 	"			},\n"
 	"			xmlHttpRequest: function (params) {\n"
-	"				return post(ext, 'xmlHttpRequest', params || {});\n"
+	"				params = params || {};\n"
+	"				return post(ext, 'xmlHttpRequest', { url: params.url,\n"
+	"					httpMethod: params.method, data: params.data });\n"
 	"			},\n"
 	"			addStyle: addStyle\n"
 	"		};\n"
@@ -330,9 +475,14 @@ struct BWebView::WebViewImpl {
 
 #ifdef HAS_WPE
 	CompositorAdapter*	fCompositor;
+#ifdef HAS_WPE_PLATFORM
+	// Swap chain for dma-buf frames; outlives the bridge that borrows it.
+	DmabufPresenter*	fPresenter;
+#endif
 	EventAdapter*		fEventAdapter;
 	WebKitBridge*		fBridge;
 	int					fPixelWidth;
+	rgb_color			fBackColor;
 	int					fPixelHeight;
 	int32				fResizeGeneration;
 	ClipboardDragDrop*	fClipboard;
@@ -377,9 +527,13 @@ struct BWebView::WebViewImpl {
 #ifdef HAS_WPE
 		,
 		fCompositor(NULL),
+#ifdef HAS_WPE_PLATFORM
+		fPresenter(NULL),
+#endif
 		fEventAdapter(NULL),
 		fBridge(NULL),
 		fPixelWidth(0),
+		fBackColor(ui_color(B_PANEL_BACKGROUND_COLOR)),
 		fPixelHeight(0),
 		fResizeGeneration(0),
 		fClipboard(NULL),
@@ -445,12 +599,12 @@ struct BWebView::WebViewImpl {
 			return;
 		std::vector<WebExtensionScript> scripts
 			= fExtensions->ScriptsForURL(url.c_str());
-		if (fExtensions->UsesGM(url.c_str())) {
-			WebExtensionScript prelude;
-			prelude.id = "__gm";
-			prelude.source = kGMPreludeSource;
-			prelude.atDocumentStart = true;
-			scripts.insert(scripts.begin(), prelude);
+		// The prelude rides in front of each GM script: each one has
+		// its own world, so each world needs its own copy.
+		for (auto& script : scripts) {
+			if (script.isolated)
+				script.source = std::string(kGMPreludeSource)
+					+ script.source;
 		}
 		std::vector<WebExtensionStyle> styles
 			= fExtensions->StylesForURL(url.c_str());
@@ -493,6 +647,10 @@ sync_view_size(const BView* view, Impl* impl)
 	impl->fPixelHeight = h;
 	if (impl->fEventAdapter != NULL)
 		impl->fEventAdapter->SetViewSize(w, h);
+#ifdef HAS_WPE_PLATFORM
+	if (impl->fPresenter != NULL)
+		impl->fPresenter->Resize(w, h);
+#endif
 	impl->fBridge->Resize(w, h);
 }
 #endif
@@ -514,27 +672,28 @@ send_fullscreen(const BMessenger& target, bool entered)
 #endif
 
 
-// Shown where no page frame covers the view yet.
-static const rgb_color kPageBackgroundColor = { 255, 255, 255, 255 };
-
-
 BWebView::BWebView(BRect frame, const char* name)
 	:
 	BView(frame, name, B_FOLLOW_LEFT_RIGHT | B_FOLLOW_TOP,
 		B_WILL_DRAW | B_FRAME_EVENTS | B_FULL_UPDATE_ON_RESIZE),
 	fImpl(new WebViewImpl())
 {
-	// Every page frame invalidates the view. With a view color, app_server
-	// erases the update region before Draw() puts the frame there, and a
-	// flip in between scans that erase out as a white flash. Draw() paints
-	// every pixel itself.
-	SetViewColor(B_TRANSPARENT_COLOR);
+	// Otherwise the minimum is the current size: after full screen a
+	// layout could never shrink the view again.
+	SetExplicitMinSize(BSize(50, 50));
 }
 
 
 BWebView::~BWebView()
 {
 #ifdef HAS_WPE
+	{
+		std::lock_guard<std::mutex> lock(sProfileMutex);
+		sProfiles.erase(this);
+		sInitialURLs.erase(this);
+		sBridges.erase(this);
+		sPermissionHandlers.erase(this);
+	}
 	if (fImpl->fOwnsSession) {
 		SessionAdapter* session = fImpl->fSession;
 		ProcessManager::Instance().InvokeOnGLibThreadSync([&]() {
@@ -545,6 +704,9 @@ BWebView::~BWebView()
 	delete fImpl->fBridge;
 	delete fImpl->fEventAdapter;
 	delete fImpl->fClipboard;
+#ifdef HAS_WPE_PLATFORM
+	delete fImpl->fPresenter;
+#endif
 #endif
 	delete fImpl;
 }
@@ -578,6 +740,13 @@ BWebView::SetSession(const char* profileDir, bool ephemeral)
 	// The session is created on the GLib thread: make sure the
 	// loop is running before the first marshalled call.
 	ProcessManager::Instance().StartGLibLoop();
+
+	// The network process limits depend on the profile and must be set
+	// before the first session exists.
+	int profile = profile_of(this);
+	ProcessManager::Instance().InvokeOnGLibThreadSync([profile]() {
+		WebEngineInit(profile);
+	});
 
 	// WebKit objects live and die on the GLib thread.
 	if (fImpl->fOwnsSession) {
@@ -653,6 +822,12 @@ BWebView::AttachedToWindow()
 	fImpl->fHostView = this;
 
 #ifdef HAS_WPE
+	// The server must not erase the view before each Draw.
+	rgb_color color = ViewColor();
+	if (color != B_TRANSPARENT_COLOR)
+		fImpl->fBackColor = color;
+	SetViewColor(B_TRANSPARENT_COLOR);
+
 	// Start the GLib event loop if not already running.
 	ProcessManager::Instance().StartGLibLoop();
 
@@ -672,19 +847,38 @@ BWebView::AttachedToWindow()
 	fImpl->fPixelWidth = w;
 	fImpl->fPixelHeight = h;
 
+	DmabufPresenter* presenter = NULL;
+#ifdef HAS_WPE_PLATFORM
+	// The chain is the window thread's: made here, before WebKit asks
+	// the display which buffers it may render into.
+	if (fImpl->fPresenter == NULL)
+		fImpl->fPresenter = new DmabufPresenter;
+	fImpl->fPresenter->Attach(this, w, h);
+	presenter = fImpl->fPresenter;
+#endif
+	std::string initialURL = initial_url_of(this);
 	fImpl->fBridge = new WebKitBridge(w, h, fImpl->fSession,
-		(int)fImpl->fAutoplay);
+		(int)fImpl->fAutoplay, presenter, profile_of(this),
+		initialURL.c_str());
 	if (!fImpl->fBridge->IsValid()) {
 		delete fImpl->fBridge;
 		fImpl->fBridge = NULL;
 		return;
 	}
+	{
+		std::lock_guard<std::mutex> lock(sProfileMutex);
+		sBridges[this] = fImpl->fBridge;
+	}
 
 	fImpl->fCompositor = fImpl->fBridge->compositor.get();
+#ifdef HAS_WPE_PLATFORM
+	fImpl->fEventAdapter = new EventAdapter(fImpl->fBridge->wpeView);
+#else
 	fImpl->fEventAdapter = new EventAdapter(fImpl->fBridge->backend);
+#endif
 	fImpl->fEventAdapter->SetViewSize(w, h);
 	{
-		rgb_color c = kPageBackgroundColor;
+		rgb_color c = fImpl->fBackColor;
 		fImpl->fCompositor->SetFillColor(0xFF000000 | (c.red << 16)
 			| (c.green << 8) | c.blue);
 	}
@@ -779,6 +973,42 @@ BWebView::AttachedToWindow()
 		msg.AddInt32("cursor", cursorId);
 		fImpl->fSelfMessenger.SendMessage(&msg);
 	};
+
+#ifdef HAS_WPE_PLATFORM
+	// WPEPlatform names the shape the page asked for; the hit-test
+	// path only tells link/editable/scrollbar apart.
+	fImpl->fBridge->onCursorNameChanged = [this](const std::string& name) {
+		int32 cursorId = B_CURSOR_ID_SYSTEM_DEFAULT;
+		if (name == "text" || name == "ibeam")
+			cursorId = B_CURSOR_ID_I_BEAM;
+		else if (name == "pointer" || name == "hand" || name == "link")
+			cursorId = B_CURSOR_ID_FOLLOW_LINK;
+		else if (name == "grab")
+			cursorId = B_CURSOR_ID_GRAB;
+		else if (name == "grabbing")
+			cursorId = B_CURSOR_ID_GRABBING;
+		else if (name == "move")
+			cursorId = B_CURSOR_ID_MOVE;
+		else if (name == "crosshair")
+			cursorId = B_CURSOR_ID_CROSS_HAIR;
+		else if (name == "wait" || name == "busy" || name == "progress")
+			cursorId = B_CURSOR_ID_PROGRESS;
+		else if (name == "not-allowed" || name == "no-drop")
+			cursorId = B_CURSOR_ID_NOT_ALLOWED;
+		else if (name == "col-resize" || name == "ew-resize"
+			|| name == "horizontal")
+			cursorId = B_CURSOR_ID_RESIZE_EAST_WEST;
+		else if (name == "row-resize" || name == "ns-resize"
+			|| name == "vertical")
+			cursorId = B_CURSOR_ID_RESIZE_NORTH_SOUTH;
+		if (cursorId == fImpl->fCursorId.load())
+			return;
+		fImpl->fCursorId.store(cursorId);
+		BMessage msg(kMsgCursorChanged);
+		msg.AddInt32("cursor", cursorId);
+		fImpl->fSelfMessenger.SendMessage(&msg);
+	};
+#endif
 
 	fImpl->fBridge->onContextMenu = [this](const std::string& link,
 		const std::string& image, int32 /*x*/, int32 /*y*/) {
@@ -1031,6 +1261,16 @@ BWebView::AttachedToWindow()
 			});
 	}
 
+	// App navigation veto, a pre-attach property like the profile.
+	BPrivate::web_navigation_filter navFilter
+		= navigation_filter_of(this);
+	if (navFilter != nullptr) {
+		fImpl->fBridge->onDecideNavigation
+			= [navFilter](const std::string& url) {
+				return navFilter(url.c_str());
+			};
+	}
+
 	// Extensions: the registry is app-owned; the bridge re-applies
 	// the matching payloads at each navigation decision.
 	if (fImpl->fExtensions != NULL) {
@@ -1098,9 +1338,18 @@ BWebView::DetachedFromWindow()
 	// Destroy bridge objects; order matters.
 	delete fImpl->fEventAdapter;
 	fImpl->fEventAdapter = NULL;
+	{
+		std::lock_guard<std::mutex> lock(sProfileMutex);
+		sBridges.erase(this);
+	}
 	delete fImpl->fBridge;
 	fImpl->fBridge = NULL;
 	fImpl->fCompositor = NULL;
+#ifdef HAS_WPE_PLATFORM
+	// The window is still locked here, which the chain needs to go.
+	delete fImpl->fPresenter;
+	fImpl->fPresenter = NULL;
+#endif
 	fImpl->fSelfMessenger = BMessenger();
 #endif
 
@@ -1349,6 +1598,16 @@ BWebView::MessageReceived(BMessage* message)
 				}
 				case B_WEB_NOTIFICATION_ASK:
 				{
+					// The app decides and records when it
+					// routes the request.
+					BPrivate::web_permission_handler handler
+						= permission_handler_of(this);
+					if (handler != nullptr) {
+						finishDialog(state, handler(
+							site != NULL ? site : "",
+							"notifications"), "");
+						break;
+					}
 					BString message2("Allow notifications from ");
 					message2 << (site != NULL && site[0] != '\0'
 						? site : "this site") << "?";
@@ -1570,6 +1829,10 @@ BWebView::Draw(BRect updateRect)
 	BView::Draw(updateRect);
 
 #ifdef HAS_WPE
+	// A dma-buf frame is shown by the server under the view: nothing to add.
+	if (fImpl->fCompositor && fImpl->fCompositor->DmabufActive())
+		return;
+
 	if (fImpl->fCompositor) {
 		BBitmap* front = fImpl->fCompositor->AcquireFront();
 		if (front && front->IsValid()) {
@@ -1582,13 +1845,13 @@ BWebView::Draw(BRect updateRect)
 				src.bottom = src.top + dst.Height();
 				DrawBitmap(front, src, dst);
 			}
-			SetLowColor(kPageBackgroundColor);
+			SetLowColor(fImpl->fBackColor);
 			BRegion rest(Bounds());
 			if (dst.IsValid())
 				rest.Exclude(dst);
 			FillRegion(&rest, B_SOLID_LOW);
 		} else {
-			SetLowColor(kPageBackgroundColor);
+			SetLowColor(fImpl->fBackColor);
 			FillRect(updateRect, B_SOLID_LOW);
 		}
 		fImpl->fCompositor->ReleaseFront();
@@ -1633,8 +1896,12 @@ BWebView::MouseDown(BPoint where)
 		int32 buttons = 0;
 		if (Window() != NULL && Window()->CurrentMessage() != NULL)
 			Window()->CurrentMessage()->FindInt32("buttons", &buttons);
-		// This WebKit never emits "context-menu": the secondary button
-		// shows our menu for what is under the pointer.
+#ifndef HAS_WPE_PLATFORM
+		// The FDO input path never makes WebKit emit "context-menu":
+		// the secondary button shows our menu for what is under the
+		// pointer. WPEPlatform delivers the click with a press count
+		// and WebKit raises the signal itself, so the right button
+		// must reach the page there.
 		if ((buttons & B_SECONDARY_MOUSE_BUTTON) != 0) {
 			BMessage menu(kMsgShowContextMenu);
 			menu.AddString(B_WEB_URL_FIELD, hoverLink.c_str());
@@ -1642,6 +1909,7 @@ BWebView::MouseDown(BPoint where)
 			fImpl->fSelfMessenger.SendMessage(&menu);
 			return;
 		}
+#endif
 
 		if ((buttons & B_TERTIARY_MOUSE_BUTTON) != 0
 			&& !hoverLink.empty() && fTarget.IsValid()) {
@@ -2274,6 +2542,10 @@ BWebView::NotifyFullScreen(bool entered)
 		fImpl->fBridge->NotifyDidExitFullscreen();
 }
 #else // !HAS_WPE
+void
+BPrivate::SetWebViewProfile(BWebView*, web_profile) {}
+void
+BPrivate::SetWebViewNavigationFilter(BWebView*, web_navigation_filter) {}
 void
 BWebView::SetDefaultProfileDir(const char*) {}
 void

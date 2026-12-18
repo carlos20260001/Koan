@@ -43,6 +43,7 @@
 #include <PropertyInfo.h>
 #include <Roster.h>
 #include <RosterPrivate.h>
+#include <PrivateScreen.h>
 #include <Screen.h>
 #include <ServerProtocol.h>
 #include <String.h>
@@ -2615,6 +2616,13 @@ BWindow::ResizeToPreferred()
 void
 BWindow::CenterIn(const BRect& rect)
 {
+	_CenterIn(rect, BScreen(this).Frame());
+}
+
+
+void
+BWindow::_CenterIn(const BRect& rect, const BRect& screenFrame)
+{
 	BAutolock locker(this);
 
 	// Set size limits now if needed
@@ -2623,7 +2631,8 @@ BWindow::CenterIn(const BRect& rect)
 	MoveTo(BLayoutUtils::AlignInFrame(rect, Size(),
 		BAlignment(B_ALIGN_HORIZONTAL_CENTER,
 			B_ALIGN_VERTICAL_CENTER)).LeftTop());
-	MoveOnScreen(B_DO_NOT_RESIZE_TO_FIT | B_MOVE_IF_PARTIALLY_OFFSCREEN);
+	_MoveOnScreen(B_DO_NOT_RESIZE_TO_FIT | B_MOVE_IF_PARTIALLY_OFFSCREEN,
+		screenFrame);
 }
 
 
@@ -2633,7 +2642,8 @@ BWindow::CenterIn(const BRect& rect)
 void
 BWindow::CenterOnScreen()
 {
-	CenterIn(_DisplayFrame());
+	const BRect frame = _DisplayFrame();
+	_CenterIn(frame, frame);
 }
 
 
@@ -2641,17 +2651,34 @@ BWindow::CenterOnScreen()
 void
 BWindow::CenterOnScreen(screen_id id)
 {
-	CenterIn(BScreen(id).Frame());
+	const BRect frame = BScreen(id).Frame();
+	_CenterIn(frame, frame);
 }
 
 
 void
 BWindow::MoveOnScreen(uint32 flags)
 {
+	// A window not shown yet is on no screen: use the one it lies on.
+	BRect screenFrame = BScreen(this).Frame();
+	const BRect frame = Frame();
+	const int32 screenAt = BPrivate::BPrivateScreen::ScreenAt(
+		BPoint((frame.left + frame.right) / 2, (frame.top + frame.bottom) / 2));
+	if (screenAt >= 0) {
+		screen_id id;
+		id.id = screenAt;
+		screenFrame = BScreen(id).Frame();
+	}
+	_MoveOnScreen(flags, screenFrame);
+}
+
+
+void
+BWindow::_MoveOnScreen(uint32 flags, const BRect& screenFrame)
+{
 	// Set size limits now if needed
 	UpdateSizeLimits();
 
-	BRect screenFrame = _DisplayFrame();
 	BRect frame = Frame();
 
 	float borderWidth;
@@ -2678,7 +2705,7 @@ BWindow::MoveOnScreen(uint32 flags)
 			&& !screenFrame.Contains(frame))
 		|| !frame.Intersects(screenFrame)) {
 		// Off and away
-		CenterOnScreen();
+		_CenterIn(screenFrame, screenFrame);
 		return;
 	}
 
@@ -4091,7 +4118,15 @@ BWindow::AlertPosition(const BRect& frame)
 	BPoint point(frame.left + (frame.Width() / 2.0f) - (width / 2.0f),
 		frame.top + (frame.Height() / 4.0f) - ceil(height / 3.0f));
 
+	// The screen the reference frame is on, not the one the pointer is on.
 	BRect screenFrame = BScreen(this).Frame();
+	const int32 screenAt = BPrivate::BPrivateScreen::ScreenAt(
+		BPoint((frame.left + frame.right) / 2, (frame.top + frame.bottom) / 2));
+	if (screenAt >= 0) {
+		screen_id id;
+		id.id = screenAt;
+		screenFrame = BScreen(id).Frame();
+	}
 	if (frame == screenFrame) {
 		// reference frame is screen frame, skip the below adjustments -
 		// except that with several monitors, the alert goes onto the one

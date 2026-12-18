@@ -46,6 +46,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include <algorithm>
 #include <map>
 #include <vector>
 #include <string.h>
@@ -135,6 +136,22 @@ _PushVRefCap(dev_t fieldDev, ino_t fieldId, dev_t vrefDev,
 }
 
 
+// A dir vref repeats for every ref in it, and the receiver matches caps
+// by id, so one cap per id is enough.
+static void
+_UniqueVRefCaps(std::vector<port_cap_in>& caps)
+{
+	std::sort(caps.begin(), caps.end(),
+		[](const port_cap_in& a, const port_cap_in& b) {
+			return a.vref_id_ < b.vref_id_;
+		});
+	caps.erase(std::unique(caps.begin(), caps.end(),
+		[](const port_cap_in& a, const port_cap_in& b) {
+			return a.vref_id_ == b.vref_id_;
+		}), caps.end());
+}
+
+
 static void
 _CollectMessageVRefs_walk(const BMessage* message, dev_t vrefDev,
 	std::vector<port_cap_in>& out)
@@ -181,6 +198,7 @@ _CollectMessageVRefCaps(const BMessage* message, port_cap_in** outCaps,
 
 	std::vector<port_cap_in> caps;
 	_CollectMessageVRefs_walk(message, vrefDev, caps);
+	_UniqueVRefCaps(caps);
 	if (caps.empty())
 		return B_OK;
 
@@ -265,6 +283,7 @@ BMessage::_CollectSendBufferCaps(char* buffer, port_cap_in** outCaps,
 
 	std::vector<port_cap_in> caps;
 	_CollectSendBufferCaps_walk(buffer, vrefDev, caps);
+	_UniqueVRefCaps(caps);
 	if (caps.empty())
 		return B_OK;
 
@@ -452,8 +471,9 @@ handle_reply(port_id replyPort, int32* _code, bigtime_t timeout,
 	if (size < 0)
 		return size;
 
-	BStackOrHeapArray<char, 4096> buffer(size);
-	if (!buffer.IsValid())
+	size_t bufferCapacity = size;
+	char* buffer = (char*)malloc(bufferCapacity > 0 ? bufferCapacity : 1);
+	if (buffer == NULL)
 		return B_NO_MEMORY;
 
 	port_cap_out stackCaps[8];
@@ -463,7 +483,7 @@ handle_reply(port_id replyPort, int32* _code, bigtime_t timeout,
 	size_t actualCaps = 0;
 	ssize_t readResult;
 	for (;;) {
-		actualBytes = size;
+		actualBytes = bufferCapacity;
 		actualCaps = capsCapacity;
 		readResult = read_port_with_caps(replyPort, _code, buffer,
 			&actualBytes, caps, &actualCaps, 0, 0);
@@ -475,15 +495,29 @@ handle_reply(port_id replyPort, int32* _code, bigtime_t timeout,
 			if (caps != stackCaps)
 				free(caps);
 			caps = (port_cap_out*)malloc(actualCaps * sizeof(port_cap_out));
-			if (caps == NULL)
+			if (caps == NULL) {
+				free(buffer);
 				return B_NO_MEMORY;
+			}
 			capsCapacity = actualCaps;
+		}
+		if (actualBytes > bufferCapacity) {
+			char* grown = (char*)realloc(buffer, actualBytes);
+			if (grown == NULL) {
+				if (caps != stackCaps)
+					free(caps);
+				free(buffer);
+				return B_NO_MEMORY;
+			}
+			buffer = grown;
+			bufferCapacity = actualBytes;
 		}
 	}
 
 	if (readResult < 0 || *_code != kPortMessageCode) {
 		if (caps != stackCaps)
 			free(caps);
+		free(buffer);
 		return readResult < 0 ? readResult : B_ERROR;
 	}
 
@@ -501,6 +535,7 @@ handle_reply(port_id replyPort, int32* _code, bigtime_t timeout,
 	status_t result = reply->Unflatten(buffer);
 	if (caps != stackCaps)
 		free(caps);
+	free(buffer);
 	return result;
 }
 
@@ -1595,6 +1630,18 @@ BMessage::_Reference()
 	set_area_protection(fHeader->message_area, B_READ_AREA);
 
 	uint8* address = (uint8*)areaInfo.address;
+	if (address == NULL) {
+		// An area transferred from another team (_SendMessage()) is not
+		// mapped here yet: map it by cloning, and drop the transferred id.
+		void* mapped = NULL;
+		area_id clone = clone_area("BMessage data", &mapped, B_ANY_ADDRESS,
+			B_READ_AREA, fHeader->message_area);
+		if (clone < 0)
+			return clone;
+		delete_area(fHeader->message_area);
+		fHeader->message_area = clone;
+		address = (uint8*)mapped;
+	}
 
 	fFields = (field_header*)address;
 	fData = address + fHeader->field_count * sizeof(field_header);
@@ -1826,11 +1873,16 @@ BMessage::Unflatten(BDataIO* stream)
 
 	status_t valid = _ValidateMessage();
 	if (valid != B_OK) {
-		// Raw free only, see _ValidateMessage().
-		free(fFields);
-		fFields = NULL;
-		free(fData);
-		fData = NULL;
+		// Raw free only, see _ValidateMessage(). Fields and data passed by
+		// area point into it, not into the heap.
+		if (fHeader->message_area >= 0)
+			_Dereference();
+		else {
+			free(fFields);
+			fFields = NULL;
+			free(fData);
+			fData = NULL;
+		}
 		free(fHeader);
 		fHeader = NULL;
 		_InitHeader();
@@ -2719,8 +2771,8 @@ BMessage::_SendMessage(port_id port, team_id portOwner, int32 token,
 
 	if (direct == NULL) {
 		// We need to acquire vrefs across process boundaries
+		vrefsAcquired = fVrefTickets == NULL;
 		_HandleMessageVRefs(const_cast<BMessage*>(this), true);
-		vrefsAcquired = true;
 
 		KTRACE("BMessage send remote: team: %ld, port: %ld, token: %ld, "
 			"message: '%c%c%c%c'", portOwner, port, token,
@@ -2737,7 +2789,8 @@ BMessage::_SendMessage(port_id port, team_id portOwner, int32 token,
 		} while (result == B_INTERRUPTED);
 		free(caps);
 
-		// If send failed then release the vrefs
+		// Release only the vrefs this send acquired, a retry still needs
+		// the ones the message owned.
 		if (result != B_OK && vrefsAcquired)
 			_HandleMessageVRefs(const_cast<BMessage*>(this), false);
 	}

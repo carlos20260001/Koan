@@ -20,6 +20,7 @@
 
 #include <video_overlay.h>
 
+#include <map>
 #include <new>
 
 #include "IntRect.h"
@@ -28,11 +29,16 @@
 
 
 class BString;
+struct DisplayProfile;
+struct DisplayPolicy;
 class DrawingEngine;
 class EventStream;
 class Overlay;
+class OverlayPlane;
 class RenderingBuffer;
 class ServerBitmap;
+
+struct gbm_device;
 
 
 class HWInterfaceListener {
@@ -86,7 +92,15 @@ public:
 	// screen mode stuff
 	virtual	status_t			SetMode(const display_mode& mode) = 0;
 	virtual	void				GetMode(display_mode* mode) = 0;
+	// Refresh period in microseconds of the fastest output showing
+	// frame (desktop coordinates); the mode's one on single output backends.
+	virtual	bigtime_t			RefreshPeriod(const BRect& frame);
 
+	// Capabilities, current choices and measurements; read only.
+	virtual	void				GetDisplayProfile(DisplayProfile& profile);
+	// Choices the backend makes, each with its reason; cheap, no I/O.
+	virtual	void				GetDisplayPolicy(DisplayPolicy& policy);
+			bool				SwapChainsEnabled();
 	virtual status_t			GetDeviceInfo(accelerant_device_info* info) = 0;
 	virtual status_t			GetModeList(display_mode** _modeList,
 									uint32* _count) = 0;
@@ -178,6 +192,15 @@ public:
 	virtual status_t			GetConnectorName(BString& name)
 									{ return B_NOT_SUPPORTED; }
 
+	// True for the screen of a laptop's own display; touch devices glued to
+	// it are mapped to it alone.
+	virtual	bool				IsInternalPanel() const { return false; }
+
+	// Where this output sits on the desktop all outputs share.
+	virtual	BPoint				Origin() const { return B_ORIGIN; }
+	virtual	status_t			SetOrigin(BPoint origin)
+									{ return B_NOT_SUPPORTED; }
+
 	virtual status_t			GetAccelerantPath(BString& path);
 	virtual status_t			GetDriverPath(BString& path);
 
@@ -201,6 +224,63 @@ public:
 	virtual overlay_token		AcquireOverlayChannel();
 	virtual void				ReleaseOverlayChannel(overlay_token token);
 
+	// Hardware overlay plane claim (DRM direct scanout). Returns
+	// B_UNSUPPORTED when the backend has no plane support, B_BUSY when
+	// every plane is taken; callers must fall back to CPU compositing.
+	virtual status_t			AcquireOverlayPlane(color_space space,
+									uint32 width, uint32 height,
+									OverlayPlane** _plane);
+	virtual void				ReleaseOverlayPlane(OverlayPlane* plane);
+	// Adaptive refresh, where the display and driver have it.
+	virtual	status_t			SetVariableRefresh(bool /*enable*/)
+									{ return B_UNSUPPORTED; }
+	virtual	bool				VariableRefreshSupported() const
+									{ return false; }
+
+	// Scans a GBM-backed bitmap out on a plane without copying.
+	// The plane belongs to the output that wholly contains destination;
+	// an empty destination means the first output.
+	virtual status_t			AcquireOverlayPlaneForBitmap(
+									ServerBitmap* bitmap,
+									OverlayPlane** _plane,
+									const BRect& destination = BRect());
+	// Puts the first buffer of a chain on the primary plane of the output
+	// the destination fills; the rest join with AddBuffer(). B_UNSUPPORTED
+	// or B_BUSY leave the desktop as it was.
+	virtual status_t			AcquireScanoutForBitmap(ServerBitmap* bitmap,
+									OverlayPlane** _plane,
+									const BRect& destination);
+	// The GPU draws the desktop and the buffer, clipped to the visible
+	// region of the destination, into the frame; several chains may share it.
+	virtual status_t			AcquireComposeForBitmap(ServerBitmap* bitmap,
+									OverlayPlane** _plane,
+									const BRect& destination,
+									const BRegion& visible);
+	virtual void				ReleaseScanout(OverlayPlane* plane);
+	// Returns once no listener callback is running; a listener may be
+	// freed after it. Callers hold no lock a callback takes.
+	virtual void				WaitOverlayNotifications() {}
+	// Whether a chain of this size could fill an output.
+	virtual	bool				ScanoutCapable(int32 /*width*/,
+									int32 /*height*/)
+									{ return false; }
+	// Desktop rect of the output that wholly contains where (the first
+	// output for an empty one); invalid when none does.
+	virtual	BRect				OverlayOutputFrame(
+									const BRect& where = BRect())
+									{ return BRect(); }
+	// Whether the output holding where has a plane for linear XRGB.
+	virtual	bool				HasOverlayPlane(const BRect& where = BRect())
+									{ return false; }
+
+	// The modifiers the planes of the output holding where scan out for the
+	// format, the primary plane's too when the chain could fill the output;
+	// 0 when there is nothing to say.
+	virtual	int32				ScanoutModifiers(const BRect& /*where*/,
+									uint32 /*fourcc*/, bool /*primary*/,
+									uint64* /*modifiers*/, int32 /*max*/)
+									{ return 0; }
+
 	virtual status_t			GetOverlayRestrictions(const Overlay* overlay,
 									overlay_restrictions* restrictions);
 	virtual bool				CheckOverlayRestrictions(int32 width,
@@ -211,6 +291,19 @@ public:
 
 	virtual void				ConfigureOverlay(Overlay* overlay);
 	virtual void				HideOverlay(Overlay* overlay);
+
+	// The GBM device of the driving DRM fd, when the backend has one.
+	// BitmapManager uses it to back B_BITMAP_SUPPORTS_GBM bitmaps with
+	// buffer objects; NULL means "no GBM", and allocation falls through
+	// to shared memory.
+	virtual	struct gbm_device*	GbmDevice() { return NULL; }
+	// The device of the card that scans out where; GbmDevice() when it is
+	// not wholly on one output.
+	virtual	struct gbm_device*	GbmDeviceFor(const BRect& /*where*/)
+									{ return GbmDevice(); }
+
+	// system_time() of the last completed flip; 0 when not known.
+	virtual	bigtime_t			LastFlipTime() const { return 0; }
 
 	// frame buffer access (you need to ReadLock!)
 			RenderingBuffer*	DrawingBuffer() const;
@@ -229,6 +322,49 @@ public:
 	// Invalidate is used for scheduling an area for updating
 	virtual	status_t			InvalidateRegion(const BRegion& region);
 	virtual	status_t			Invalidate(const BRect& frame);
+	// Publishing copies a finished region of the drawing buffer to what
+	// the output shows; drawing threads call it, never the output thread.
+	virtual	status_t			Publish(const BRegion& region);
+	// Names the publishes of the calling thread for VOS_COMPOSE_HOLD_STATS.
+	static	void				SetPublishKind(const char* kind);
+			void				_TracePublish(const BRect& frame,
+									const char* kind);
+	// Invalidations of the calling thread wait for EndPublishBatch().
+	// True when this call opened the batch.
+	virtual	bool				BeginPublishBatch();
+	virtual	void				EndPublishBatch();
+	// Takes the parallel access itself; drops the batch when that fails,
+	// so the thread never stays batched.
+			void				FinishPublishBatch();
+	// Publishes region at FlushPublish(owner), or after maxAge.
+	// Screen coordinates (desktop units, scaled to buffer pixels at the
+	// render scale); a repeated call replaces the owner's region.
+	virtual	void				DeferPublish(const void* owner,
+									const BRegion& region, bigtime_t maxAge);
+	virtual	void				FlushPublish(const void* owner);
+			void				CancelPublish(const void* owner);
+	// A window between BeginUpdate and EndUpdate: others do not publish
+	// its region. Its own EndUpdate (publish) or ExpirePublishes() does.
+			void				BeginUpdateRegion(const void* owner,
+									const BRegion& region);
+			void				EndUpdateRegion(const void* owner,
+									bool publish);
+			// Output thread; parallel access must be held.
+			void				ExpirePublishes();
+			bool				HasDeferredPublish();
+			// When the first deferred or held region expires, 0 when none.
+			bigtime_t			NextPublishDeadline(bool* held);
+	// Called when a deferral or hold is added; wakes the output thread.
+	virtual	void				WakePublisher() {}
+	// What the output shows, for reading back.
+	virtual	RenderingBuffer*	PublishedBuffer() const;
+			void				NoteBatchTimeout()
+									{ atomic_add(&fStatBatchTimeouts, 1); }
+			uint32				TakeBatchTimeouts()
+									{ return (uint32)atomic_get_and_set(
+										&fStatBatchTimeouts, 0); }
+			void				TakePublishStats(uint32& rects,
+									uint32& batches, uint32& timeouts);
 	// while CopyBackToFront() actually performs the operation
 	virtual	status_t			CopyBackToFront(const BRect& frame);
 	virtual	status_t			CopyBackToFront(const BRegion& region);
@@ -334,6 +470,32 @@ protected:
 			ServerCursorReference
 								fSourceCursor;
 									// as set, at whatever density
+			struct DeferredPublish {
+				BRegion			region;
+				bigtime_t		at;
+				bigtime_t		maxAge;
+			};
+			struct UpdateHold {
+				BRegion			region;
+				thread_id		thread;
+				bigtime_t		at;
+			};
+			void				_ToBufferRegion(const BRegion& region,
+									BRegion& buffer) const;
+			bool				_HoldUpdating(const BRect& frame,
+									BRegion& rest);
+			status_t			_InvalidateNow(const BRect& frame);
+			BLocker				fPublishLock;
+			std::map<const void*, UpdateHold> fUpdating;
+			BRegion				fHeld;
+			std::map<const void*, DeferredPublish> fDeferred;
+			bool				fDefersPublish;
+			bool				fTracePublish;
+			int32				fStatRects;
+			int32				fStatBatches;
+			int32				fStatTimeouts;
+			int32				fStatBatchTimeouts;
+
 			ServerCursorReference
 								fCursor;
 									// at the buffer's density

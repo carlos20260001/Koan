@@ -67,6 +67,46 @@ static void modeset_cleanup(int fd);
 
 struct modeset_dev *modeset_list = NULL;
 
+/* The first fd given owns modeset_list; the cards beside it keep a list
+ * each, as connector and CRTC ids repeat from card to card. */
+static int sPrimaryFd = -1;
+static struct { int used; int fd; struct modeset_dev* head; } sCards[4];
+
+static struct modeset_dev**
+list_for(int fd)
+{
+	int i;
+	if (sPrimaryFd < 0 || fd == sPrimaryFd) {
+		sPrimaryFd = fd;
+		return &modeset_list;
+	}
+	for (i = 0; i < 4; i++) {
+		if (sCards[i].used && sCards[i].fd == fd)
+			return &sCards[i].head;
+	}
+	for (i = 0; i < 4; i++) {
+		if (!sCards[i].used) {
+			sCards[i].used = 1;
+			sCards[i].fd = fd;
+			sCards[i].head = NULL;
+			return &sCards[i].head;
+		}
+	}
+	return &modeset_list;
+}
+
+struct modeset_dev* get_dev_for(int fd)
+{
+	int i;
+	if (fd == sPrimaryFd)
+		return modeset_list;
+	for (i = 0; i < 4; i++) {
+		if (sCards[i].used && sCards[i].fd == fd)
+			return sCards[i].head;
+	}
+	return NULL;
+}
+
 struct modeset_dev* get_dev() {
 	return modeset_list;
 }
@@ -194,6 +234,9 @@ int modeset_prepare(int fd)
 	struct modeset_dev *dev;
 	int ret;
 
+	/* a card without a monitor still gets its list */
+	list_for(fd);
+
 	/* retrieve resources */
 	res = drmModeGetResources(fd);
 	if (!res) {
@@ -225,6 +268,7 @@ int modeset_prepare(int fd)
 				fprintf(stderr, "cannot setup device for connector %u:%u (%d): %m\n",
 					i, res->connectors[i], errno);
 			}
+			free(dev->scanout_mods);
 			free(dev);
 			drmModeFreeConnector(conn);
 			continue;
@@ -232,8 +276,8 @@ int modeset_prepare(int fd)
 
 		/* free connector data and link device into global list */
 		drmModeFreeConnector(conn);
-		dev->next = modeset_list;
-		modeset_list = dev;
+		dev->next = *list_for(fd);
+		*list_for(fd) = dev;
 	}
 
 	/* free resources again */
@@ -304,6 +348,206 @@ modeset_conn_has_edid(int fd, drmModeConnector *conn)
  *     render our graphics and then the CRTC can scan-out this data from the
  *     framebuffer onto the monitor.
  */
+
+/* CVT 1.2 timing, normal blanking, 60 Hz, no margins or interlace. */
+static void
+modeset_cvt_mode(drmModeModeInfo *m, int hdisplay, int vdisplay)
+{
+	const double kRate = 60.0;
+	const int kMinVPorch = 3;
+	const double kMinVsyncBp = 550.0;
+	const double kC = 30.0, kM = 300.0;
+	int vsync;
+	const int width = hdisplay;
+
+	/* Timings use the 8-aligned width; the visible width stays exact. */
+	hdisplay -= hdisplay % 8;
+	if (vdisplay * 4 / 3 == hdisplay)
+		vsync = 4;
+	else if (vdisplay * 16 / 9 == hdisplay)
+		vsync = 5;
+	else if (vdisplay * 16 / 10 == hdisplay)
+		vsync = 6;
+	else if (vdisplay * 5 / 4 == hdisplay || vdisplay * 15 / 9 == hdisplay)
+		vsync = 7;
+	else
+		vsync = 10;
+
+	double hperiod = (1000000.0 / kRate - kMinVsyncBp)
+		/ (vdisplay + kMinVPorch);
+	int vsyncBp = (int)(kMinVsyncBp / hperiod) + 1;
+	if (vsyncBp < vsync + kMinVPorch)
+		vsyncBp = vsync + kMinVPorch;
+	int vtotal = vdisplay + vsyncBp + kMinVPorch;
+
+	double duty = kC - kM * hperiod / 1000.0;
+	if (duty < 20.0)
+		duty = 20.0;
+	int hblank = (int)(hdisplay * duty / (100.0 - duty) / 16.0) * 16;
+	int htotal = hdisplay + hblank;
+	int hsync = (int)(htotal * 8 / 100 / 8) * 8;
+	int hfront = hblank / 2 - hsync;
+
+	memset(m, 0, sizeof(*m));
+	m->clock = (uint32_t)(htotal / hperiod * 1000.0) / 250 * 250;
+	m->hdisplay = width;
+	m->hsync_start = hdisplay + hfront;
+	m->hsync_end = m->hsync_start + hsync;
+	m->htotal = htotal;
+	m->vdisplay = vdisplay;
+	m->vsync_start = vdisplay + kMinVPorch;
+	m->vsync_end = m->vsync_start + vsync;
+	m->vtotal = vtotal;
+	m->vrefresh = (uint32_t)(m->clock * 1000.0 / ((double)htotal * vtotal)
+		+ 0.5);
+	m->flags = DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_PVSYNC;
+	m->type = MODESET_TYPE_SYNTH;
+	snprintf(m->name, sizeof(m->name), "%dx%d", width, vdisplay);
+}
+
+
+int
+modeset_synth_modes(int fd, drmModeConnector *conn, drmModeModeInfo *out,
+	int max)
+{
+	static const struct { int w, h; } kSizes[] = {
+		{ 1280, 1024 }, { 1280, 800 }, { 1366, 768 }, { 1440, 900 },
+		{ 1600, 900 }, { 1680, 1050 }, { 1920, 1080 }
+	};
+
+	if (conn->connection != DRM_MODE_CONNECTED || conn->count_modes == 0
+			|| modeset_conn_has_edid(fd, conn))
+		return 0;
+
+	int count = 0;
+	for (size_t i = 0; i < sizeof(kSizes) / sizeof(kSizes[0]) && count < max;
+			i++) {
+		bool present = false;
+		for (int j = 0; j < conn->count_modes; j++) {
+			if (conn->modes[j].hdisplay == kSizes[i].w
+					&& conn->modes[j].vdisplay == kSizes[i].h)
+				present = true;
+		}
+		if (!present)
+			modeset_cvt_mode(&out[count++], kSizes[i].w, kSizes[i].h);
+	}
+	return count;
+}
+
+
+static uint32_t
+modeset_find_prop(int fd, uint32_t object, uint32_t type, const char *name)
+{
+	uint32_t id = 0;
+	drmModeObjectProperties *props = drmModeObjectGetProperties(fd, object,
+		type);
+	if (props == NULL)
+		return 0;
+	for (uint32_t i = 0; i < props->count_props && id == 0; i++) {
+		drmModePropertyRes *prop = drmModeGetProperty(fd, props->props[i]);
+		if (prop == NULL)
+			continue;
+		if (strcmp(prop->name, name) == 0)
+			id = prop->prop_id;
+		drmModeFreeProperty(prop);
+	}
+	drmModeFreeObjectProperties(props);
+	return id;
+}
+
+
+static void
+modeset_test_detach_planes(int fd, drmModeAtomicReq *req, uint32_t crtc)
+{
+	drmModePlaneRes *res = drmModeGetPlaneResources(fd);
+	if (res == NULL)
+		return;
+	for (uint32_t i = 0; i < res->count_planes; i++) {
+		uint32_t id = res->planes[i];
+		drmModePlane *plane = drmModeGetPlane(fd, id);
+		if (plane == NULL)
+			continue;
+		if (plane->crtc_id == crtc) {
+			uint32_t fb = modeset_find_prop(fd, id, DRM_MODE_OBJECT_PLANE,
+				"FB_ID");
+			uint32_t pc = modeset_find_prop(fd, id, DRM_MODE_OBJECT_PLANE,
+				"CRTC_ID");
+			if (fb && pc) {
+				drmModeAtomicAddProperty(req, id, fb, 0);
+				drmModeAtomicAddProperty(req, id, pc, 0);
+			}
+		}
+		drmModeFreePlane(plane);
+	}
+	drmModeFreePlaneResources(res);
+}
+
+
+int
+modeset_test_mode(int fd, uint32_t connector, uint32_t crtc,
+	const drmModeModeInfo *mode)
+{
+	if (drmSetClientCap(fd, DRM_CLIENT_CAP_ATOMIC, 1) != 0)
+		return 0;
+
+	uint32_t connCrtc = modeset_find_prop(fd, connector,
+		DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID");
+	uint32_t active = modeset_find_prop(fd, crtc, DRM_MODE_OBJECT_CRTC,
+		"ACTIVE");
+	uint32_t modeId = modeset_find_prop(fd, crtc, DRM_MODE_OBJECT_CRTC,
+		"MODE_ID");
+	if (!connCrtc || !active || !modeId)
+		return 0;
+
+	uint32_t blob = 0;
+	if (drmModeCreatePropertyBlob(fd, mode, sizeof(*mode), &blob) != 0)
+		return 0;
+
+	int ret = -ENOMEM;
+	drmModeAtomicReq *req = drmModeAtomicAlloc();
+	if (req != NULL) {
+		drmModeAtomicAddProperty(req, connector, connCrtc, crtc);
+		drmModeAtomicAddProperty(req, crtc, active, 1);
+		drmModeAtomicAddProperty(req, crtc, modeId, blob);
+		/* Older Intel needs the primary to cover the CRTC: test planeless. */
+		modeset_test_detach_planes(fd, req, crtc);
+		ret = drmModeAtomicCommit(fd, req, DRM_MODE_ATOMIC_TEST_ONLY
+			| DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
+		drmModeAtomicFree(req);
+	}
+	drmModeDestroyPropertyBlob(fd, blob);
+	return ret;
+}
+
+
+
+/* True when the pick for this connector differs from the one last logged. */
+static bool
+modeset_pick_changed(uint32_t connector, int w, int h, int count)
+{
+	static struct { uint32_t conn; int w, h, count; } sSeen[8];
+	static int sUsed;
+
+	for (int i = 0; i < sUsed; i++) {
+		if (sSeen[i].conn != connector)
+			continue;
+		if (sSeen[i].w == w && sSeen[i].h == h && sSeen[i].count == count)
+			return false;
+		sSeen[i].w = w;
+		sSeen[i].h = h;
+		sSeen[i].count = count;
+		return true;
+	}
+	if (sUsed < 8) {
+		sSeen[sUsed].conn = connector;
+		sSeen[sUsed].w = w;
+		sSeen[sUsed].h = h;
+		sSeen[sUsed].count = count;
+		sUsed++;
+	}
+	return true;
+}
+
 
 /* Mode policy shared by modeset_setup_dev() and GetPreferredMode(). The
  * floor/ladder below only applies without EDID, since an EDID-less output
@@ -390,9 +634,12 @@ modeset_pick_mode(int fd, drmModeConnector *conn)
 				conn->count_modes);
 		} else if (picked->hdisplay >= MODESET_FALLBACK_MIN_W
 				&& picked->vdisplay >= MODESET_FALLBACK_MIN_H) {
-			fprintf(stderr, "untrusted mode list; picked smallest "
-				"above %dx%d of %d modes\n", MODESET_FALLBACK_MIN_W,
-				MODESET_FALLBACK_MIN_H, conn->count_modes);
+			if (modeset_pick_changed(conn->connector_id, picked->hdisplay,
+					picked->vdisplay, conn->count_modes)) {
+				fprintf(stderr, "untrusted mode list; picked smallest "
+					"above %dx%d of %d modes\n", MODESET_FALLBACK_MIN_W,
+					MODESET_FALLBACK_MIN_H, conn->count_modes);
+			}
 		}
 	}
 
@@ -415,15 +662,6 @@ int modeset_setup_dev(int fd, drmModeRes *res, drmModeConnector *conn,
 		fprintf(stderr, "no valid mode for connector %u\n",
 			conn->connector_id);
 		return -EFAULT;
-	}
-
-	for (int i = 0; i < conn->count_modes; i++) {
-		fprintf(stderr, "mode %ux%u%s%s\n",
-			conn->modes[i].hdisplay, conn->modes[i].vdisplay,
-			(conn->modes[i].type & DRM_MODE_TYPE_PREFERRED)
-				? " [preferred]" : "",
-			(conn->modes[i].type & DRM_MODE_TYPE_USERDEF)
-				? " [cmdline]" : "");
 	}
 
 	const drmModeModeInfo* picked = modeset_pick_mode(fd, conn);
@@ -497,7 +735,7 @@ int modeset_find_crtc(int fd, drmModeRes *res, drmModeConnector *conn,
 	if (enc) {
 		if (enc->crtc_id) {
 			crtc = enc->crtc_id;
-			for (iter = modeset_list; iter; iter = iter->next) {
+			for (iter = *list_for(fd); iter; iter = iter->next) {
 				if (iter->crtc == crtc) {
 					crtc = 0;
 					break;
@@ -534,7 +772,7 @@ int modeset_find_crtc(int fd, drmModeRes *res, drmModeConnector *conn,
 
 			/* check that no other device already uses this CRTC */
 			crtc = res->crtcs[j];
-			for (iter = modeset_list; iter; iter = iter->next) {
+			for (iter = *list_for(fd); iter; iter = iter->next) {
 				if (iter->crtc == crtc) {
 					crtc = 0;
 					break;
@@ -656,7 +894,6 @@ int modeset_create_fb(int fd, struct modeset_dev *dev)
 		return -errno;
 	}
 
-	printf("offset %llu\n", (unsigned long long)mreq.offset);
 	dev->map = mmap(0, dev->size, PROT_READ | PROT_WRITE, MAP_SHARED,
 		        fd, mreq.offset);
 	if (dev->map == MAP_FAILED) {
@@ -953,6 +1190,7 @@ modeset_dev_create(int fd, uint32_t connector_id)
 	drmModeFreeResources(res);
 
 	if (ret != 0) {
+		free(dev->scanout_mods);
 		free(dev);
 		return NULL;
 	}
@@ -1016,6 +1254,7 @@ modeset_dev_destroy(int fd, struct modeset_dev* dev)
 		dev->cursor_handle = 0;
 	}
 
+	free(dev->scanout_mods);
 	free(dev);
 }
 
@@ -1026,7 +1265,7 @@ modeset_add_connector(int fd, uint32_t connector_id)
 	/* Already tracked: diff the reprobed mode instead of assuming
 	 * nothing changed. Does not mutate dev->* here, see header comment. */
 	struct modeset_dev* iter;
-	for (iter = modeset_list; iter; iter = iter->next) {
+	for (iter = *list_for(fd); iter; iter = iter->next) {
 		if (iter->conn != connector_id)
 			continue;
 
@@ -1058,8 +1297,8 @@ modeset_add_connector(int fd, uint32_t connector_id)
 	dev->saved_crtc = drmModeGetCrtc(fd, dev->crtc);
 	drmModeSetCrtc(fd, dev->crtc, dev->fb, 0, 0, &dev->conn, 1, &dev->mode);
 
-	dev->next = modeset_list;
-	modeset_list = dev;
+	dev->next = *list_for(fd);
+	*list_for(fd) = dev;
 
 	fprintf(stderr, "hotplug: added connector %u (%ux%u)\n",
 		connector_id, dev->width, dev->height);
@@ -1070,7 +1309,7 @@ modeset_add_connector(int fd, uint32_t connector_id)
 void
 modeset_remove_connector(int fd, uint32_t connector_id)
 {
-	struct modeset_dev** pp = &modeset_list;
+	struct modeset_dev** pp = list_for(fd);
 	while (*pp) {
 		if ((*pp)->conn == connector_id) {
 			struct modeset_dev* dev = *pp;
@@ -1093,10 +1332,11 @@ void modeset_cleanup(int fd)
 	struct modeset_dev *iter;
 	struct drm_mode_destroy_dumb dreq;
 
-	while (modeset_list) {
+	struct modeset_dev** head = list_for(fd);
+	while (*head) {
 		/* remove from global list */
-		iter = modeset_list;
-		modeset_list = iter->next;
+		iter = *head;
+		*head = iter->next;
 
 		/* restore saved CRTC configuration (only if we ever saved it
 		 * — early-init failures can leave saved_crtc NULL) */
@@ -1147,20 +1387,42 @@ void modeset_cleanup(int fd)
 		}
 
 		/* free allocated memory */
+		free(iter->scanout_mods);
 		free(iter);
 	}
 }
 
 
 #ifdef HAVE_GBM
-int
-modeset_create_gbm_fb(int fd, struct gbm_device* gbm,
-                      struct modeset_dev* dev, bool isBack)
+/* Scanout buffer of the primary plane's own modifiers, else the plain one. */
+static struct gbm_bo*
+create_scanout_bo(struct gbm_device* gbm, struct modeset_dev* dev)
 {
-	struct gbm_bo* bo = gbm_bo_create(gbm,
-		dev->width, dev->height,
-		GBM_FORMAT_XRGB8888,
-		GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING);
+	struct gbm_bo* bo = NULL;
+
+	if (dev->scanout_mods != NULL && dev->scanout_mod_count > 0) {
+		bo = gbm_bo_create_with_modifiers2(gbm, dev->width, dev->height,
+			GBM_FORMAT_XRGB8888, dev->scanout_mods, dev->scanout_mod_count,
+			GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING);
+	}
+	if (bo == NULL) {
+		bo = gbm_bo_create(gbm, dev->width, dev->height, GBM_FORMAT_XRGB8888,
+			GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING);
+	}
+	return bo;
+}
+
+
+/* Same per-device lock BufferAllocator takes around its gbm calls. */
+extern void buffer_allocator_lock(struct gbm_device* gbm);
+extern void buffer_allocator_unlock(struct gbm_device* gbm);
+
+
+static int
+create_gbm_fb_locked(int fd, struct gbm_device* gbm,
+                     struct modeset_dev* dev, bool isBack)
+{
+	struct gbm_bo* bo = create_scanout_bo(gbm, dev);
 
 	if (!bo) {
 		fprintf(stderr, "gbm_bo_create failed\n");
@@ -1230,14 +1492,11 @@ modeset_create_gbm_fb(int fd, struct gbm_device* gbm,
 }
 
 
-int
-modeset_create_render_fb(int fd, struct gbm_device* gbm,
-                       struct modeset_dev* dev)
+static int
+create_render_fb_locked(int fd, struct gbm_device* gbm,
+                        struct modeset_dev* dev)
 {
-	struct gbm_bo* bo = gbm_bo_create(gbm,
-		dev->width, dev->height,
-		GBM_FORMAT_XRGB8888,
-		GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING);
+	struct gbm_bo* bo = create_scanout_bo(gbm, dev);
 
 	if (!bo) {
 		fprintf(stderr, "gbm_bo_create failed for render buffer\n");
@@ -1294,6 +1553,28 @@ modeset_create_render_fb(int fd, struct gbm_device* gbm,
 	dev->render_map_data = map_data;
 
 	return 0;
+}
+
+
+int
+modeset_create_render_fb(int fd, struct gbm_device* gbm,
+                       struct modeset_dev* dev)
+{
+	buffer_allocator_lock(gbm);
+	int ret = create_render_fb_locked(fd, gbm, dev);
+	buffer_allocator_unlock(gbm);
+	return ret;
+}
+
+
+int
+modeset_create_gbm_fb(int fd, struct gbm_device* gbm,
+                      struct modeset_dev* dev, bool isBack)
+{
+	buffer_allocator_lock(gbm);
+	int ret = create_gbm_fb_locked(fd, gbm, dev, isBack);
+	buffer_allocator_unlock(gbm);
+	return ret;
 }
 #endif
 

@@ -2533,7 +2533,7 @@ FSDeleteFolder(BEntry* dirEntry, CopyLoopControl* loopControl,
 		if (status == kTrashCanceled)
 			return kTrashCanceled;
 
-		if (status != B_OK) {
+		if (status != B_OK && status != B_ENTRY_NOT_FOUND) {
 			loopControl->FileError(B_TRANSLATE_NOCOLLECT(
 					kFileDeleteErrorString), ref.name, status, false);
 		}
@@ -2781,43 +2781,87 @@ CalcItemsAndSize(CopyLoopControl* loopControl,
 
 
 // XDG Trash spec routing for the home volume.
-// Real trash lives at $XDG_DATA_HOME/Trash/{files,info}, defaulting to
-// ~/.local/share when that is unset. No filesystem trickery on Desktop —
-// the Trash icon is a synthetic pose injected by BPoseView::CreateTrashPose,
-// and Trash window content is aggregated from every volume via
-// BPoseView::AddTrashPoses (per the XDG spec, each volume has its own
-// trash; the UI unifies them).
+// Real trash lives at <user data>/Trash/{files,info}, the user data
+// directory coming from find_directory (which honors the XDG data-home
+// variable and otherwise defaults to ~/config/data). No filesystem
+// trickery on Desktop — the Trash icon is a synthetic pose injected by
+// BPoseView::CreateTrashPose, and Trash window content is aggregated
+// from every volume via BPoseView::AddTrashPoses (per the XDG spec,
+// each volume has its own trash; the UI unifies them).
 //
 // Other volumes (external mounts): <mount>/.Trash-<uid>/files/.
+
+// Stat first, create_directory walks from "/" on every call.
+static status_t
+_open_trash_dir(BDirectory* trashDir, const char* filesDir, const char* infoDir)
+{
+	struct stat st;
+	if (stat(filesDir, &st) != 0 || !S_ISDIR(st.st_mode)
+		|| stat(infoDir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+		if (create_directory(filesDir, 0700) != B_OK)
+			return B_IO_ERROR;
+		if (create_directory(infoDir, 0700) != B_OK)
+			return B_IO_ERROR;
+	}
+
+	return trashDir->SetTo(filesDir);
+}
+
+
+static void
+_link_spec_default_trash(const char* home, const char* trash)
+{
+	static bool sDone = false;
+	if (sDone)
+		return;
+	sDone = true;
+
+	BPath link(home, ".local/share/Trash");
+	if (link.InitCheck() != B_OK || strcmp(link.Path(), trash) == 0)
+		return;
+
+	struct stat st;
+	if (lstat(link.Path(), &st) == 0) {
+		if (!S_ISDIR(st.st_mode))
+			return;
+		BPath files(link.Path(), "files");
+		BPath info(link.Path(), "info");
+		rmdir(files.Path());
+		rmdir(info.Path());
+		if (rmdir(link.Path()) != 0)
+			return;
+	} else {
+		BPath parent;
+		if (link.GetParent(&parent) != B_OK
+			|| create_directory(parent.Path(), 0755) != B_OK) {
+			return;
+		}
+	}
+
+	symlink(trash, link.Path());
+}
+
 
 static status_t
 _get_home_trash_dir(BDirectory* trashDir)
 {
-	// The spec puts the home trash under $XDG_DATA_HOME, which janus points
-	// at $HOME/config/data. Fall back to the spec default when it is unset,
-	// so Tracker, trash(1) and gio all agree.
-	BPath dataHome;
-	const char* xdgDataHome = getenv("XDG_DATA_HOME");
-	if (xdgDataHome != NULL && xdgDataHome[0] == '/')
-		dataHome.SetTo(xdgDataHome);
-	else {
-		const char* home = getenv("HOME");
-		if (home == NULL || home[0] != '/')
-			return B_ENTRY_NOT_FOUND;
-		dataHome.SetTo(home, ".local/share");
-	}
-	if (dataHome.InitCheck() != B_OK)
+	const char* home = getenv("HOME");
+	if (home == NULL || home[0] != '/')
 		return B_ENTRY_NOT_FOUND;
 
-	BPath filesDir(dataHome.Path(), "Trash/files");
-	BPath infoDir(dataHome.Path(), "Trash/info");
+	BPath dataHome;
+	if (find_directory(B_USER_DATA_DIRECTORY, &dataHome) != B_OK)
+		return B_ENTRY_NOT_FOUND;
 
-	if (create_directory(filesDir.Path(), 0700) != B_OK)
-		return B_IO_ERROR;
-	if (create_directory(infoDir.Path(), 0700) != B_OK)
-		return B_IO_ERROR;
+	BPath trash(dataHome.Path(), "Trash");
+	BPath filesDir(trash.Path(), "files");
+	BPath infoDir(trash.Path(), "info");
 
-	return trashDir->SetTo(filesDir.Path());
+	status_t status = _open_trash_dir(trashDir, filesDir.Path(), infoDir.Path());
+	if (status == B_OK)
+		_link_spec_default_trash(home, trash.Path());
+
+	return status;
 }
 
 
@@ -2833,12 +2877,7 @@ _get_topdir_trash_dir(BDirectory* trashDir, dev_t dev)
 	BPath filesDir(perUser.String(), "files");
 	BPath infoDir(perUser.String(), "info");
 
-	if (create_directory(filesDir.Path(), 0700) != B_OK)
-		return B_IO_ERROR;
-	if (create_directory(infoDir.Path(), 0700) != B_OK)
-		return B_IO_ERROR;
-
-	return trashDir->SetTo(filesDir.Path());
+	return _open_trash_dir(trashDir, filesDir.Path(), infoDir.Path());
 }
 
 

@@ -25,6 +25,8 @@
 #include "ServerTokenSpace.h"
 
 #include <BitmapPrivate.h>
+#include <BufferAllocator.h>
+#include <GbmArea.h>
 #include <ObjectList.h>
 #include <video_overlay.h>
 
@@ -33,16 +35,152 @@
 #include <Bitmap.h>
 #include <Message.h>
 
+#ifdef HAVE_GBM
+#include <gbm.h>
+#endif
+
 #include <new>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
+using BPrivate::BufferAllocator;
+using namespace BPrivate;
 using std::nothrow;
 
 
 //! The one and only bitmap manager for the server, created by the AppServer
 BitmapManager *gBitmapManager = NULL;
+
+
+#ifdef HAVE_GBM
+/*!	Attempts to back the bitmap with a GBM buffer object: CPU mapped for
+	the server, dma-buf exported into a cloneable area so the client
+	maps the very same pages through the ordinary bitmap area protocol.
+	Returns the buffer pointer on success (and hands the GbmMemory to
+	the caller), or NULL when any step fails — including devices that
+	cannot give a linear, CPU mappable buffer — so the caller can fall
+	through to the shared-memory path. The flag stays a hint.
+*/
+static uint8*
+_AllocateGbmBuffer(struct gbm_device* device, ServerBitmap* bitmap,
+	GbmMemory** _memory, uint32* _stride, bool scanout,
+	const uint64* modifiers, int32 modifierCount)
+{
+	if (device == NULL)
+		return NULL;
+
+	BufferAllocator* allocator = BufferAllocator::For(device);
+	if (allocator == NULL)
+		return NULL;
+
+	uint32 format;
+	switch (bitmap->ColorSpace()) {
+		case B_RGBA32:
+			// BGRA byte order in memory on little endian
+			format = GBM_FORMAT_ARGB8888;
+			break;
+		case B_RGB32:
+			format = GBM_FORMAT_XRGB8888;
+			break;
+		default:
+			// No GBM format for this color space; fall through
+			return NULL;
+	}
+
+	int32 width = bitmap->Width();
+	int32 height = bitmap->Height();
+	if (width <= 0 || height <= 0)
+		return NULL;
+
+	// Bitmaps the client maps stay linear: the server blitters and the
+	// client CPU access go through the pages. Only a GPU-only buffer is
+	// given a modifier list. SCANOUT lets planes take it, but pins a
+	// linear one to VRAM on discrete cards, slow for the CPU to read.
+	const bool gpuOnly = modifiers != NULL && modifierCount > 0;
+	uint32 usage = gpuOnly ? kBufferUsageRender : kBufferUsageCpu;
+	if (scanout)
+		usage |= kBufferUsageScanout;
+	struct gbm_bo* bo = allocator->Allocate(width, height, format,
+		gpuOnly ? modifiers : NULL, gpuOnly ? modifierCount : 0, usage);
+	if (bo == NULL)
+		return NULL;
+
+	const bool linear = BufferAllocator::IsLinear(bo);
+	if (!linear && !gpuOnly) {
+		static bool reported = false;
+		if (!reported) {
+			reported = true;
+			fprintf(stderr, "app_server: gbm buffer modifier %#llx is not "
+				"linear\n", (unsigned long long)gbm_bo_get_modifier(bo));
+		}
+	}
+
+	// A tiled buffer is never mapped here: the readers detile through
+	// the allocator.
+	uint32 stride = 0;
+	void* mapData = NULL;
+	if (linear) {
+		void* map = BufferAllocator::Map(bo, 0, 0, (uint32)width,
+			(uint32)height, true, &stride, &mapData);
+		if (map == NULL) {
+			BufferAllocator::Destroy(bo);
+			return NULL;
+		}
+	}
+
+	int fd = BufferAllocator::Export(bo);
+	if (fd < 0) {
+		if (mapData != NULL)
+			BufferAllocator::Unmap(bo, mapData);
+		BufferAllocator::Destroy(bo);
+		return NULL;
+	}
+
+	// The map's stride belongs to its copy; the pages use the bo's own.
+	stride = gbm_bo_get_stride(bo);
+	size_t size = (size_t)stride * (size_t)height;
+	if (!linear) {
+		off_t total = lseek(fd, 0, SEEK_END);
+		if (total > 0 && (size_t)total > size)
+			size = (size_t)total;
+	}
+	void* areaBase = NULL;
+	area_id area = _kern_create_gbm_area("bitmap gbm buffer", &areaBase,
+		B_ANY_ADDRESS, size, B_NO_LOCK,
+		B_READ_AREA | B_WRITE_AREA | B_CLONEABLE_AREA, fd);
+
+	// The area keeps its own reference on the dma-buf
+	close(fd);
+
+	if (area < B_OK) {
+		if (mapData != NULL)
+			BufferAllocator::Unmap(bo, mapData);
+		BufferAllocator::Destroy(bo);
+		return NULL;
+	}
+
+	GbmMemory* memory = new(std::nothrow) GbmMemory;
+	// The painter reads the dma-buf pages themselves; the gbm map may be
+	// a private copy the GPU never writes.
+	uint8* base = (uint8*)areaBase;
+	if (memory == NULL || memory->Adopt(bo, area, base, mapData) != B_OK) {
+		delete memory;
+		delete_area(area);
+		if (mapData != NULL)
+			BufferAllocator::Unmap(bo, mapData);
+		BufferAllocator::Destroy(bo);
+		return NULL;
+	}
+
+	// The device supplied stride may exceed the format minimum, the
+	// same way the overlay path adopts the hardware bytes-per-row.
+	*_stride = stride;
+	*_memory = memory;
+	return base;
+}
+#endif	// HAVE_GBM
 
 
 int
@@ -85,11 +223,11 @@ BitmapManager::~BitmapManager()
 ServerBitmap*
 BitmapManager::CreateBitmap(ClientMemoryAllocator* allocator,
 	HWInterface& hwInterface, BRect bounds, color_space space, uint32 flags,
-	int32 bytesPerRow, int32 screen, uint8* _allocationFlags)
+	int32 bytesPerRow, int32 screen, uint8* _allocationFlags,
+	const BRect* desktopFrame, bool scanout, const uint64* modifiers,
+	int32 modifierCount)
 {
 	BAutolock locker(fLock);
-	if (!locker.IsLocked())
-		return NULL;
 
 	overlay_token overlayToken = NULL;
 
@@ -116,7 +254,39 @@ BitmapManager::CreateBitmap(ClientMemoryAllocator* allocator,
 
 	uint8* buffer = NULL;
 
-	if (flags & B_BITMAP_WILL_OVERLAY) {
+#ifdef HAVE_GBM
+	// GBM-backed bitmap (zero-copy dma-buf pages mapped into the client
+	// through the ordinary area protocol). Any failure leaves buffer
+	// NULL and the allocation falls through to the paths below, so the
+	// flag is a hint, never a hard requirement.
+	GbmMemory* gbmMemory = NULL;
+	if ((flags & B_BITMAP_SUPPORTS_GBM) != 0
+		&& (flags & B_BITMAP_WILL_OVERLAY) == 0) {
+		uint32 gbmStride = 0;
+		// On the card that scans the frame out; any failure there falls
+		// back to the first card.
+		struct gbm_device* first = hwInterface.GbmDevice();
+		struct gbm_device* device = desktopFrame != NULL
+			? hwInterface.GbmDeviceFor(*desktopFrame) : first;
+		buffer = _AllocateGbmBuffer(device, bitmap, &gbmMemory, &gbmStride,
+			scanout, modifiers, modifierCount);
+		if (buffer == NULL && device != first) {
+			buffer = _AllocateGbmBuffer(first, bitmap, &gbmMemory,
+				&gbmStride, scanout, NULL, 0);
+		}
+		if (buffer != NULL) {
+			bitmap->fMemory = gbmMemory;
+			bitmap->fBytesPerRow = (int32)gbmStride;
+
+			if (_allocationFlags)
+				*_allocationFlags = kGbm;
+		}
+	}
+#endif
+
+	if (buffer != NULL) {
+		// already backed above (GBM path)
+	} else if (flags & B_BITMAP_WILL_OVERLAY) {
 		Overlay* overlay = new(std::nothrow) Overlay(hwInterface, bitmap,
 			overlayToken);
 
@@ -178,8 +348,12 @@ BitmapManager::CreateBitmap(ClientMemoryAllocator* allocator,
 		// NOTE: the client handles clearing to white in case the flags
 		// indicate this is needed
 	} else {
-		// Allocation failed for buffer or bitmap list
-		free(buffer);
+		// Allocation failed for buffer or bitmap list. Only the
+		// plain heap path owns a malloc'd buffer; area- and
+		// GBM-backed buffers are released with their memory object
+		// when the bitmap is deleted.
+		if (bitmap->fMemory == NULL)
+			free(buffer);
 		delete bitmap;
 		bitmap = NULL;
 	}
@@ -193,8 +367,6 @@ BitmapManager::CloneFromClient(area_id clientArea, size_t areaOffset,
 	BRect bounds, color_space space, uint32 flags, int32 bytesPerRow)
 {
 	BAutolock locker(fLock);
-	if (!locker.IsLocked())
-		return NULL;
 	BReference<ServerBitmap> bitmap(new(std::nothrow) ServerBitmap(bounds, space, flags,
 		bytesPerRow), true);
 	if (bitmap == NULL)
@@ -217,14 +389,81 @@ BitmapManager::CloneFromClient(area_id clientArea, size_t areaOffset,
 }
 
 
+ServerBitmap*
+BitmapManager::ImportDmabuf(HWInterface& hwInterface, int fd, int32 width,
+	int32 height, uint32 fourcc, uint32 stride, uint32 offset,
+	uint64 modifier, const BRect& where)
+{
+#ifdef HAVE_GBM
+	struct gbm_device* device = hwInterface.GbmDeviceFor(where);
+	BufferAllocator* allocator = BufferAllocator::For(device);
+	if (allocator == NULL || width <= 0 || height <= 0)
+		return NULL;
+
+	struct gbm_bo* bo = allocator->Import(fd, width, height, fourcc, stride,
+		offset, modifier, kBufferUsageRender | kBufferUsageScanout);
+	// An implicit tiled layout may not scan out; the GPU still composes it.
+	if (bo == NULL) {
+		bo = allocator->Import(fd, width, height, fourcc, stride, offset,
+			modifier, kBufferUsageRender);
+	}
+	if (bo == NULL)
+		return NULL;
+
+	// A buffer the CPU cannot map, or whose layout is not linear, is kept
+	// without pages, shown by the GPU or read through the allocator.
+	const off_t size = modifier == kBufferModifierLinear
+		? lseek(fd, 0, SEEK_END) : 0;
+	void* base = NULL;
+	area_id area = size > 0 ? _kern_create_gbm_area("imported dmabuf", &base,
+		B_ANY_ADDRESS, (size_t)size, B_NO_LOCK,
+		B_READ_AREA | B_WRITE_AREA | B_CLONEABLE_AREA, fd) : B_ERROR;
+	if (area < B_OK) {
+		if (gbm_bo_get_modifier(bo) == kBufferModifierLinear) {
+			BufferAllocator::Destroy(bo);
+			return NULL;
+		}
+		area = -1;
+		base = NULL;
+	}
+
+	GbmMemory* memory = new(std::nothrow) GbmMemory;
+	if (memory == NULL || memory->Adopt(bo, area, (uint8*)base, NULL) != B_OK) {
+		delete memory;
+		if (area >= B_OK)
+			delete_area(area);
+		BufferAllocator::Destroy(bo);
+		return NULL;
+	}
+	memory->KeepModifier();
+
+	BAutolock locker(fLock);
+	ServerBitmap* bitmap = new(std::nothrow) ServerBitmap(
+		BRect(0, 0, width - 1, height - 1), B_RGB32, B_BITMAP_SUPPORTS_GBM,
+		stride);
+	if (bitmap == NULL || !fBitmapList.AddItem(bitmap)) {
+		delete bitmap;
+		delete memory;
+		return NULL;
+	}
+
+	bitmap->fMemory = memory;
+	bitmap->fBytesPerRow = (int32)stride;
+	bitmap->fBuffer = base != NULL ? (uint8*)base + offset : NULL;
+	bitmap->fToken = gTokenSpace.NewToken(kBitmapToken, bitmap);
+	return bitmap;
+#else
+	return NULL;
+#endif
+}
+
+
 /*!	\brief Called when a ServerBitmap is deleted.
 */
 void
 BitmapManager::BitmapRemoved(ServerBitmap* bitmap)
 {
 	BAutolock locker(fLock);
-	if (!locker.IsLocked())
-		return;
 
 	gTokenSpace.RemoveToken(bitmap->Token());
 
@@ -239,8 +478,6 @@ void
 BitmapManager::SuspendOverlays()
 {
 	BAutolock locker(fLock);
-	if (!locker.IsLocked())
-		return;
 
 	// first, tell all applications owning an overlay to release their locks
 
@@ -267,8 +504,6 @@ void
 BitmapManager::ResumeOverlays()
 {
 	BAutolock locker(fLock);
-	if (!locker.IsLocked())
-		return;
 
 	// first, tell all applications owning an overlay that
 	// they can reacquire their locks

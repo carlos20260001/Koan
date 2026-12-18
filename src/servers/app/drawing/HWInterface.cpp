@@ -10,16 +10,21 @@
 
 #include "HWInterface.h"
 
+#include "DisplayProfile.h"
+
 #include <new>
 #include <Autolock.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <OS.h>
 
 #include <vesa/vesa_info.h>
 
 #include "drawing_support.h"
+
+#include <Autolock.h>
 
 #include "DrawingEngine.h"
 #include "GlobalSubpixelSettings.h"
@@ -49,6 +54,13 @@ HWInterface::HWInterface()
 	fFloatingOverlaysLock("floating overlays lock"),
 	fStaleLock("stale drawing buffer"),
 	fHasStale(0),
+	fPublishLock("publish lock"),
+	fDefersPublish(false),
+	fTracePublish(false),
+	fStatRects(0),
+	fStatBatches(0),
+	fStatTimeouts(0),
+	fStatBatchTimeouts(0),
 	fCursor(NULL),
 	fDragBitmap(NULL),
 	fDragBitmapOffset(0, 0),
@@ -291,12 +303,16 @@ void
 HWInterface::SetDragBitmap(const ServerBitmap* bitmap,
 	const BPoint& offsetFromCursor)
 {
+	// The old cursor area, the new image and its redraw show as one frame.
+	const bool batch = BeginPublishBatch();
 	if (fFloatingOverlaysLock.Lock()) {
 		fDragBitmap.SetTo((ServerBitmap*)bitmap, false);
 		fDragBitmapOffset = offsetFromCursor;
 		_AdoptDragBitmap();
 		fFloatingOverlaysLock.Unlock();
 	}
+	if (batch)
+		FinishPublishBatch();
 }
 
 
@@ -432,6 +448,71 @@ HWInterface::DrawingBuffer() const
 }
 
 
+// Invalidations of the thread inside a drawing batch.
+static __thread HWInterface* sBatchOwner = NULL;
+static __thread BRegion* sBatch = NULL;
+// How the publish in progress on this thread was reached.
+static __thread const char* sPublishKind = NULL;
+
+
+void
+HWInterface::SetPublishKind(const char* kind)
+{
+	sPublishKind = kind;
+}
+
+
+// VOS_COMPOSE_HOLD_STATS: big publishes, and the same one twice in 20 ms.
+void
+HWInterface::_TracePublish(const BRect& frame, const char* kind)
+{
+	if (!fTracePublish || !frame.IsValid()
+		|| (frame.Width() + 1) * (frame.Height() + 1) < 10000)
+		return;
+
+	static BLocker sLock;
+	static bigtime_t sSecond = 0;
+	static int32 sLines = 0;
+	static BRect sLastFrame;
+	static bigtime_t sLastAt = 0;
+	static thread_id sLastThread = -1;
+
+	const bigtime_t now = system_time();
+	const thread_id thread = find_thread(NULL);
+
+	BAutolock locker(sLock);
+	const bool twice = sLastThread == thread && sLastFrame == frame
+		&& now - sLastAt < 20000;
+	const bigtime_t gap = now - sLastAt;
+	sLastFrame = frame;
+	sLastAt = now;
+	sLastThread = thread;
+	if (now - sSecond >= 1000000) {
+		sSecond = now;
+		sLines = 0;
+	}
+	if (sLines >= 20)
+		return;
+	sLines++;
+
+	// Looked up once per thread, only when a line is printed.
+	static __thread char sThreadName[32];
+	static __thread bool sThreadNamed = false;
+	if (!sThreadNamed) {
+		thread_info info;
+		if (get_thread_info(thread, &info) == B_OK)
+			strlcpy(sThreadName, info.name, sizeof(sThreadName));
+		sThreadNamed = true;
+	}
+	fprintf(stderr, "publish-big: %s thread=\"%s\" rect=(%d,%d,%d,%d) "
+		"kind=%s\n", twice ? "TWICE" : "once", sThreadName,
+		(int)frame.left, (int)frame.top, (int)frame.right, (int)frame.bottom,
+		kind != NULL ? kind : "direct");
+	if (twice)
+		fprintf(stderr, "publish-big: twice gap=%lldus\n", (long long)gap);
+}
+
+
 /*! The object needs to be already locked!
 */
 status_t
@@ -525,6 +606,27 @@ HWInterface::ForgetStale()
 status_t
 HWInterface::Invalidate(const BRect& frame)
 {
+	if (sBatchOwner == this && sBatch != NULL) {
+		if (sBatch->CountRects() > 64)
+			sBatch->Set(sBatch->Frame());
+		sBatch->Include(frame);
+		return B_OK;
+	}
+
+	BRegion rest(frame);
+	if (_HoldUpdating(frame, rest)) {
+		for (int32 i = 0; i < rest.CountRects(); i++)
+			_InvalidateNow(rest.RectAt(i));
+		return B_OK;
+	}
+
+	return _InvalidateNow(frame);
+}
+
+
+status_t
+HWInterface::_InvalidateNow(const BRect& frame)
+{
 	if (atomic_get(&fHasStale) != 0) {
 		// drawn into: the drawing buffer is the current one there
 		BAutolock _(fStaleLock);
@@ -532,11 +634,329 @@ HWInterface::Invalidate(const BRect& frame)
 		atomic_set(&fHasStale, fStaleRegion.CountRects() > 0 ? 1 : 0);
 	}
 	_NotifyFrameCommitted(frame);
+	_TracePublish(frame, sPublishKind);
 
 	if (IsDoubleBuffered())
 		return CopyBackToFront(frame);
 
 	return B_OK;
+}
+
+
+static const bigtime_t kUpdateHoldMax = 200000;
+
+
+// What other threads' updates are drawing is kept out of rest and held.
+bool
+HWInterface::_HoldUpdating(const BRect& frame, BRegion& rest)
+{
+	BAutolock locker(fPublishLock);
+	if (fUpdating.empty())
+		return false;
+	const bigtime_t now = system_time();
+	const thread_id thread = find_thread(NULL);
+	BRegion others;
+	for (std::map<const void*, UpdateHold>::iterator it = fUpdating.begin();
+			it != fUpdating.end(); ++it) {
+		if (it->second.thread != thread && now - it->second.at < kUpdateHoldMax)
+			others.Include(&it->second.region);
+	}
+	BRegion hit(frame);
+	hit.IntersectWith(&others);
+	if (hit.CountRects() == 0)
+		return false;
+	fHeld.Include(&hit);
+	rest.Exclude(&others);
+	return true;
+}
+
+
+void
+HWInterface::BeginUpdateRegion(const void* owner, const BRegion& region)
+{
+	if (!fDefersPublish)
+		return;
+	BAutolock locker(fPublishLock);
+	UpdateHold& hold = fUpdating[owner];
+	_ToBufferRegion(region, hold.region);
+	hold.thread = find_thread(NULL);
+	hold.at = system_time();
+	locker.Unlock();
+	WakePublisher();
+}
+
+
+// Parallel access held by the caller when publishing.
+void
+HWInterface::EndUpdateRegion(const void* owner, bool publish)
+{
+	BRegion ready;
+	{
+		BAutolock locker(fPublishLock);
+		std::map<const void*, UpdateHold>::iterator it = fUpdating.find(owner);
+		if (it == fUpdating.end())
+			return;
+		ready = fHeld;
+		ready.IntersectWith(&it->second.region);
+		fUpdating.erase(it);
+		for (it = fUpdating.begin(); it != fUpdating.end(); ++it)
+			ready.Exclude(&it->second.region);
+		fHeld.Exclude(&ready);
+	}
+	if (publish && ready.CountRects() > 0) {
+		sPublishKind = "update-held";
+		Publish(ready);
+		sPublishKind = NULL;
+	} else if (ready.CountRects() > 0) {
+		{
+			BAutolock locker(fPublishLock);
+			fHeld.Include(&ready);
+		}
+		WakePublisher();
+	}
+}
+
+
+/*!	\a region in desktop units as buffer pixels, rounded as the
+	DrawingEngine rounds what it draws (see DrawingEngine::_ScaleRegion()).
+	Publishing and Invalidate() work in buffer pixels.
+*/
+void
+HWInterface::_ToBufferRegion(const BRegion& region, BRegion& buffer) const
+{
+	if (fRenderScale == 100) {
+		buffer = region;
+		return;
+	}
+	const float scale = RenderScaleFactor();
+	buffer.MakeEmpty();
+	const int32 count = region.CountRects();
+	for (int32 i = 0; i < count; i++) {
+		clipping_rect r = region.RectAtInt(i);
+		r.left = (int32)floorf(r.left * scale);
+		r.top = (int32)floorf(r.top * scale);
+		r.right = (int32)floorf((r.right + 1) * scale) - 1;
+		r.bottom = (int32)floorf((r.bottom + 1) * scale) - 1;
+		buffer.Include(r);
+	}
+}
+
+
+status_t
+HWInterface::Publish(const BRegion& region)
+{
+	atomic_add(&fStatRects, region.CountRects());
+	return InvalidateRegion(region);
+}
+
+
+bigtime_t
+HWInterface::RefreshPeriod(const BRect& frame)
+{
+	display_mode mode;
+	GetMode(&mode);
+	if (mode.timing.pixel_clock == 0)
+		return 16667;
+	return (bigtime_t)((uint64)mode.timing.h_total * mode.timing.v_total
+		* 1000 / mode.timing.pixel_clock);
+}
+
+
+bool
+HWInterface::BeginPublishBatch()
+{
+	if (sBatch != NULL)
+		return false;
+	sBatch = new(nothrow) BRegion;
+	sBatchOwner = sBatch != NULL ? this : NULL;
+	if (sBatch == NULL)
+		return false;
+	atomic_add(&fStatBatches, 1);
+	return true;
+}
+
+
+// Parallel access held by the caller.
+void
+HWInterface::EndPublishBatch()
+{
+	if (sBatch == NULL || sBatchOwner != this)
+		return;
+	BRegion* region = sBatch;
+	sBatch = NULL;
+	sBatchOwner = NULL;
+	if (region->CountRects() > 0) {
+		const char* outer = sPublishKind;
+		if (outer == NULL)
+			sPublishKind = "batch-end";
+		Publish(*region);
+		sPublishKind = outer;
+	}
+	delete region;
+}
+
+
+void
+HWInterface::FinishPublishBatch()
+{
+	if (LockParallelAccess()) {
+		EndPublishBatch();
+		UnlockParallelAccess();
+	} else if (sBatchOwner == this && sBatch != NULL) {
+		delete sBatch;
+		sBatch = NULL;
+		sBatchOwner = NULL;
+	}
+}
+
+
+void
+HWInterface::DeferPublish(const void* owner, const BRegion& region,
+	bigtime_t maxAge)
+{
+	if (region.CountRects() == 0) {
+		CancelPublish(owner);
+		return;
+	}
+	// No output thread to expire it: publish at once, as legacy did.
+	if (!fDefersPublish) {
+		BRegion buffer;
+		_ToBufferRegion(region, buffer);
+		sPublishKind = "defer-now";
+		Publish(buffer);
+		sPublishKind = NULL;
+		return;
+	}
+	BAutolock locker(fPublishLock);
+	const bool fresh = fDeferred.find(owner) == fDeferred.end();
+	DeferredPublish& entry = fDeferred[owner];
+	_ToBufferRegion(region, entry.region);
+	// A merged entry keeps its age, so steady redraws cannot starve it.
+	if (fresh)
+		entry.at = system_time();
+	entry.maxAge = maxAge;
+	locker.Unlock();
+	WakePublisher();
+}
+
+
+// Parallel access held by the caller.
+void
+HWInterface::FlushPublish(const void* owner)
+{
+	BRegion region;
+	{
+		BAutolock locker(fPublishLock);
+		std::map<const void*, DeferredPublish>::iterator it
+			= fDeferred.find(owner);
+		if (it == fDeferred.end())
+			return;
+		region = it->second.region;
+		fDeferred.erase(it);
+	}
+	sPublishKind = "flush";
+	Publish(region);
+	sPublishKind = NULL;
+}
+
+
+void
+HWInterface::CancelPublish(const void* owner)
+{
+	BAutolock locker(fPublishLock);
+	fDeferred.erase(owner);
+}
+
+
+void
+HWInterface::ExpirePublishes()
+{
+	BRegion due;
+	{
+		BAutolock locker(fPublishLock);
+		const bigtime_t now = system_time();
+		for (std::map<const void*, DeferredPublish>::iterator it
+				= fDeferred.begin(); it != fDeferred.end();) {
+			if (now - it->second.at >= it->second.maxAge) {
+				due.Include(&it->second.region);
+				atomic_add(&fStatTimeouts, 1);
+				fDeferred.erase(it++);
+			} else
+				++it;
+		}
+		// Updates that never ended, and what they kept back.
+		BRegion live;
+		for (std::map<const void*, UpdateHold>::iterator it
+				= fUpdating.begin(); it != fUpdating.end();) {
+			if (now - it->second.at >= kUpdateHoldMax)
+				fUpdating.erase(it++);
+			else {
+				live.Include(&it->second.region);
+				++it;
+			}
+		}
+		BRegion free(fHeld);
+		free.Exclude(&live);
+		fHeld.Exclude(&free);
+		due.Include(&free);
+	}
+	if (due.CountRects() > 0) {
+		sPublishKind = "expire-timeout";
+		Publish(due);
+		sPublishKind = NULL;
+	}
+}
+
+
+bool
+HWInterface::HasDeferredPublish()
+{
+	BAutolock locker(fPublishLock);
+	return !fDeferred.empty() || !fUpdating.empty()
+		|| fHeld.CountRects() > 0;
+}
+
+
+bigtime_t
+HWInterface::NextPublishDeadline(bool* held)
+{
+	BAutolock locker(fPublishLock);
+	bigtime_t due = 0;
+	*held = false;
+	for (std::map<const void*, DeferredPublish>::iterator it
+			= fDeferred.begin(); it != fDeferred.end(); ++it) {
+		const bigtime_t at = it->second.at + it->second.maxAge;
+		if (due == 0 || at < due)
+			due = at;
+	}
+	for (std::map<const void*, UpdateHold>::iterator it
+			= fUpdating.begin(); it != fUpdating.end(); ++it) {
+		const bigtime_t at = it->second.at + kUpdateHoldMax;
+		if (due == 0 || at < due)
+			due = at;
+	}
+	if (fHeld.CountRects() > 0) {
+		*held = due == 0 || fDeferred.empty();
+		if (fUpdating.empty())
+			due = 1;
+	}
+	return due;
+}
+
+
+RenderingBuffer*
+HWInterface::PublishedBuffer() const
+{
+	return FrontBuffer();
+}
+
+
+void
+HWInterface::TakePublishStats(uint32& rects, uint32& batches, uint32& timeouts)
+{
+	rects = (uint32)atomic_get_and_set(&fStatRects, 0);
+	batches = (uint32)atomic_get_and_set(&fStatBatches, 0);
+	timeouts = (uint32)atomic_get_and_set(&fStatTimeouts, 0);
 }
 
 
@@ -619,6 +1039,59 @@ HWInterface::AcquireOverlayChannel()
 
 void
 HWInterface::ReleaseOverlayChannel(overlay_token token)
+{
+}
+
+
+status_t
+HWInterface::AcquireOverlayPlane(color_space /*space*/, uint32 /*width*/,
+	uint32 /*height*/, OverlayPlane** _plane)
+{
+	if (_plane != NULL)
+		*_plane = NULL;
+	return B_UNSUPPORTED;
+}
+
+
+status_t
+HWInterface::AcquireOverlayPlaneForBitmap(ServerBitmap* /*bitmap*/,
+	OverlayPlane** _plane, const BRect& /*destination*/)
+{
+	if (_plane != NULL)
+		*_plane = NULL;
+	return B_UNSUPPORTED;
+}
+
+
+void
+HWInterface::ReleaseOverlayPlane(OverlayPlane* /*plane*/)
+{
+}
+
+
+status_t
+HWInterface::AcquireComposeForBitmap(ServerBitmap* /*bitmap*/,
+	OverlayPlane** _plane, const BRect& /*destination*/,
+	const BRegion& /*visible*/)
+{
+	if (_plane != NULL)
+		*_plane = NULL;
+	return B_UNSUPPORTED;
+}
+
+
+status_t
+HWInterface::AcquireScanoutForBitmap(ServerBitmap* /*bitmap*/,
+	OverlayPlane** _plane, const BRect& /*destination*/)
+{
+	if (_plane != NULL)
+		*_plane = NULL;
+	return B_UNSUPPORTED;
+}
+
+
+void
+HWInterface::ReleaseScanout(OverlayPlane* /*plane*/)
 {
 }
 
@@ -1585,3 +2058,59 @@ HWInterface::_IsValidMode(const display_mode& mode)
 	return true;
 }
 
+
+
+void
+HWInterface::GetDisplayPolicy(DisplayPolicy& policy)
+{
+	policy.swapChains = false;
+	policy.swapChainsReason = "backend has no buffer allocator";
+	policy.singleOutput = false;
+	policy.singleOutputReason = "backend drives one output";
+}
+
+
+bool
+HWInterface::SwapChainsEnabled()
+{
+	DisplayPolicy policy;
+	GetDisplayPolicy(policy);
+	return policy.swapChains;
+}
+
+
+void
+HWInterface::GetDisplayProfile(DisplayProfile& profile)
+{
+	GetDisplayPolicy(profile.policy);
+	display_mode mode;
+	GetMode(&mode);
+	DisplayOutputProfile output;
+	output.connector = 0;
+	output.crtc = 0;
+	output.gpu = 0;
+	output.connected = true;
+	output.disabled = false;
+	output.first = true;
+	output.internal = IsInternalPanel();
+	output.x = (int32)Origin().x;
+	output.y = (int32)Origin().y;
+	output.width = mode.virtual_width;
+	output.height = mode.virtual_height;
+	const uint32 total = (uint32)mode.timing.h_total * mode.timing.v_total;
+	output.refresh = total > 0 ? mode.timing.pixel_clock * 1000.0f / total : 0;
+	output.period = RefreshPeriod(BRect());
+	output.vrrCapable = VariableRefreshSupported();
+	output.vrrEnabled = false;
+	output.vrrMin = output.vrrMax = 0;
+	output.cursorPlane = false;
+	GetConnectorName(output.name);
+	profile.outputs.push_back(output);
+
+	BAutolock locker(fPublishLock);
+	profile.publish.deferred = fDefersPublish;
+	profile.publish.rects = (uint32)fStatRects;
+	profile.publish.batches = (uint32)fStatBatches;
+	profile.publish.timeouts = (uint32)fStatTimeouts;
+	profile.publish.pending = (uint32)fDeferred.size();
+}

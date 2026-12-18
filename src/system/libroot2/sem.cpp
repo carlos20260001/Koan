@@ -33,6 +33,7 @@ const int32 kDeadCount = INT32_MIN;
 struct SemSlot {
 	std::atomic<uint64_t>	ctl;
 	std::atomic<int32>		waiters;
+	std::atomic<int32>		bigWaiters;
 	std::atomic<int32>		holder;
 	int32					nextFree;
 	char					name[B_OS_NAME_LENGTH];
@@ -133,17 +134,27 @@ count_for_user(SemSlot* slot, uint64_t ctl)
 struct WaiterRef {
 	SemSlot*	slot;
 	bool		registered;
+	bool		big;
 
-	WaiterRef(SemSlot* slot) : slot(slot), registered(false) {}
+	WaiterRef(SemSlot* slot, bool big)
+		: slot(slot), registered(false), big(big) {}
 	~WaiterRef()
 	{
-		if (registered)
-			slot->waiters.fetch_sub(1);
+		if (registered) {
+			int32 others = slot->waiters.fetch_sub(1) - 1;
+			if (big)
+				slot->bigWaiters.fetch_sub(1);
+			// A wake we did not consume must reach the next waiter.
+			if (others > 0 && count_of(slot->ctl.load()) > 0)
+				futex_wake(futex_word(slot), 1);
+		}
 	}
 	void Register()
 	{
 		registered = true;
 		slot->waiters.fetch_add(1);
+		if (big)
+			slot->bigWaiters.fetch_add(1);
 	}
 };
 
@@ -157,8 +168,10 @@ BKernelPrivate::ReinitSemsAfterFork()
 	int32 used = sUsed.load();
 	for (int32 i = 0; i < used; i++) {
 		SemSlot* slot = slot_at(i);
-		if (slot != NULL)
+		if (slot != NULL) {
 			slot->waiters.store(0);
+			slot->bigWaiters.store(0);
+		}
 	}
 }
 
@@ -240,6 +253,42 @@ acquire_sem(sem_id id)
 }
 
 
+// Absolute CLOCK_MONOTONIC time for a system_time() (boottime) deadline.
+static bool
+monotonic_deadline(bigtime_t deadline, struct timespec* ts)
+{
+	struct timespec now;
+	if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+		return false;
+	bigtime_t left = deadline - system_time();
+	if (left < 0)
+		left = 0;
+	bigtime_t at = (bigtime_t)now.tv_sec * 1000000 + now.tv_nsec / 1000 + left;
+	ts->tv_sec = at / 1000000;
+	ts->tv_nsec = (at % 1000000) * 1000;
+	return true;
+}
+
+
+static status_t
+futex_wait_until(volatile int32* addr, int32 expected,
+	const struct timespec* until)
+{
+	int result = syscall(SYS_futex, (int*)addr,
+		FUTEX_WAIT_BITSET_PRIVATE, expected, until, NULL,
+		FUTEX_BITSET_MATCH_ANY);
+	if (result == 0)
+		return B_OK;
+	if (errno == ETIMEDOUT)
+		return B_TIMED_OUT;
+	if (errno == EINTR)
+		return B_INTERRUPTED;
+	if (errno == EAGAIN)
+		return B_BUSY;
+	return B_ERROR;
+}
+
+
 status_t
 acquire_sem_etc(sem_id id, int32 count, uint32 flags, bigtime_t timeout)
 {
@@ -261,7 +310,12 @@ acquire_sem_etc(sem_id id, int32 count, uint32 flags, bigtime_t timeout)
 			deadline = 1;
 	}
 
-	WaiterRef waiter(slot);
+	struct timespec until;
+	if (deadline != 0 && !monotonic_deadline(deadline, &until))
+		deadline = 0;
+	bool absolute = deadline != 0;
+
+	WaiterRef waiter(slot, count > 1);
 	for (;;) {
 		uint64_t ctl = slot->ctl.load(std::memory_order_acquire);
 		if (state_of(ctl) != state)
@@ -287,18 +341,13 @@ acquire_sem_etc(sem_id id, int32 count, uint32 flags, bigtime_t timeout)
 			continue;
 		}
 
-		bigtime_t left = 0;
-		if (deadline != 0) {
-			left = futex_time_left(deadline);
-			if (left < 0)
-				return B_TIMED_OUT;
-		}
-
-		status_t status = futex_wait(futex_word(slot), available, left);
+		status_t status = absolute
+			? futex_wait_until(futex_word(slot), available, &until)
+			: futex_wait(futex_word(slot), available, 0);
 		if (status == B_INTERRUPTED && (flags & B_CAN_INTERRUPT) != 0)
 			return B_INTERRUPTED;
 		if (status == B_TIMED_OUT) {
-			if (deadline != 0)
+			if (absolute)
 				return B_TIMED_OUT;
 		} else if (futex_wait_failed(status))
 			return B_ERROR;
@@ -341,8 +390,14 @@ release_sem_etc(sem_id id, int32 count, uint32 flags)
 			break;
 	}
 
-	if (slot->waiters.load() > 0)
-		futex_wake_all(futex_word(slot));
+	// A multi-count waiter may need more than one release, wake all then.
+	int32 waiting = slot->waiters.load();
+	if (waiting > 0) {
+		if (slot->bigWaiters.load() > 0 || (flags & B_RELEASE_ALL) != 0)
+			futex_wake_all(futex_word(slot));
+		else
+			futex_wake(futex_word(slot), count < waiting ? count : waiting);
+	}
 	return B_OK;
 }
 

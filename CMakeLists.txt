@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25 FATAL_ERROR)
 
-project(VOS VERSION 0.6.3 LANGUAGES CXX C)
+project(VOS VERSION 0.7.0 LANGUAGES CXX C)
 
 # Every install() that predates the component split, and every one in src/,
 # omits COMPONENT. Without a default they land in "Unspecified" and CPack
@@ -43,6 +43,22 @@ VOS_WITH_WLROOTS=${_vos_with_wlroots}
 message(STATUS "Build config written to: ${CMAKE_BINARY_DIR}/buildconfig.conf")
 
 include(build/engine.cmake)
+
+# The Catch2 unit tests in src/tests2 are built for Debug builds that have Catch2, and for
+# any other build type when configured with --tests (-DBUILD_TESTS=ON), so
+# that CI can build them without a full Debug build.
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+	find_package(Catch2 3 QUIET)
+	set(_build_tests_default ${Catch2_FOUND})
+else()
+	set(_build_tests_default OFF)
+endif()
+
+option(BUILD_TESTS "Build the unit tests" ${_build_tests_default})
+
+if(BUILD_TESTS)
+	enable_testing()
+endif()
 
 add_subdirectory(src)
 

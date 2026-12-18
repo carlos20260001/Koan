@@ -41,8 +41,8 @@ class BMessage;
 class TRoster;
 
 struct recent_entry {
-	recent_entry(const entry_ref *ref, const char *appSig, uint32 index);
-	entry_ref ref;
+	recent_entry(const char *path, const char *appSig, uint32 index);
+	std::string path;
 	std::string sig;
 	uint32 index;
 private:

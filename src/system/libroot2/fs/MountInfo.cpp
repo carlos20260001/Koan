@@ -254,17 +254,36 @@ find_by_dev(const MountEntryList& list, dev_t dev, bool statDev)
 }
 
 
+static bool
+entry_is_live(const MountEntry& e)
+{
+	struct stat st;
+	return stat(e.mount_point.String(), &st) == 0 && st.st_dev == e.stat_dev;
+}
+
+
 bool
 MountInfo::FindByDev(dev_t dev, MountEntry* out)
 {
-	auto snap = Snapshot();
 	// Exact mountinfo dev first, so a lookup that already worked returns the
 	// same entry; stat(2) devs are only consulted when that found nothing.
 	// btrfs subvolumes carry a per-subvolume anon dev from stat(2) that
 	// never shows up in mountinfo.
+	auto snap = Snapshot();
 	const MountEntry* entry = find_by_dev(*snap, dev, false);
 	if (entry == NULL)
 		entry = find_by_dev(*snap, dev, true);
+	if (entry == NULL || !entry_is_live(*entry)) {
+		// also when the entry is stale: the volume was unmounted since
+		// Only disk_monitor invalidates the snapshot, and not every process
+		// runs one (the registrar does not): a volume mounted after the
+		// snapshot was taken is unknown until it is reloaded.
+		Invalidate();
+		snap = Snapshot();
+		entry = find_by_dev(*snap, dev, false);
+		if (entry == NULL)
+			entry = find_by_dev(*snap, dev, true);
+	}
 	if (entry == NULL)
 		return false;
 	if (out)

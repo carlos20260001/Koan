@@ -10,8 +10,9 @@
 #include <SupportDefs.h>
 
 
-/* Reader/writer futex lock. Writers nest and may also read. Readers do not
- * nest and cannot upgrade, a reader that waits on a writer deadlocks. */
+/* Reader/writer futex lock. Writers nest and may also read. Readers nest
+ * per thread and unlock on the thread that locked, but cannot upgrade: a
+ * reader that waits on a writer deadlocks. */
 class BRWLocker {
 public:
 							BRWLocker();
@@ -68,18 +69,19 @@ private:
 
 class AutoWriteLocker {
 public:
+	// A NULL lock is not locked, as with legacy AutoLocker.
 	AutoWriteLocker(BRWLocker* lock)
 		:
-		fLock(*lock)
+		fLock(lock),
+		fLocked(lock != NULL && lock->WriteLock())
 	{
-		fLocked = fLock.WriteLock();
 	}
 
 	AutoWriteLocker(BRWLocker& lock)
 		:
-		fLock(lock)
+		fLock(&lock),
+		fLocked(lock.WriteLock())
 	{
-		fLocked = fLock.WriteLock();
 	}
 
 	~AutoWriteLocker()
@@ -95,31 +97,32 @@ public:
 	void Unlock()
 	{
 		if (fLocked) {
-			fLock.WriteUnlock();
+			fLock->WriteUnlock();
 			fLocked = false;
 		}
 	}
 
 private:
-	BRWLocker&	fLock;
+	BRWLocker*	fLock;
 	bool		fLocked;
 };
 
 
 class AutoReadLocker {
 public:
+	// A NULL lock is not locked, as with legacy AutoLocker.
 	AutoReadLocker(BRWLocker* lock)
 		:
-		fLock(*lock)
+		fLock(lock),
+		fLocked(lock != NULL && lock->ReadLock())
 	{
-		fLocked = fLock.ReadLock();
 	}
 
 	AutoReadLocker(BRWLocker& lock)
 		:
-		fLock(lock)
+		fLock(&lock),
+		fLocked(lock.ReadLock())
 	{
-		fLocked = fLock.ReadLock();
 	}
 
 	~AutoReadLocker()
@@ -130,13 +133,13 @@ public:
 	void Unlock()
 	{
 		if (fLocked) {
-			fLock.ReadUnlock();
+			fLock->ReadUnlock();
 			fLocked = false;
 		}
 	}
 
 private:
-	BRWLocker&	fLock;
+	BRWLocker*	fLock;
 	bool		fLocked;
 };
 

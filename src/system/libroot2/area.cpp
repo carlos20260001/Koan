@@ -8,6 +8,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include <GbmArea.h>
 #include <KernelExport.h>
 #include <OS.h>
 
@@ -22,6 +23,8 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+
+#include <AutoDeleter.h>
 
 #include <map>
 #include <new>
@@ -193,11 +196,10 @@ create_area(const char* name, void** startAddr, uint32 addrSpec,
 	int memfd = syscall(SYS_memfd_create, name, 0);
 	if (memfd < 0)
 		return B_NO_MEMORY;
+	FileDescriptorCloser memfdCloser(memfd);
 
-	if (ftruncate(memfd, size) < 0) {
-		close(memfd);
+	if (ftruncate(memfd, size) < 0)
 		return B_NO_MEMORY;
-	}
 
 	int prot = BKernelPrivate::protection_to_prot(protection);
 	int flags = MAP_SHARED;
@@ -207,14 +209,11 @@ create_area(const char* name, void** startAddr, uint32 addrSpec,
 		flags |= MAP_FIXED;
 
 	void* address = mmap(hint, size, prot, flags, memfd, 0);
-	if (address == MAP_FAILED) {
-		close(memfd);
+	if (address == MAP_FAILED)
 		return B_NO_MEMORY;
-	}
 
 	if (addrSpec == B_EXACT_ADDRESS && hint && address != hint) {
 		munmap(address, size);
-		close(memfd);
 		return B_BAD_VALUE;
 	}
 
@@ -224,11 +223,11 @@ create_area(const char* name, void** startAddr, uint32 addrSpec,
 	create.size = size;
 	create.lock = lock;
 	create.protection = protection;
+	create.kind = NEXUS_AREA_DEFAULT;
 
 	if (nexus_io(nexus, NEXUS_AREA_CREATE, &create) < 0
 			|| create.ret != B_OK) {
 		munmap(address, size);
-		close(memfd);
 		return create.ret != B_OK ? create.ret : B_ERROR;
 	}
 
@@ -238,13 +237,94 @@ create_area(const char* name, void** startAddr, uint32 addrSpec,
 	local.address = address;
 	local.size = size;
 	local.protection = protection;
-	local.memfd = memfd;
+	local.memfd = memfdCloser.Detach();
 	BKernelPrivate::AreaPool::Get().Add(local);
 
 	if (startAddr)
 		*startAddr = address;
 
 	return create.area;
+}
+
+
+area_id
+_kern_create_gbm_area(const char* name, void** startAddr, uint32 addrSpec,
+	size_t size, uint32 lock, uint32 protection, int fd)
+{
+	if (name == NULL || name[0] == '\0' || size == 0 || fd < 0)
+		return B_BAD_VALUE;
+
+	int nexus = BKernelPrivate::Team::GetAreaDescriptor();
+	if (nexus < 0)
+		return B_ERROR;
+
+	// The area closes its descriptor when it is deleted; keep the
+	// caller's ownership untouched.
+	int areaFd = dup(fd);
+	if (areaFd < 0)
+		return B_NO_MEMORY;
+	FileDescriptorCloser areaFdCloser(areaFd);
+
+	// TODO if pageSize != B_PAGE_SIZE emit warning
+	// See also #130
+	size_t pageSize = sysconf(_SC_PAGESIZE);
+	size = (size + pageSize - 1) & ~(pageSize - 1);
+
+	int prot = BKernelPrivate::protection_to_prot(protection);
+	int flags = MAP_SHARED;
+	void* hint = (startAddr && *startAddr) ? *startAddr : NULL;
+
+	if (addrSpec == B_EXACT_ADDRESS && hint)
+		flags |= MAP_FIXED;
+
+	// the module only accepts a foreign descriptor for the GBM kind
+	void* address = mmap(hint, size, prot, flags, areaFd, 0);
+	if (address == MAP_FAILED)
+		return B_NO_MEMORY;
+
+	if (addrSpec == B_EXACT_ADDRESS && hint && address != hint) {
+		munmap(address, size);
+		return B_BAD_VALUE;
+	}
+
+	struct nexus_area_create create = {};
+	create.fd = areaFd;
+	strncpy(create.name, name, B_OS_NAME_LENGTH - 1);
+	create.size = size;
+	create.lock = lock;
+	create.protection = protection;
+	create.kind = NEXUS_AREA_GBM;
+
+	if (nexus_io(nexus, NEXUS_AREA_CREATE, &create) < 0
+			|| create.ret != B_OK) {
+		munmap(address, size);
+		return create.ret != B_OK ? create.ret : B_ERROR;
+	}
+
+	BKernelPrivate::LocalArea local;
+	local.id = create.area;
+	local.name = name;
+	local.address = address;
+	local.size = size;
+	local.protection = protection;
+	local.memfd = areaFdCloser.Detach();
+	BKernelPrivate::AreaPool::Get().Add(local);
+
+	if (startAddr)
+		*startAddr = address;
+
+	return create.area;
+}
+
+
+int
+_kern_area_fd(area_id area)
+{
+	BKernelPrivate::LocalArea local;
+	if (!BKernelPrivate::AreaPool::Get().Get(area, local) || local.memfd < 0)
+		return -1;
+
+	return dup(local.memfd);
 }
 
 
@@ -269,6 +349,7 @@ clone_area(const char* name, void** destAddr, uint32 addrSpec,
 		return B_ERROR;
 	if (clone.ret != B_OK)
 		return clone.ret;
+	FileDescriptorCloser cloneFdCloser(clone.fd);
 
 	int prot = BKernelPrivate::protection_to_prot(protection);
 	int flags = MAP_SHARED;
@@ -284,7 +365,8 @@ clone_area(const char* name, void** destAddr, uint32 addrSpec,
 
 	void* address = mmap(hint, clone.size, prot, flags, clone.fd, 0);
 	if (address == MAP_FAILED) {
-		close(clone.fd);
+		// the descriptor must be gone before the area delete
+		cloneFdCloser.Delete();
 		struct nexus_area_delete del = { .area = clone.area };
 		nexus_io(nexus, NEXUS_AREA_DELETE, &del);
 		return B_NO_MEMORY;
@@ -292,7 +374,7 @@ clone_area(const char* name, void** destAddr, uint32 addrSpec,
 
 	if (addrSpec == B_EXACT_ADDRESS && hint && address != hint) {
 		munmap(address, clone.size);
-		close(clone.fd);
+		cloneFdCloser.Delete();
 		struct nexus_area_delete del = { .area = clone.area };
 		nexus_io(nexus, NEXUS_AREA_DELETE, &del);
 		return B_BAD_VALUE;
@@ -304,7 +386,7 @@ clone_area(const char* name, void** destAddr, uint32 addrSpec,
 	local.address = address;
 	local.size = clone.size;
 	local.protection = protection;
-	local.memfd = clone.fd;
+	local.memfd = cloneFdCloser.Detach();
 	BKernelPrivate::AreaPool::Get().Add(local);
 
 	if (destAddr)
@@ -472,6 +554,7 @@ _get_next_area_info(team_id team, ssize_t* cookie, area_info* areaInfo,
 			return B_BAD_TEAM_ID;
 
 		int fd = proc_dir_open_file(&dir, "smaps");
+		FileDescriptorCloser fdCloser(fd);
 		if (fd < 0) {
 			if (errno != EACCES && errno != EPERM) {
 				proc_dir_close(&dir);
@@ -487,11 +570,11 @@ _get_next_area_info(team_id team, ssize_t* cookie, area_info* areaInfo,
 					return B_BAD_TEAM_ID;
 				return B_PERMISSION_DENIED;
 			}
+			FileDescriptorCloser statmFdCloser(statmFd);
 
 			char statmBuf[256];
 			ssize_t statmLen = proc_read_all(statmFd, statmBuf,
 				sizeof(statmBuf));
-			close(statmFd);
 			if (statmLen <= 0)
 				return B_PERMISSION_DENIED;
 
@@ -525,20 +608,17 @@ _get_next_area_info(team_id team, ssize_t* cookie, area_info* areaInfo,
 			size_t length = 0;
 			if (!proc_slurp(fd, &buffer, &length, kMaxSmapsBytes)) {
 				int error = errno;
-				close(fd);
 				proc_dir_close(&dir);
 				return error == EOVERFLOW ? B_NO_MEMORY : B_ERROR;
 			}
-			close(fd);
+			MemoryDeleter bufferDeleter(buffer);
 			proc_dir_close(&dir);
 
 			state = new (std::nothrow) AreaScanState();
-			if (state == NULL) {
-				free(buffer);
+			if (state == NULL)
 				return B_NO_MEMORY;
-			}
 			state->mode = kAreaScanSmaps;
-			state->buffer = buffer;
+			state->buffer = (char*)bufferDeleter.Detach();
 			state->length = length;
 			state->offset = 0;
 			state->team = team;
@@ -753,8 +833,18 @@ _kern_transfer_area(area_id id, void** _address, uint32 addressSpec,
 	if (tr.ret != B_OK)
 		return tr.ret;
 
+	// The area now belongs to the target. Release what is left of it here, or
+	// every transfer leaves a mapping and a file descriptor behind.
+	if (BKernelPrivate::AreaPool::Get().Remove(id, local)) {
+		if (local.address && local.address != MAP_FAILED)
+			munmap(local.address, local.size);
+		if (local.memfd >= 0)
+			close(local.memfd);
+	}
+
+	// Its address in the target is not known here.
 	if (_address)
-		*_address = local.address;
+		*_address = NULL;
 
 	return tr.new_area;
 }

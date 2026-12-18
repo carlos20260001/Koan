@@ -1,4 +1,4 @@
-1	english	x-vnd.vos-libbe	310849835
+1	english	x-vnd.vos-libbe	2274266438
 All Rights Reserved.	AboutWindow		版權所有。
 gold master	AboutWindow		gold master
 Undo	TextView		撤銷
@@ -7,7 +7,6 @@ OK	Dragger		確認
 gamma	AboutWindow		伽馬
 development	AboutWindow		開發
 {0, plural, one{%s byte/s} other{%s bytes/s}}	StringForRate	units per second	{0, plural, one{%s byte/s} other{%s bytes/s}}
-Print Server is not responding.	PrintJob		印表機伺服器沒有響應。
 About %app%	AboutMenuItem		關於 %app%
 Warning	Dragger		警告
 Green:	ColorControl		綠：
@@ -25,7 +24,7 @@ Paste	TextView		貼上
 OK	AboutWindow		確認
 %s MiB/s	StringForRate	units per second	%s MiB/s
 %s TiB	StringForSize	size unit	%s TiB
-Default Haiku window decorator.	Default decorator about box		默認Haiku視窗裝潢器。
+Default V\\OS window decorator.	Default decorator about box		默認V\\OS視窗裝潢器。
 %s GiB	StringForSize	size unit	%s GiB
 %s B	StringForSize	size unit, narrow space	%s B
 Remove replicant	Dragger		移除副本

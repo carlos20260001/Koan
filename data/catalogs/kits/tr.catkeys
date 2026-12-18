@@ -1,4 +1,4 @@
-1	turkish	x-vnd.vos-libbe	310849835
+1	turkish	x-vnd.vos-libbe	2274266438
 All Rights Reserved.	AboutWindow		Tüm hakları saklıdır.
 gold master	AboutWindow		altın kopya
 Undo	TextView		Geri al
@@ -7,7 +7,6 @@ OK	Dragger		Tamam
 gamma	AboutWindow		gama
 development	AboutWindow		geliştirme
 {0, plural, one{%s byte/s} other{%s bytes/s}}	StringForRate	units per second	{0, plural, one{%s bayt/sn} other{%s bayt/sn}}
-Print Server is not responding.	PrintJob		Yazdırma sunucusu yanıt vermiyor.
 About %app%	AboutMenuItem		%app% hakkında
 Warning	Dragger		Uyarı
 Green:	ColorControl		Yeşil:
@@ -25,7 +24,7 @@ Paste	TextView		Yapıştır
 OK	AboutWindow		Tamam
 %s MiB/s	StringForRate	units per second	%s MiB/sn
 %s TiB	StringForSize	size unit	%s TiB
-Default Haiku window decorator.	Default decorator about box		Saptanmış Haiku pencere dekorcusu.
+Default V\\OS window decorator.	Default decorator about box		Saptanmış V\\OS pencere dekorcusu.
 %s GiB	StringForSize	size unit	%s GiB
 %s B	StringForSize	size unit, narrow space	%s B
 Remove replicant	Dragger		Yineleneni kaldır

@@ -7,6 +7,7 @@
 
 #include <new>
 
+#include <Catalog.h>
 #include <Message.h>
 #include <OS.h>
 
@@ -21,6 +22,10 @@
 #include "PackageInfo.h"
 
 
+#undef B_TRANSLATION_CONTEXT
+#define B_TRANSLATION_CONTEXT "PackageWorker"
+
+
 // From the transaction thread; fTransactionRunning stays single-writer.
 enum { kMsgWorkerJobDone = 'pwjd' };
 
@@ -29,7 +34,9 @@ static void
 assign_category(PackageInfo* info)
 {
 	const BString& name = info->Name();
-	if (name == "vos" || name == "nexus-dkms" || name.StartsWith("vos-")) {
+	if (name == "vos" || name == "nexus-dkms" || name.StartsWith("vos-")
+		|| info->Channel() == kChannelStable
+		|| info->Channel() == kChannelNightly) {
 		info->SetCategory("Vitruvian");
 		return;
 	}
@@ -38,7 +45,7 @@ assign_category(PackageInfo* info)
 		return;
 	}
 	info->SetCategory(info->Section().Length() > 0
-		? info->Section().String() : "Other");
+		? info->Section().String() : B_TRANSLATE("Other"));
 }
 
 
@@ -99,6 +106,10 @@ PackageWorker::MessageReceived(BMessage* message)
 
 		case kMsgAptUpdate:
 			_DoAptUpdate();
+			break;
+
+		case kMsgRepair:
+			_DoRepair();
 			break;
 
 		case kMsgSourceAdd:
@@ -476,13 +487,14 @@ PackageWorker::_DoSimulate(BMessage* request)
 {
 	// Simulate shares fBackend with apply/update, so it takes the same gate.
 	if (fTransactionRunning) {
-		_ReportError(kAptErrorUnknown, "A transaction is already running.");
+		_ReportError(kAptErrorUnknown,
+			B_TRANSLATE("A transaction is already running."));
 		return;
 	}
 
 	SimulateJob* job = new(std::nothrow) SimulateJob;
 	if (job == NULL) {
-		_ReportError(kAptErrorUnknown, "Out of memory.");
+		_ReportError(kAptErrorUnknown, B_TRANSLATE("Out of memory."));
 		return;
 	}
 	job->worker = this;
@@ -502,7 +514,8 @@ PackageWorker::_DoSimulate(BMessage* request)
 		delete job->remove;
 		delete job->purge;
 		delete job;
-		_ReportError(kAptErrorUnknown, "Could not start simulate thread.");
+		_ReportError(kAptErrorUnknown,
+			B_TRANSLATE("Could not start simulate thread."));
 	}
 }
 
@@ -519,7 +532,7 @@ PackageWorker::_RunSimulate(const BObjectList<BString, true>* installOwned,
 	borrow(*removeOwned, &remove);
 	borrow(*purgeOwned, &purge);
 
-	_ReportProgress(-1, "Resolving changes...", "");
+	_ReportProgress(-1, B_TRANSLATE("Resolving changes..."), "");
 
 	BString summary;
 	BMessage details;
@@ -573,13 +586,14 @@ PackageWorker::_DoApplyChanges(BMessage* request)
 {
 	// The window already gates kMsgApply; this looper checks for itself.
 	if (fTransactionRunning) {
-		_ReportError(kAptErrorUnknown, "A transaction is already running.");
+		_ReportError(kAptErrorUnknown,
+			B_TRANSLATE("A transaction is already running."));
 		return;
 	}
 
 	ApplyChangesJob* job = new(std::nothrow) ApplyChangesJob;
 	if (job == NULL) {
-		_ReportError(kAptErrorUnknown, "Out of memory.");
+		_ReportError(kAptErrorUnknown, B_TRANSLATE("Out of memory."));
 		return;
 	}
 	job->worker = this;
@@ -599,7 +613,8 @@ PackageWorker::_DoApplyChanges(BMessage* request)
 		delete job->remove;
 		delete job->purge;
 		delete job;
-		_ReportError(kAptErrorUnknown, "Could not start transaction thread.");
+		_ReportError(kAptErrorUnknown,
+			B_TRANSLATE("Could not start transaction thread."));
 	}
 }
 
@@ -616,10 +631,19 @@ PackageWorker::_RunApplyChanges(const BObjectList<BString, true>* installOwned,
 	borrow(*removeOwned, &remove);
 	borrow(*purgeOwned, &purge);
 
-	_ReportProgress(-1, "Applying changes...", "");
+	_ReportProgress(-1, B_TRANSLATE("Applying changes..."), "");
 
 	fBackend->SetProgressHook(worker_progress, this);
 	status_t result = fBackend->ApplyTransaction(install, remove, purge);
+	if (result != B_OK && install.CountItems() > 0
+		&& fBackend->LastError() == kAptErrorNetwork) {
+		// Stale lists: refresh once and retry.
+		_ReportProgress(-1, B_TRANSLATE("Updating package lists..."), "");
+		if (fBackend->Update() == B_OK) {
+			_ReportProgress(-1, B_TRANSLATE("Applying changes..."), "");
+			result = fBackend->ApplyTransaction(install, remove, purge);
+		}
+	}
 	fBackend->SetProgressHook(NULL, NULL);
 
 	if (result != B_OK) {
@@ -651,7 +675,8 @@ void
 PackageWorker::_DoAptUpdate()
 {
 	if (fTransactionRunning) {
-		_ReportError(kAptErrorUnknown, "A transaction is already running.");
+		_ReportError(kAptErrorUnknown,
+			B_TRANSLATE("A transaction is already running."));
 		return;
 	}
 
@@ -660,7 +685,8 @@ PackageWorker::_DoAptUpdate()
 		"package apt update", B_NORMAL_PRIORITY, this);
 	if (fTransactionThread < 0 || resume_thread(fTransactionThread) != B_OK) {
 		fTransactionRunning = false;
-		_ReportError(kAptErrorUnknown, "Could not start update thread.");
+		_ReportError(kAptErrorUnknown,
+			B_TRANSLATE("Could not start update thread."));
 	}
 }
 
@@ -668,7 +694,7 @@ PackageWorker::_DoAptUpdate()
 void
 PackageWorker::_RunAptUpdate()
 {
-	_ReportProgress(-1, "Updating package lists...", "");
+	_ReportProgress(-1, B_TRANSLATE("Updating package lists..."), "");
 
 	fBackend->SetProgressHook(worker_progress, this);
 	status_t result = fBackend->Update();
@@ -694,6 +720,55 @@ PackageWorker::_AptUpdateThread(void* data)
 }
 
 
+void
+PackageWorker::_DoRepair()
+{
+	if (fTransactionRunning) {
+		_ReportError(kAptErrorUnknown,
+			B_TRANSLATE("A transaction is already running."));
+		return;
+	}
+
+	fTransactionRunning = true;
+	fTransactionThread = spawn_thread(_RepairThread,
+		"package repair", B_NORMAL_PRIORITY, this);
+	if (fTransactionThread < 0 || resume_thread(fTransactionThread) != B_OK) {
+		fTransactionRunning = false;
+		_ReportError(kAptErrorUnknown,
+			B_TRANSLATE("Could not start repair thread."));
+	}
+}
+
+
+void
+PackageWorker::_RunRepair()
+{
+	_ReportProgress(-1, B_TRANSLATE("Repairing packages..."), "");
+
+	fBackend->SetProgressHook(worker_progress, this);
+	status_t result = fBackend->Repair();
+	fBackend->SetProgressHook(NULL, NULL);
+
+	if (result != B_OK) {
+		_ReportError(fBackend->LastError(),
+			fBackend->LastErrorDetail().String());
+	} else {
+		BMessage done(kMsgTransactionDone);
+		fOwner.SendMessage(&done);
+	}
+
+	BMessenger(this).SendMessage(kMsgWorkerJobDone);
+}
+
+
+int32
+PackageWorker::_RepairThread(void* data)
+{
+	((PackageWorker*)data)->_RunRepair();
+	return 0;
+}
+
+
 // One source mutation per transaction thread, filled by the looper and
 // consumed (and freed) by the thread, like ApplyChangesJob above.
 struct source_job {
@@ -715,13 +790,14 @@ void
 PackageWorker::_DoSourceOp(BMessage* request)
 {
 	if (fTransactionRunning) {
-		_ReportError(kAptErrorUnknown, "A transaction is already running.");
+		_ReportError(kAptErrorUnknown,
+			B_TRANSLATE("A transaction is already running."));
 		return;
 	}
 
 	source_job* job = new(std::nothrow) source_job;
 	if (job == NULL) {
-		_ReportError(kAptErrorUnknown, "Out of memory.");
+		_ReportError(kAptErrorUnknown, B_TRANSLATE("Out of memory."));
 		return;
 	}
 
@@ -757,7 +833,8 @@ PackageWorker::_DoSourceOp(BMessage* request)
 	if (fTransactionThread < 0 || resume_thread(fTransactionThread) != B_OK) {
 		fTransactionRunning = false;
 		delete job;
-		_ReportError(kAptErrorUnknown, "Could not start source thread.");
+		_ReportError(kAptErrorUnknown,
+			B_TRANSLATE("Could not start source thread."));
 	}
 }
 

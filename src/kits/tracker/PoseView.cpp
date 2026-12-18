@@ -52,6 +52,7 @@ All rights reserved.
 #include <stdlib.h>
 #include <strings.h>
 #include <sys/vfs.h>
+#include <unistd.h>
 
 #include <compat/sys/stat.h>
 
@@ -79,6 +80,7 @@ All rights reserved.
 #include <TextView.h>
 #include <Volume.h>
 #include <VolumeRoster.h>
+#include <VRefCache.h>
 #include <Window.h>
 
 #include <PathMonitor.h>
@@ -781,6 +783,26 @@ BPoseView::StringWidth(const char* str, int32 len) const
 }
 
 
+
+static bool
+LinkPoseInfoAttr(Model* model, BDirectory* parent, BString* attr,
+	BString* foreignAttr)
+{
+	if (!model->IsSymLink() || model->EntryRef() == NULL)
+		return false;
+
+	BEntry entry(model->EntryRef());
+	if (entry.GetParent(parent) != B_OK)
+		return false;
+
+	attr->SetToFormat("%s%s:%s", kAttrLinkPoseInfoPrefix, kEndianSuffix,
+		model->EntryRef()->name);
+	foreignAttr->SetToFormat("%s%s:%s", kAttrLinkPoseInfoPrefix,
+		kForeignEndianSuffix, model->EntryRef()->name);
+	return true;
+}
+
+
 void
 BPoseView::SavePoseLocations(BRect* frameIfDesktop)
 {
@@ -816,6 +838,10 @@ BPoseView::SavePoseLocations(BRect* frameIfDesktop)
 		&& targetEntry.SetTo(targetModel->EntryRef()) == B_OK) {
 		targetEntry.GetPath(&targetPath);
 	}
+
+	BDirectory linkParent;
+	BString linkAttr;
+	BString linkAttrForeign;
 
 	int32 poseCount = fPoseList->CountItems();
 	for (int32 index = 0; index < poseCount; index++) {
@@ -893,6 +919,12 @@ BPoseView::SavePoseLocations(BRect* frameIfDesktop)
 						// nuke opposite endianness
 						deskDir.RemoveAttr(kAttrExtendedDisksPoseInfoForeign);
 					}
+				}
+			} else if (LinkPoseInfoAttr(model, &linkParent, &linkAttr,
+					&linkAttrForeign)) {
+				if (linkParent.WriteAttr(linkAttr.String(), B_RAW_TYPE, 0,
+						&poseInfo, sizeof(poseInfo)) == sizeof(poseInfo)) {
+					linkParent.RemoveAttr(linkAttrForeign.String());
 				}
 			} else {
 				model->WriteAttrKillForeign(kAttrPoseInfo,
@@ -992,6 +1024,9 @@ BPoseView::Pulse()
 
 	if (fAutoScrollState != kAutoScrollOff)
 		HandleAutoScroll();
+	else if (window->PulseRate() != 500000)
+		window->SetPulseRate(500000);
+		// never stay on the fast autoscroll rate once idle
 
 	// do we need to update scrollbars?
 	BRect extent = Extent();
@@ -1127,7 +1162,7 @@ BPoseView::GetLayoutInfo(uint32 mode, BPoint* grid, BPoint* offset) const
 
 	// keep the first desktop row below a Deskbar spanning the screen top
 	if (IsDesktopView() && fDeskbarFrame.IsValid() && fDeskbarFrame.top <= 0
-		&& fDeskbarFrame.Width() >= BScreen(Window()).Frame().Width()) {
+		&& fDeskbarFrame.Width() >= BScreen(B_MAIN_SCREEN_ID).Frame().Width()) {
 		offset->y += fDeskbarFrame.bottom + 1;
 	}
 }
@@ -1492,8 +1527,16 @@ BPoseView::AddPosesTask(void* castToParams)
 
 	node_ref cachedDirNode;
 	BEntry parentEntry(&ref);
+	// A query window's ref is the query file, not the results' parent.
 	bool dirNodeValid = parentEntry.InitCheck() == B_OK
+		&& parentEntry.IsDirectory()
 		&& parentEntry.GetNodeRef(&cachedDirNode) == B_OK;
+	int dirFd = dirNodeValid && cachedDirNode.is_virtual()
+		? BPrivate::VRefCache::OpenPath(cachedDirNode.id()) : -1;
+	struct DirFdCloser {
+		int fd;
+		~DirFdCloser() { if (fd >= 0) close(fd); }
+	} dirFdCloser = { dirFd };
 
 	try {
 		for (;;) {
@@ -1526,7 +1569,8 @@ BPoseView::AddPosesTask(void* castToParams)
 					// have to node monitor ahead of time because Model will
 					// cache up the file type and preferred app
 					// OK to call when poseView is not locked
-				model = new Model(&dirNode, &itemNode, reff.name, false);
+				model = new Model(&dirNode, &itemNode, reff.name, false, false,
+					dirNodeValid ? dirFd : -1);
 				result = model->InitCheck();
 				modelChunkIndex++;
 				posesResult->fModels[modelChunkIndex] = model;
@@ -1603,9 +1647,6 @@ BPoseView::AddPosesTask(void* castToParams)
 
 				posesResult = new AddPosesResult;
 				posesResult->fCount = 0;
-
-				snooze(500);
-					// be nice
 			}
 
 			if (count <= 0)
@@ -1872,8 +1913,21 @@ BPoseView::CreateVolumePose(BVolume* volume)
 		dirNode = itemNode;
 	}
 
+	bool unpinned = false;
+	if (IsDesktopView() && !TargetModel()->IsRoot()) {
+		BVolume boot;
+		BVolumeRoster().GetBootVolume(&boot);
+		if (volume->Device() != boot.Device()) {
+			unpinned = true;
+			itemNode = node_ref(itemNode.device(), itemNode.node());
+			root.Unset();
+		}
+	}
+
+	fCreatingUnpinnedPose = unpinned;
 	BPose* pose = EntryCreated(&dirNode, &itemNode, ref.name, 0);
-	if (pose != NULL && !TargetModel()->IsRoot()) {
+	fCreatingUnpinnedPose = false;
+	if (pose != NULL && !unpinned && !TargetModel()->IsRoot()) {
 		// When placing a volume pose onto the Desktop where unlike in the
 		// Root window it will not be watched by the folder.
 		pose->TargetModel()->WatchVolumeAndMountPoint(B_WATCH_NAME
@@ -1899,6 +1953,10 @@ BPoseView::CreateRootPose()
 		model->OverrideAsDisksRoot();
 #endif
 
+	// Not a child of the displayed directory, so watch it explicitly.
+	WatchNewNode(model->NodeRef(), B_WATCH_NAME | B_WATCH_STAT | B_WATCH_ATTR,
+		BMessenger(this));
+
 	PoseInfo info;
 	ReadPoseInfo(model, &info);
 	CreatePose(model, &info, true, NULL, NULL, true);
@@ -1913,6 +1971,7 @@ BPoseView::RemoveRootPose()
 	if (entry.GetNodeRef(&nref) != B_OK)
 		return;
 
+	watch_node(&nref, B_STOP_WATCHING, this);
 	DeletePose(&nref);
 
 	Invalidate();
@@ -2107,7 +2166,7 @@ BPoseView::CreatePoses(Model** models, PoseInfo* poseInfoArray, int32 count,
 	if (boundsPointer != NULL)
 		viewBounds = *boundsPointer;
 	else
-		viewBounds = Bounds();
+		viewBounds = LayoutBounds();
 
 	bool clipboardLocked = be_clipboard->Lock();
 
@@ -2604,11 +2663,13 @@ BPoseView::MessageReceived(BMessage* message)
 		}
 
 		case kCleanupAll:
-			Cleanup(true);
+			if (!TrackerSettings().SnapToGrid())
+				Cleanup(true);
 			break;
 
 		case kCleanup:
-			Cleanup();
+			if (!TrackerSettings().SnapToGrid())
+				Cleanup();
 			break;
 
 		case kEditQuery:
@@ -2765,6 +2826,10 @@ BPoseView::MessageReceived(BMessage* message)
 			break;
 
 		case kAddPrinter:
+			be_app->PostMessage(message);
+			break;
+
+		case kConnectToServer:
 			be_app->PostMessage(message);
 			break;
 
@@ -3122,10 +3187,20 @@ BPoseView::ReadPoseInfo(Model* model, PoseInfo* poseInfo)
 		return;
 
 	ReadAttrResult result = kReadAttrFailed;
+	bool storedOnParent = false;
+
+	BDirectory linkParent;
+	BString linkAttr;
+	BString linkAttrForeign;
 
 	// special case the "root" disks icon
 	// as well as the Trash on Desktop
-	if (model->IsRoot() || (model->IsTrash() && IsVolumesRoot())) {
+	if (LinkPoseInfoAttr(model, &linkParent, &linkAttr, &linkAttrForeign)) {
+		result = ReadAttr(&linkParent, linkAttr.String(),
+			linkAttrForeign.String(), B_RAW_TYPE, 0, poseInfo,
+			sizeof(*poseInfo), &PoseInfo::EndianSwap);
+		storedOnParent = true;
+	} else if (model->IsRoot() || (model->IsTrash() && IsVolumesRoot())) {
 		BDirectory desktopDir;
 		if (FSGetDeskDir(&desktopDir) == B_OK) {
 			const char* poseInfoAttr = model->IsTrash()
@@ -3175,6 +3250,9 @@ BPoseView::ReadPoseInfo(Model* model, PoseInfo* poseInfo)
 		poseInfo->fInvisible = false;
 	} else if (TargetModel() == NULL) {
 		poseInfo->fInitedDirectory = -1LL;
+	} else if (storedOnParent) {
+		// The attribute lives on this directory, so it belongs here.
+		poseInfo->fInitedDirectory = TargetModel()->NodeRef()->vnode();
 	} else {
 		// Prefer the reboot-stable kAttrPoseInfoDir path; fall back to the
 		// legacy vnode id compare when a node has no path attribute.
@@ -3348,7 +3426,7 @@ BPoseView::SetViewMode(uint32 newMode)
 	if (mapIcons)
 		GetLayoutInfo(lastIconMode, &oldGrid, &oldOffset);
 
-	BRect bounds(Bounds());
+	BRect bounds(LayoutBounds());
 	PoseList newPoseList(30);
 
 	if (newMode != kListMode) {
@@ -3402,8 +3480,14 @@ BPoseView::SetViewMode(uint32 newMode)
 	SnapAllPosesToGrid();
 
 	SortPoses();
-	if (newMode != kListMode)
+	if (newMode != kListMode) {
+		// remapped poses moved without updating the vertical list
+		fVSPoseList->MakeEmpty();
+		int32 count = fPoseList->CountItems();
+		for (int32 index = 0; index < count; index++)
+			AddToVSList(fPoseList->ItemAt(index));
 		RecalcExtent();
+	}
 
 	UpdateScrollRange();
 	SetScrollBarsTo(newOrigin);
@@ -3754,7 +3838,7 @@ BPoseView::Cleanup(bool doAll)
 		SetScrollBarsTo(B_ORIGIN);
 		ResetPosePlacementHint();
 
-		BRect viewBounds(Bounds());
+		BRect viewBounds(LayoutBounds());
 
 		// relocate all poses in list (reset vs list)
 		fVSPoseList->MakeEmpty();
@@ -3782,7 +3866,7 @@ BPoseView::Cleanup(bool doAll)
 		Invalidate(viewBounds);
 	} else {
 		// clean up items to nearest locations
-		BRect viewBounds(Bounds());
+		BRect viewBounds(LayoutBounds());
 		int32 poseCount = fPoseList->CountItems();
 		for (int32 index = 0; index < poseCount; index++) {
 			BPose* pose = fPoseList->ItemAt(index);
@@ -3848,7 +3932,8 @@ BPoseView::SnapPoseToGrid(BPose* pose, BRect& viewBounds)
 	poseBounds = pose->CalcRect(this);
 	poseBounds.InsetBy(-3, 0);
 	if (SlotOccupied(poseBounds, viewBounds) || !IsValidLocation(pose)) {
-		ResetPosePlacementHint();
+		// search from where the icon was put, not from the top left
+		fHintLocation = newLocation;
 		PlacePose(pose, viewBounds);
 		poseBounds = pose->CalcRect(this);
 	}
@@ -3885,7 +3970,8 @@ BPoseView::PlacePose(BPose* pose, BRect &viewBounds)
 		// we've scanned the entire desktop without finding an available
 		// position, give up and simply place it towards the top left.
 		if (checkValidLocation && !rect.Intersects(viewBounds)) {
-			fHintLocation = PinToGrid(BPoint(0.0, 0.0), fGrid, fOffset);
+			fHintLocation = PinToGrid(LayoutBounds().LeftTop(), fGrid,
+				fOffset);
 			pose->SetLocation(fHintLocation, this);
 			rect = pose->CalcRect(this);
 			break;
@@ -3920,7 +4006,7 @@ BPoseView::IsValidLocation(const BRect& rect)
 		return true;
 
 	// on the desktop, don't allow icons outside of the view bounds
-	if (!Bounds().Contains(rect))
+	if (!LayoutBounds().Contains(rect))
 		return false;
 
 	// also check the deskbar frame
@@ -3931,9 +4017,13 @@ BPoseView::IsValidLocation(const BRect& rect)
 			return false;
 	}
 
-	// check replicants
+	// check replicants; one covering the whole desktop (BSnow) is an
+	// overlay and would leave no slot at all
+	BRect layoutBounds(LayoutBounds());
 	for (int32 i = 0; BView* child = ChildAt(i); i++) {
 		BRect childFrame = child->Frame();
+		if (childFrame.Contains(layoutBounds))
+			continue;
 		childFrame.InsetBy(-5, -5);
 		if (childFrame.Intersects(rect))
 			return false;
@@ -3971,7 +4061,7 @@ BPoseView::CheckAutoPlacedPoses()
 	if (ViewMode() == kListMode)
 		return;
 
-	BRect viewBounds(Bounds());
+	BRect viewBounds(LayoutBounds());
 
 	int32 poseCount = fPoseList->CountItems();
 	for (int32 index = 0; index < poseCount; index++) {
@@ -4007,7 +4097,7 @@ BPoseView::CheckPoseVisibility(BRect* newFrame)
 
 	ASSERT(ViewMode() != kListMode);
 
-	BRect bounds(Bounds());
+	BRect bounds(LayoutBounds());
 	bounds.InsetBy(20, 20);
 
 	int32 poseCount = fPoseList->CountItems();
@@ -4063,7 +4153,7 @@ BPoseView::CheckPoseVisibility(BRect* newFrame)
 			Invalidate(pose->CalcRect(this));
 				// make sure the new pose location updates properly
 
-			BRect viewBounds(Bounds());
+			BRect viewBounds(LayoutBounds());
 			SnapPoseToGrid(pose, viewBounds);
 				// the new location has to end up on a free grid slot
 		}
@@ -4227,11 +4317,19 @@ BPoseView::PinToGrid(BPoint point, BPoint grid, BPoint offset) const
 }
 
 
+BRect
+BPoseView::LayoutBounds() const
+{
+	return Bounds();
+}
+
+
 void
 BPoseView::ResetPosePlacementHint()
 {
-	fHintLocation = PinToGrid(BPoint(LeftTop().x + fOffset.x,
-		LeftTop().y + fOffset.y), fGrid, fOffset);
+	const BPoint origin = LayoutBounds().LeftTop();
+	fHintLocation = PinToGrid(BPoint(origin.x + fOffset.x,
+		origin.y + fOffset.y), fGrid, fOffset);
 }
 
 
@@ -5317,7 +5415,7 @@ BPoseView::MoveSelectionInto(Model* destFolder, BContainerWindow* srcWindow,
 		}
 
 		BPoint delta = loc - where;
-		BRect viewBounds(targetView->Bounds());
+		BRect viewBounds(targetView->LayoutBounds());
 		int32 selectCount = targetView->CountSelected();
 		for (int32 index = 0; index < selectCount; index++) {
 			BPose* pose = targetView->SelectionList()->ItemAt(index);
@@ -5647,6 +5745,7 @@ bool
 BPoseView::FSNotification(const BMessage* message)
 {
 	node_ref itemNode;
+	bool hasItemNode = false;
 	dev_t device;
 	Model* targetModel = TargetModel();
 	TrackerSettings settings;
@@ -5730,7 +5829,8 @@ BPoseView::FSNotification(const BMessage* message)
 			break;
 
 		case B_ENTRY_REMOVED:
-			message->FindNodeRef("virtual:node", &itemNode);
+			hasItemNode = message->FindNodeRef("virtual:node", &itemNode)
+				== B_OK;
 
 			// our window itself may be deleted
 			// we must check to see if this comes as a query
@@ -5774,7 +5874,9 @@ BPoseView::FSNotification(const BMessage* message)
 
 				entry_ref dirRef;
 				const char* name;
-				if (pose == NULL
+				// With a node to match, a pose with the same name may be
+				// another file.
+				if (pose == NULL && !hasItemNode
 					&& message->FindString("name", &name) == B_OK
 					&& name != NULL && name[0] != '\0'
 					&& message->FindRef("virtual:directory", &dirRef)
@@ -5843,7 +5945,8 @@ BPoseView::FSNotification(const BMessage* message)
 		case B_DEVICE_UNMOUNTED:
 			if (message->FindUInt64("device", &device) == B_OK) {
 				ASSERT(targetModel != NULL);
-				if (targetModel->NodeRef()->vdevice() == device) {
+				// the real device: vdevice() is the same for every volume
+				if (!IsDesktopView() && targetModel->NodeRef()->device() == device) {
 					if (IsFilePanel()) {
 						// reset location to home directory
 						BMessage message(kSwitchToHome);
@@ -5933,10 +6036,13 @@ BPoseView::EntryCreated(const node_ref* dirNode, const node_ref* itemNode,
 	if (fPoseList->FindPose(itemNode) || FindZombie(itemNode))
 		return NULL;
 
-	BPoseView::WatchNewNode(itemNode);
+	if (!fCreatingUnpinnedPose)
+		BPoseView::WatchNewNode(itemNode);
 		// have to node monitor ahead of time because Model will
 		// cache up the file type and preferred app
 	Model* model = new Model(dirNode, itemNode, name, true);
+	if (fCreatingUnpinnedPose && model->InitCheck() == B_OK)
+		model->Unpin();
 
 	if (model->InitCheck() != B_OK) {
 		// if we have trouble setting up model then we stuff it into
@@ -7817,6 +7923,11 @@ BPoseView::MouseUp(BPoint where)
 	if (fSelectionRectInfo.isDragging)
 		_EndSelectionRect();
 
+	if (fAutoScrollState != kAutoScrollOff) {
+		fAutoScrollState = kAutoScrollOff;
+		Window()->SetPulseRate(500000);
+	}
+
 	// dispose of drag data from previous drag lazily
 	DragStop();
 
@@ -8400,6 +8511,9 @@ BPoseView::DeletePose(const node_ref* itemNode, BPose* pose, int32 index)
 
 	if (pose != NULL) {
 		fInsertedNodes.Remove(*itemNode);
+		// The event's node can differ from the one the pose was added
+		// under, a stale key would hide a later file with that node.
+		fInsertedNodes.Remove(*pose->TargetModel()->NodeRef());
 		if (pose->TargetModel()->IsSymLink()) {
 			fBrokenLinks->RemoveItem(pose->TargetModel());
 			StopWatchingParentsOf(pose->TargetModel()->EntryRef());
@@ -9977,7 +10091,8 @@ BPoseView::SortPoses()
 	PRINT(("===================\n"));
 #endif
 
-	PoseList* poseList = CurrentPoseList();
+	// never the vertical list: drawing and hit testing need it by location
+	PoseList* poseList = IsFiltering() ? fFilteredPoseList : fPoseList;
 	BPose** poses = reinterpret_cast<BPose**>(poseList->AsBList()->Items());
 	std::stable_sort(poses, &poses[poseList->CountItems()], PoseComparator(this));
 }
@@ -10739,7 +10854,7 @@ BPoseView::SnapAllPosesToGrid()
 		return;
 
 	// poses already on a free grid slot are left alone
-	BRect bounds(Bounds());
+	BRect bounds(LayoutBounds());
 	int32 poseCount = fPoseList->CountItems();
 	for (int32 index = 0; index < poseCount; index++)
 		SnapPoseToGrid(fPoseList->ItemAt(index), bounds);

@@ -21,8 +21,10 @@
 #include <Entry.h>
 #include <NodeMonitor.h>
 
+#include <algorithm>
 #include <new>
 #include <string.h>
+#include <vector>
 
 using std::nothrow;
 
@@ -76,7 +78,9 @@ ScreenChangeListener::ScreenChanged(HWInterface* interface)
 ScreenManager::ScreenManager()
 	:
 	BLooper("screen manager"),
-	fScreenList(4)
+	fScreenList(4),
+	fDrmInterface(NULL),
+	fSyncLock("output sync")
 {
 #ifdef HAIKU_TARGET_PLATFORM_LIBBE_TEST
 #	if defined(USE_DIRECT_WINDOW_TEST_MODE)
@@ -148,14 +152,7 @@ ScreenManager::AddVirtualOutput(uint16 width, uint16 height, const char* name,
 {
 	BAutolock locker(this);
 
-	// Ids must stay unique for the life of the server: removals shrink
-	// the list, so counting items would eventually collide.
-	int32 nextID = 0;
-	for (int32 i = 0; i < fScreenList.CountItems(); i++) {
-		int32 screenID = fScreenList.ItemAt(i)->screen->ID();
-		if (screenID >= nextID)
-			nextID = screenID + 1;
-	}
+	int32 nextID = _NextID();
 
 	VirtualOutput* interface = new(nothrow) VirtualOutput(width, height, name);
 	if (interface == NULL)
@@ -222,6 +219,10 @@ ScreenManager::AcquireScreens(ScreenOwner* owner, int32* wishList,
 	for (int32 i = 0; i < fScreenList.CountItems(); i++) {
 		screen_item* item = fScreenList.ItemAt(i);
 
+		// A headless output is not part of the desktop.
+		if (item->isVirtual)
+			continue;
+
 		if (item->owner == NULL && list.AddItem(item->screen.Get())) {
 			item->owner = owner;
 			added++;
@@ -286,6 +287,7 @@ ScreenManager::_ScanDrivers()
 		DrmHWInterface* drm = new(nothrow) DrmHWInterface();
 		if (drm != NULL && drm->InitCheck() == B_OK) {
 			interface = drm;
+			fDrmInterface = drm;
 		} else {
 			fprintf(stderr, "DRM backend failed, falling back to FBDev\n");
 			delete drm;
@@ -293,8 +295,360 @@ ScreenManager::_ScanDrivers()
 		}
 #endif
 
-		_AddHWInterface(interface);
+		if (_AddHWInterface(interface) == NULL)
+			fDrmInterface = NULL;
 		initDrivers = false;
+	}
+#ifdef __VOS__
+	_SyncOutputs();
+#endif
+#endif
+}
+
+
+void
+ScreenManager::GetOutputs(BObjectList<output_info, true>& outputs)
+{
+#if !defined(HAIKU_TARGET_PLATFORM_LIBBE_TEST) && defined(__VOS__)
+	if (fDrmInterface == NULL)
+		return;
+
+	std::vector<DrmHWInterface::OutputInfo> list;
+	fDrmInterface->ListOutputs(list);
+
+	BAutolock locker(this);
+
+	for (size_t i = 0; i < list.size(); i++) {
+		output_info* info = new(nothrow) output_info;
+		if (info == NULL)
+			return;
+
+		info->name = list[i].name;
+		info->enabled = !list[i].disabled;
+		info->first = list[i].first;
+		info->screen = -1;
+		for (int32 j = 0; j < fScreenList.CountItems(); j++) {
+			screen_item* item = fScreenList.ItemAt(j);
+			if (list[i].first
+					? item->screen->HWInterface() == fDrmInterface
+					: item->connector == list[i].connector)
+				info->screen = item->screen->ID();
+		}
+		outputs.AddItem(info);
+	}
+#endif
+}
+
+
+status_t
+ScreenManager::SetOutputEnabled(const char* name, bool enabled)
+{
+#if !defined(HAIKU_TARGET_PLATFORM_LIBBE_TEST) && defined(__VOS__)
+	if (fDrmInterface == NULL)
+		return B_NOT_SUPPORTED;
+
+	// Something must stay on: the first output can go only when another
+	// output takes its place, and the last one cannot go at all.
+	std::vector<DrmHWInterface::OutputInfo> list;
+	fDrmInterface->ListOutputs(list);
+	if (!enabled) {
+		bool known = false;
+		int32 others = 0;
+		for (size_t i = 0; i < list.size(); i++) {
+			if (list[i].name == name)
+				known = !list[i].disabled;
+			else if (!list[i].disabled && list[i].connected)
+				others++;
+		}
+		if (known && others == 0)
+			return B_NOT_ALLOWED;
+	}
+
+	{
+		BAutolock syncLocker(fSyncLock);
+
+		for (int32 i = fDisabledOutputs.CountItems(); i-- > 0;) {
+			if (*fDisabledOutputs.ItemAt(i) == name)
+				delete fDisabledOutputs.RemoveItemAt(i);
+		}
+		if (!enabled)
+			fDisabledOutputs.AddItem(new BString(name));
+	}
+
+	_SyncOutputs();
+	return B_OK;
+#else
+	return B_NOT_SUPPORTED;
+#endif
+}
+
+
+// Ids must stay unique for the life of the server: removals shrink the
+// list, so counting items would eventually collide.
+int32
+ScreenManager::_NextID() const
+{
+	int32 nextID = 0;
+	for (int32 i = 0; i < fScreenList.CountItems(); i++) {
+		int32 screenID = fScreenList.ItemAt(i)->screen->ID();
+		if (screenID >= nextID)
+			nextID = screenID + 1;
+	}
+	return nextID;
+}
+
+
+/*!	Gives every connected output beside the first one a screen and takes
+	the screen of an unplugged one away. The owner is called without our
+	lock: it takes the window lock, and holds that when it calls us.
+*/
+void
+ScreenManager::_SyncOutputs()
+{
+#if !defined(HAIKU_TARGET_PLATFORM_LIBBE_TEST) && defined(__VOS__)
+	if (fDrmInterface == NULL)
+		return;
+
+	BAutolock syncLocker(fSyncLock);
+
+	std::vector<DrmHWInterface::OutputInfo> outputs;
+	fDrmInterface->ListOutputs(outputs);
+
+	// Switched off outputs come back while no other monitor is there.
+	bool anyOn = false;
+	for (size_t i = 0; i < outputs.size(); i++) {
+		bool disabled = false;
+		for (int32 j = 0; j < fDisabledOutputs.CountItems(); j++) {
+			if (*fDisabledOutputs.ItemAt(j) == outputs[i].name)
+				disabled = true;
+		}
+		if (outputs[i].connected && !disabled)
+			anyOn = true;
+	}
+
+	for (size_t i = 0; i < outputs.size(); i++) {
+		bool disabled = false;
+		for (int32 j = 0; anyOn && j < fDisabledOutputs.CountItems(); j++) {
+			if (*fDisabledOutputs.ItemAt(j) == outputs[i].name)
+				disabled = true;
+		}
+		if (disabled != outputs[i].disabled) {
+			fDrmInterface->SetOutputDisabled(outputs[i].connector,
+				disabled);
+		}
+	}
+
+	// The first output is back, or the output that stood in for it left.
+	bool firstChanged = fDrmInterface->ReleaseStandIn();
+
+	std::vector<uint32> connected;
+	fDrmInterface->GetConnectedOutputs(connected);
+
+	// gone
+	while (true) {
+		BAutolock locker(this);
+
+		screen_item* gone = NULL;
+		for (int32 i = 0; i < fScreenList.CountItems(); i++) {
+			screen_item* item = fScreenList.ItemAt(i);
+			if (item->connector != 0
+				&& std::find(connected.begin(), connected.end(),
+					item->connector) == connected.end()) {
+				gone = item;
+				break;
+			}
+		}
+		if (gone == NULL)
+			break;
+
+		Screen* screen = gone->screen.Get();
+		ScreenOwner* owner = gone->owner;
+		const uint32 connector = gone->connector;
+
+		// Still listed and owned, so nobody else acquires it meanwhile.
+		locker.Unlock();
+		if (owner != NULL)
+			owner->ScreenRemoved(screen);
+		locker.Lock();
+
+		fScreenList.RemoveItem(gone, false);
+		screen->HWInterface()->RemoveListener(gone->listener.Get());
+		screen->Shutdown();
+		locker.Unlock();
+
+		fDrmInterface->RemoveOutput(connector);
+		delete gone;
+	}
+
+	// new
+	for (size_t i = 0; i < connected.size(); i++) {
+		BAutolock locker(this);
+
+		bool known = false;
+		ScreenOwner* owner = NULL;
+		for (int32 j = 0; j < fScreenList.CountItems(); j++) {
+			screen_item* item = fScreenList.ItemAt(j);
+			if (item->connector == connected[i])
+				known = true;
+			if (item->screen->HWInterface() == fDrmInterface)
+				owner = item->owner;
+		}
+		if (known)
+			continue;
+
+		HWInterface* interface = fDrmInterface->AddOutput(connected[i]);
+		if (interface == NULL)
+			continue;
+
+		// The same connector gets the same id every time: the stored
+		// place of a screen is found by it.
+		int32 id = -1;
+		for (size_t j = 0; j < outputs.size(); j++) {
+			if (outputs[j].connector == connected[i])
+				id = outputs[j].index + 1;
+		}
+		if (id < 0 || ScreenByID(id) != NULL)
+			id = _NextID();
+
+		screen_item* item = _AddHWInterface(interface, id);
+		if (item == NULL) {
+			fDrmInterface->RemoveOutput(connected[i]);
+			continue;
+		}
+
+		item->connector = connected[i];
+		item->owner = owner;
+		Screen* screen = item->screen.Get();
+
+		locker.Unlock();
+		if (owner != NULL)
+			owner->ScreenAdded(screen);
+	}
+
+	// The first output is gone or switched off: another one takes over.
+	while (true) {
+		const uint32 promote = fDrmInterface->OutputToPromote();
+		if (promote == 0)
+			break;
+
+		BAutolock locker(this);
+
+		screen_item* item = NULL;
+		for (int32 i = 0; i < fScreenList.CountItems(); i++) {
+			if (fScreenList.ItemAt(i)->connector == promote)
+				item = fScreenList.ItemAt(i);
+		}
+		if (item == NULL)
+			break;
+
+		// Its own screen goes; the first screen shows it from now on.
+		Screen* screen = item->screen.Get();
+		ScreenOwner* owner = item->owner;
+
+		locker.Unlock();
+		if (owner != NULL)
+			owner->ScreenRemoved(screen);
+		locker.Lock();
+
+		fScreenList.RemoveItem(item, false);
+		screen->HWInterface()->RemoveListener(item->listener.Get());
+		screen->Shutdown();
+		locker.Unlock();
+
+		const bool promoted = fDrmInterface->PromoteOutput(promote);
+		delete item;
+		if (!promoted)
+			break;
+
+		Screen* first = NULL;
+		ScreenOwner* firstOwner = NULL;
+		locker.Lock();
+		for (int32 i = 0; i < fScreenList.CountItems(); i++) {
+			screen_item* each = fScreenList.ItemAt(i);
+			if (each->screen->HWInterface() == fDrmInterface) {
+				first = each->screen.Get();
+				firstOwner = each->owner;
+			}
+		}
+		locker.Unlock();
+
+		if (first != NULL && firstOwner != NULL)
+			firstOwner->ScreenChanged(first);
+	}
+
+	// Nothing is left on the first card: the desktop goes on at an output of
+	// another one, which the first screen shows from now on.
+	const uint32 adopt = fDrmInterface->OutputToAdopt();
+	if (adopt != 0) {
+		BAutolock locker(this);
+
+		screen_item* item = NULL;
+		for (int32 i = 0; i < fScreenList.CountItems(); i++) {
+			if (fScreenList.ItemAt(i)->connector == adopt)
+				item = fScreenList.ItemAt(i);
+		}
+
+		if (item != NULL) {
+			Screen* screen = item->screen.Get();
+			ScreenOwner* owner = item->owner;
+
+			locker.Unlock();
+			if (owner != NULL)
+				owner->ScreenRemoved(screen);
+			locker.Lock();
+
+			fScreenList.RemoveItem(item, false);
+			screen->HWInterface()->RemoveListener(item->listener.Get());
+			screen->Shutdown();
+			locker.Unlock();
+
+			const bool adopted = fDrmInterface->AdoptOutput(adopt);
+			delete item;
+			firstChanged = firstChanged || adopted;
+		}
+	}
+
+	// resized
+	const uint32 standIn = fDrmInterface->StandIn();
+	if (standIn != 0 && fDrmInterface->TakeOutputModeChange(standIn))
+		firstChanged = true;
+
+	if (firstChanged) {
+		Screen* first = NULL;
+		ScreenOwner* firstOwner = NULL;
+		BAutolock locker(this);
+		for (int32 i = 0; i < fScreenList.CountItems(); i++) {
+			screen_item* each = fScreenList.ItemAt(i);
+			if (each->screen->HWInterface() == fDrmInterface) {
+				first = each->screen.Get();
+				firstOwner = each->owner;
+			}
+		}
+		locker.Unlock();
+
+		if (first != NULL && firstOwner != NULL)
+			firstOwner->ScreenChanged(first);
+	}
+
+	for (size_t i = 0; i < connected.size(); i++) {
+		if (!fDrmInterface->TakeOutputModeChange(connected[i]))
+			continue;
+
+		BAutolock locker(this);
+
+		Screen* screen = NULL;
+		ScreenOwner* owner = NULL;
+		for (int32 j = 0; j < fScreenList.CountItems(); j++) {
+			screen_item* item = fScreenList.ItemAt(j);
+			if (item->connector == connected[i]) {
+				screen = item->screen.Get();
+				owner = item->owner;
+			}
+		}
+
+		locker.Unlock();
+		if (screen != NULL && owner != NULL)
+			owner->ScreenChanged(screen);
 	}
 #endif
 }
@@ -321,6 +675,7 @@ ScreenManager::_AddHWInterface(HWInterface* interface, int32 id)
 			item->screen.SetTo(screen.Detach());
 			item->owner = NULL;
 			item->isVirtual = false;
+			item->connector = 0;
 			item->listener.SetTo(
 				new(nothrow) ScreenChangeListener(*this, item->screen.Get()));
 			if (item->listener.IsSet()
@@ -345,6 +700,10 @@ ScreenManager::MessageReceived(BMessage* message)
 	switch (message->what) {
 		case B_NODE_MONITOR:
 			// TODO: handle notification
+			break;
+
+		case kMsgOutputsChanged:
+			_SyncOutputs();
 			break;
 
 		default:

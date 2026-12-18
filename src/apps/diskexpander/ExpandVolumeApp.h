@@ -1,6 +1,5 @@
 /*
- * Copyright 2026, the Vitruvian project.
- * Distributed under the terms of the MIT License.
+ * Copyright 2026, Dario Casalinuovo. All rights reserved.
  */
 #ifndef _EXPAND_VOLUME_APP_H
 #define _EXPAND_VOLUME_APP_H
@@ -9,7 +8,7 @@
 #include <String.h>
 
 
-// TryNow popup: grow the system partition into the adjacent free space.
+// Grow the system partition into the adjacent free space.
 // One window, no servers; degrades to an explanatory no-op pane when the
 // volume cannot be read or no space is claimable.
 class ExpandVolumeApp : public BApplication {

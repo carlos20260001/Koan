@@ -8,15 +8,18 @@
 
 #include <Rect.h>
 #include <Region.h>
+#include <SwapChain.h>
 #include <Window.h>
 
 
 class BBitmap;
+class BCursor;
 class BMessage;
 
 namespace BPrivate {
 
 class PortLink;
+class SwapChain;
 
 
 // A top level window without a looper or a lock. The owner drives it from
@@ -56,16 +59,48 @@ public:
 			// B_POINTER_EVENTS delivers pointer events outside the surface.
 			void				SetEventMask(uint32 mask, uint32 options = 0);
 
+			// Same semantics as BWindow::AcquirePointerGrab(); flags are
+			// B_POINTER_GRAB_* from <PointerGrab.h>. Dropped with the surface.
+			status_t			AcquirePointerGrab(uint32 flags,
+									const BRect& confineTo = BRect());
+			status_t			ReleasePointerGrab();
+
+			// Shown while the pointer is over the surface; NULL is ignored.
+			void				SetCursor(const BCursor* cursor);
+
+			// Same units as BWindow::SetSizeLimits; the server may adjust them.
+			status_t			SetSizeLimits(float minWidth, float maxWidth,
+									float minHeight, float maxHeight);
+
 			BRect				Frame() const;
 
 			// B_RGB32, sized to the frame; reallocated on a size change.
+			// Contents persist across presents. The bitmap may change
+			// after Present(): fetch it again for every frame.
 			BBitmap*			Buffer();
 			void				Present(BRect rect);
 			void				Present(const BRegion& region);
 
+			// Imported dma-bufs shown without a copy; all of these are
+			// false when the surface has no swap chain.
+			bool				ExternalReady();
+			bool				ExternalImport(int fd,
+									const swap_chain_external& buffer,
+									int32* slot);
+			void				ExternalReset();
+			bool				PresentExternal(int32 slot,
+									const BRegion& damage);
+			bool				ExternalReleased(int32 slot) const;
+			bool				ExternalRefused() const;
+			// Microseconds between server flips, 0 when unknown.
+			int32				RefreshPeriod() const;
+
 private:
 			void				_HandleUpdate();
 			void				_DrawBuffer(BRect rect);
+			BBitmap*			_ChainBuffer();
+			bool				_ChainPresent(const BRegion& region);
+			void				_ChainDelete();
 
 			PortLink*			fLink;
 			port_id				fReplyPort;
@@ -78,6 +113,14 @@ private:
 			float				fMinHeight;
 			float				fMaxHeight;
 			BBitmap*			fBuffer;
+			// Swap chain of the root view, when the display policy offers them.
+			SwapChain*			fChain;
+			BBitmap*			fChainBitmaps[4];
+			// Where each buffer differs from the one presented last.
+			BRegion				fChainStale[4];
+			int32				fChainIndex;
+			int32				fLastIndex;
+			bool				fChainFailed;
 			status_t			fInitStatus;
 };
 

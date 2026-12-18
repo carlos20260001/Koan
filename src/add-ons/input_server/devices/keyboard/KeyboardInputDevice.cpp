@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <Application.h>
@@ -226,6 +227,11 @@ KeyboardDevice::Start()
 			close(fFD);
 			fFD = -1;
 		} else {
+			// Events become the messages' "when", which counts as
+			// system_time() does; the kernel stamps them with the calendar
+			// clock unless told otherwise.
+			if (libevdev_set_clock_id(fInputHandle, CLOCK_BOOTTIME) != 0)
+				fprintf(stderr, "keyboard: cannot set the event clock of %s\n", fPath);
 			BAutolock lock(fKeymapLock);
 			fKeymap.RetrieveCurrent();
 			_RebuildXkb();
@@ -915,6 +921,27 @@ KeyboardDevice::_ControlThread()
 					xkbBuf[numBytes] = '\0';
 					break;
 				}
+			}
+		}
+
+		// Shift inverts NumLock on the keypad, as in legacy
+		if (numBytes > 0 && (fModifiers & (B_SHIFT_KEY | B_NUM_LOCK))
+				== (B_SHIFT_KEY | B_NUM_LOCK)) {
+			switch (keycode) {
+				case KEY_KP7: case KEY_KP8: case KEY_KP9:
+				case KEY_KP4: case KEY_KP6:
+				case KEY_KP1: case KEY_KP2: case KEY_KP3:
+				case KEY_KP0: case KEY_KPDOT:
+					numBytes = 0;
+					for (int i = 0; kSpecialKeys[i].code != 0; i++) {
+						if (kSpecialKeys[i].code == keycode) {
+							xkbBuf[0] = kSpecialKeys[i].byte0;
+							xkbBuf[1] = '\0';
+							numBytes = 1;
+							break;
+						}
+					}
+					break;
 			}
 		}
 

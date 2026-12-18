@@ -57,6 +57,9 @@ enum {
 
 
 struct ViewLineArrayInfo;
+namespace BPrivate {
+	class PortLink;
+}
 
 
 class BView::Private {
@@ -78,6 +81,10 @@ public:
 			int32				CountLayoutItems();
 			void				RegisterLayoutItem(BLayoutItem* item);
 			void				DeregisterLayoutItem(BLayoutItem* item);
+
+			// Locks the window and selects the view in app_server.
+			bool				LockAndSwitch();
+			BPrivate::PortLink*	Link();
 
 			bool				RemoveSelf()
 									{ return fView->_RemoveSelf(); }
@@ -104,6 +111,11 @@ class PortLink;
 class ViewState {
 	public:
 		ViewState();
+		~ViewState();
+
+		// mirror app_server's push/pop so getters stay local after a pop
+		void Push();
+		void Pop();
 
 		inline bool IsValid(uint32 bit) const;
 		inline bool IsAllValid() const;
@@ -173,6 +185,10 @@ class ViewState {
 
 		// maintain our own rect as seen from the app while printing
 		BRect				print_rect;
+
+	private:
+		struct SavedState;
+		SavedState*			fSaved;
 };
 
 

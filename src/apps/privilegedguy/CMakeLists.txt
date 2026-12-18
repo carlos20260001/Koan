@@ -2,8 +2,8 @@ Application(PrivilegedGuy
 	SOURCES
 	MainWindow.cpp
 	PrivilegedGuyApp.cpp
-	LIBS shared localestub
+	LIBS be shared localestub
 	RDEF PrivilegedGuy.rdef
 )
 UsePrivateHeaders(PrivilegedGuy app interface shared)
-DoCatalogs("application/x-vnd.vos-PrivilegedGuy" apps/privilegedguy)
+DoCatalogs("x-vnd.vos-PrivilegedGuy" apps/privilegedguy)

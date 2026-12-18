@@ -185,6 +185,106 @@ ViewState::ViewState()
 	valid_flags = ~B_VIEW_CLIP_REGION_BIT;
 
 	archiving_flags = B_VIEW_FRAME_BIT | B_VIEW_RESIZE_BIT;
+	fSaved = NULL;
+}
+
+
+// Fields app_server copies into a pushed state and restores on pop.
+// View color and clipping are not part of it. The parent composite only
+// depends on the states below the current one, so it is restored as saved.
+struct ViewState::SavedState {
+	SavedState*			next;
+	BPoint				pen_location;
+	float				pen_size;
+	rgb_color			high_color;
+	rgb_color			low_color;
+	color_which			which_low_color;
+	float				which_low_color_tint;
+	color_which			which_high_color;
+	float				which_high_color_tint;
+	::pattern			pattern;
+	::drawing_mode		drawing_mode;
+	BPoint				origin;
+	float				scale;
+	BAffineTransform	transform;
+	join_mode			line_join;
+	cap_mode			line_cap;
+	float				miter_limit;
+	int32				fill_rule;
+	source_alpha		alpha_source_mode;
+	alpha_function		alpha_function_mode;
+	BFont				font;
+	uint16				font_flags;
+	bool				font_aliasing;
+	uint32				valid_flags;
+	BAffineTransform	parent_composite_transform;
+	float				parent_composite_scale;
+	BPoint				parent_composite_origin;
+};
+
+static const uint32 kNotSavedBits = B_VIEW_VIEW_COLOR_BIT
+	| B_VIEW_WHICH_VIEW_COLOR_BIT | B_VIEW_CLIP_REGION_BIT
+	| B_VIEW_PARENT_COMPOSITE_BIT;
+
+
+ViewState::~ViewState()
+{
+	while (fSaved != NULL) {
+		SavedState* next = fSaved->next;
+		delete fSaved;
+		fSaved = next;
+	}
+}
+
+
+void
+ViewState::Push()
+{
+	SavedState* saved = new(std::nothrow) SavedState;
+	if (saved == NULL)
+		return;
+
+#define SAVE(field) saved->field = field;
+	SAVE(pen_location) SAVE(pen_size) SAVE(high_color) SAVE(low_color)
+	SAVE(which_low_color) SAVE(which_low_color_tint) SAVE(which_high_color)
+	SAVE(which_high_color_tint) SAVE(pattern) SAVE(drawing_mode) SAVE(origin)
+	SAVE(scale) SAVE(transform) SAVE(line_join) SAVE(line_cap)
+	SAVE(miter_limit) SAVE(fill_rule) SAVE(alpha_source_mode)
+	SAVE(alpha_function_mode) SAVE(font) SAVE(font_flags) SAVE(font_aliasing)
+	SAVE(valid_flags) SAVE(parent_composite_transform)
+	SAVE(parent_composite_scale) SAVE(parent_composite_origin)
+#undef SAVE
+	saved->next = fSaved;
+	fSaved = saved;
+}
+
+
+void
+ViewState::Pop()
+{
+	SavedState* saved = fSaved;
+	if (saved == NULL) {
+		// unbalanced pop, ask the server again
+		valid_flags &= B_VIEW_VIEW_COLOR_BIT | B_VIEW_WHICH_VIEW_COLOR_BIT;
+		return;
+	}
+	fSaved = saved->next;
+
+#define LOAD(field) field = saved->field;
+	LOAD(pen_location) LOAD(pen_size) LOAD(high_color) LOAD(low_color)
+	LOAD(which_low_color) LOAD(which_low_color_tint) LOAD(which_high_color)
+	LOAD(which_high_color_tint) LOAD(pattern) LOAD(drawing_mode) LOAD(origin)
+	LOAD(scale) LOAD(transform) LOAD(line_join) LOAD(line_cap)
+	LOAD(miter_limit) LOAD(fill_rule) LOAD(alpha_source_mode)
+	LOAD(alpha_function_mode) LOAD(font) LOAD(font_flags) LOAD(font_aliasing)
+	LOAD(parent_composite_transform) LOAD(parent_composite_scale)
+	LOAD(parent_composite_origin)
+#undef LOAD
+
+	valid_flags = (valid_flags & kNotSavedBits & ~B_VIEW_CLIP_REGION_BIT
+			& ~B_VIEW_PARENT_COMPOSITE_BIT)
+		| (saved->valid_flags & (~kNotSavedBits | B_VIEW_PARENT_COMPOSITE_BIT));
+	delete saved;
 }
 
 
@@ -1043,7 +1143,7 @@ BView::SetFlags(uint32 flags)
 		uint32 changesFlags = flags ^ fFlags;
 		if (changesFlags & (B_WILL_DRAW | B_FULL_UPDATE_ON_RESIZE
 				| B_FRAME_EVENTS | B_SUBPIXEL_PRECISE
-				| B_TRANSPARENT_BACKGROUND)) {
+				| B_TRANSPARENT_BACKGROUND | B_DRAW_ON_CHILDREN)) {
 			_CheckLockAndSwitchCurrent();
 
 			fOwner->fLink->StartMessage(AS_VIEW_SET_FLAGS);
@@ -1532,6 +1632,18 @@ BView::DragMessage(BMessage* message, BBitmap* image,
 		BMessage::Private::CollectSendBufferCaps(buffer, &dragCaps,
 			&dragCapCount);
 
+		// nexus PORT_MAX_MESSAGE_CAPS
+		static const size_t kMaxMessageCaps = 4096;
+		if (dragCapCount > kMaxMessageCaps) {
+			// Refuse before sending, a failed flush would leave the
+			// half-built request queued.
+			fprintf(stderr, "BView::DragMessage() - too many references\n");
+			free(dragCaps);
+			delete [] buffer;
+			delete image;
+			return;
+		}
+
 		fOwner->fLink->StartMessage(AS_VIEW_DRAG_IMAGE);
 		fOwner->fLink->Attach<int32>(image->_ServerToken());
 		fOwner->fLink->Attach<int32>((int32)dragMode);
@@ -1843,6 +1955,7 @@ BView::PushState()
 
 	fOwner->fLink->StartMessage(AS_VIEW_PUSH_STATE);
 
+	fState->Push();
 	fState->valid_flags &= ~B_VIEW_PARENT_COMPOSITE_BIT;
 
 	// initialize origin, scale and transform, new states start "clean".
@@ -1862,8 +1975,8 @@ BView::PopState()
 	fOwner->fLink->StartMessage(AS_VIEW_POP_STATE);
 	_FlushIfNotInTransaction();
 
-	// invalidate all flags (except those that are not part of pop/push)
-	fState->valid_flags = B_VIEW_VIEW_COLOR_BIT;
+	// restore the pushed values and parent composite, clipping is asked again
+	fState->Pop();
 }
 
 
@@ -7307,6 +7420,20 @@ BView::Private::StrokeFrameLineArray(BRect frame, int32 rings, uint32 borders,
 	fView->fOwner->fLink->Attach(lines, count * sizeof(ViewLineArrayInfo));
 
 	fView->_FlushIfNotInTransaction();
+}
+
+
+bool
+BView::Private::LockAndSwitch()
+{
+	return fView->_CheckOwnerLockAndSwitchCurrent();
+}
+
+
+BPrivate::PortLink*
+BView::Private::Link()
+{
+	return fView->fOwner != NULL ? fView->fOwner->fLink : NULL;
 }
 
 

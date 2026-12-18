@@ -192,13 +192,14 @@ public:
 			page.top + fPrintable.top * scale,
 			page.left + fPrintable.right * scale,
 			page.top + fPrintable.bottom * scale);
+
 		SetHighColor(128, 128, 255);
 		StrokeRect(printable);
 	}
 
 private:
-	BRect	fPaper;
-	BRect	fPrintable;
+	BRect		fPaper;
+	BRect		fPrintable;
 };
 
 

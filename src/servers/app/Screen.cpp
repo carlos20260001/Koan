@@ -240,7 +240,10 @@ Screen::Frame() const
 		width = mode.virtual_width;
 		height = mode.virtual_height;
 	}
-	return BRect(0, 0, width - 1, height - 1);
+
+	BRect frame(0, 0, width - 1, height - 1);
+	frame.OffsetBy(fHWInterface->Origin());
+	return frame;
 }
 
 

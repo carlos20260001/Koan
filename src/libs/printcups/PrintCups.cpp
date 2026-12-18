@@ -478,10 +478,29 @@ printcups_submit_spool(const char* spoolPath, BMessage* settings,
 	BString pdfPath(spoolPath);
 	pdfPath << ".pdf";
 
+	// Pictures are relative to the printable rect; else the queue margins.
+	float offsetX = info.margin_left;
+	float offsetY = info.margin_top;
+	BRect printable;
+	if (merged.FindRect(PSRV_FIELD_PRINTABLE_RECT, &printable) == B_OK) {
+		offsetX = printable.left;
+		offsetY = printable.top;
+	}
+
+	// The page setup's paper wins over the queue's default.
+	float paperWidth = info.paper_width;
+	float paperHeight = info.paper_height;
+	BRect paperRect;
+	if (merged.FindRect(PSRV_FIELD_PAPER_RECT, &paperRect) == B_OK
+		&& paperRect.IsValid()) {
+		paperWidth = paperRect.Width() + 1;
+		paperHeight = paperRect.Height() + 1;
+	}
+
 	// Scale 72dpi == 1.0 (points).
 	float scale = 1.0f;
 	status = printcups_render_pages_pdf(pdfPath.String(), &pages,
-		info.paper_width, info.paper_height, scale, jobName);
+		paperWidth, paperHeight, scale, jobName, offsetX, offsetY);
 
 	// Free page pictures regardless of render result.
 	for (int32 i = 0; i < pages.CountItems(); i++)

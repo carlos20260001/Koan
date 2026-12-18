@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -30,9 +31,16 @@
 #include <string>
 
 extern "C" {
+#include <drm/drm.h>
+#include <drm/virtgpu_drm.h>
 #include <libseat.h>
 #include <libudev.h>
 #include <security/pam_appl.h>
+
+#include <File.h>
+#include <Message.h>
+
+#include <locale/LinuxLocale.h>
 }
 
 #include <AppDefs.h>
@@ -91,6 +99,30 @@ static uid_t sUserUid            = (uid_t)-1;
 static gid_t sUserGid            = (gid_t)-1;
 static bool  sGreeterMode        = false;
 static char  sRuntimeDir[PATH_MAX] = "";
+static bool  sDebugLogs          = false;
+
+
+static bool
+kernel_cmdline_has(const char* option)
+{
+	char cmdline[4096];
+	int fd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	ssize_t n = read(fd, cmdline, sizeof(cmdline) - 1);
+	close(fd);
+	if (n <= 0)
+		return false;
+	cmdline[n] = '\0';
+
+	char* save = NULL;
+	for (char* token = strtok_r(cmdline, " \n", &save); token != NULL;
+			token = strtok_r(NULL, " \n", &save)) {
+		if (strcmp(token, option) == 0)
+			return true;
+	}
+	return false;
+}
 
 
 static const char*
@@ -315,6 +347,8 @@ static char    sLaunchPortName[64] = "";
 static struct libseat* sSeat        = NULL;
 static int              sDrmFd       = -1;
 static int              sDrmDeviceId = -1;
+static struct drm_extra_card sDrmExtras[DRM_MAX_EXTRA_CARDS];
+static int              sDrmExtraCount = 0;
 static volatile bool    sSessionActive = false;
 static volatile bool    sRunning       = true;
 static volatile bool    sShuttingDown  = false;
@@ -525,6 +559,81 @@ launch_reply(port_id replyPort, int32 replyToken, status_t error)
 }
 
 
+// The user's V\\OS language and formatting choice, as glibc/gettext env.
+// It wins over what PAM or /etc/default/locale set; without settings
+// those stay. Runs in a forked child, so the euid switch is safe.
+static void
+apply_user_locale()
+{
+	if (sUserHome[0] == '\0' || seteuid(sUserUid) != 0)
+		return;
+
+	BMessage settings;
+	char path[PATH_MAX + 32];
+	snprintf(path, sizeof(path), "%s/config/settings/Locale settings",
+		sUserHome);
+	BFile file(path, B_READ_ONLY);
+	status_t status = file.InitCheck();
+	if (status == B_OK)
+		status = settings.Unflatten(&file);
+	if (seteuid(0) != 0)
+		_exit(126);
+	if (status != B_OK)
+		return;
+
+	std::string lang;
+	std::string languages;
+	const char* id;
+	for (int32 i = 0; settings.FindString("language", i, &id) == B_OK; i++) {
+		std::string locale = BPrivate::linux_locale_for_language(id);
+		std::string base(locale, 0, locale.find('_'));
+		if (i == 0)
+			lang = locale;
+		std::string entries[] = { locale, base };
+		for (int e = 0; e < 2; e++) {
+			// Colon-delimited, so match whole entries.
+			std::string wrapped = ":" + languages + ":";
+			if (wrapped.find(":" + entries[e] + ":") == std::string::npos) {
+				if (!languages.empty())
+					languages += ":";
+				languages += entries[e];
+			}
+		}
+	}
+	if (lang.empty())
+		return;
+
+	// gettext language names carry no codeset.
+	std::string gettext;
+	for (size_t pos = 0; pos <= languages.size();) {
+		size_t end = languages.find(':', pos);
+		if (end == std::string::npos)
+			end = languages.size();
+		std::string entry = languages.substr(pos, end - pos);
+		entry = entry.substr(0, entry.find('.'));
+		if (!entry.empty()) {
+			if (!gettext.empty())
+				gettext += ":";
+			gettext += entry;
+		}
+		pos = end + 1;
+	}
+
+	setenv("LANG", lang.c_str(), 1);
+	setenv("LANGUAGE", gettext.c_str(), 1);
+
+	const char* conventions;
+	if (settings.FindString("conventions", &conventions) == B_OK
+		&& conventions[0] != '\0' && strcmp(conventions, "root") != 0) {
+		std::string format = BPrivate::linux_locale_for_language(conventions);
+		static const char* const kFormatVars[] = { "LC_TIME", "LC_NUMERIC",
+			"LC_MONETARY", "LC_MEASUREMENT", "LC_PAPER" };
+		for (size_t i = 0; i < sizeof(kFormatVars) / sizeof(kFormatVars[0]); i++)
+			setenv(kFormatVars[i], format.c_str(), 1);
+	}
+}
+
+
 // Environment shared by every process the session starts.
 static void
 apply_session_env(const char* name)
@@ -542,6 +651,11 @@ apply_session_env(const char* name)
 	setenv("XDG_SESSION_DESKTOP", "vitruvian", 1);
 	// Native plugin first; Qt falls back to X when it is missing.
 	setenv("QT_QPA_PLATFORM", "haiku;xcb", 0);
+	// Firefox uses the native tab; other GTK clients keep their default.
+	setenv("MOZ_GTK_TITLEBAR_DECORATION", "system", 0);
+	// Debian's user PATH: games live outside the system default.
+	setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin"
+		":/usr/local/games:/usr/games", 1);
 	// No portal backend runs here, and GTK blocks ~20s on its D-Bus
 	// activation otherwise.
 	setenv("GTK_USE_PORTAL", "0", 0);
@@ -607,6 +721,8 @@ apply_session_env(const char* name)
 	setenv("HOME",    sUserHome, 1);
 	setenv("USER",    sUserName, 1);
 	setenv("LOGNAME", sUserName, 1);
+
+	apply_user_locale();
 }
 
 
@@ -662,13 +778,15 @@ launch_fanout_server(const KnownServer* ks, port_id replyPort, int32 replyToken,
 	if (pid == 0) {
 		close(fds[0]);
 
-		char logpath[256];
-		snprintf(logpath, sizeof(logpath), "/var/log/%s.log", name);
-		int logfd = open(logpath, O_WRONLY | O_CREAT | O_APPEND, 0644);
-		if (logfd >= 0) {
-			dup2(logfd, STDOUT_FILENO);
-			dup2(logfd, STDERR_FILENO);
-			close(logfd);
+		if (sDebugLogs) {
+			char logpath[256];
+			snprintf(logpath, sizeof(logpath), "/var/log/%s.log", name);
+			int logfd = open(logpath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+			if (logfd >= 0) {
+				dup2(logfd, STDOUT_FILENO);
+				dup2(logfd, STDERR_FILENO);
+				close(logfd);
+			}
 		}
 
 		char buf[32];
@@ -681,6 +799,20 @@ launch_fanout_server(const KnownServer* ks, port_id replyPort, int32 replyToken,
 				snprintf(buf, sizeof(buf), "%d", ifd);
 				setenv("JANUS_DRM_FD", buf, 1);
 			}
+
+			// The other cards with connectors, as "fd:card,fd:card".
+			char extras[128];
+			extras[0] = '\0';
+			for (int i = 0; i < sDrmExtraCount; i++) {
+				int efd = dup(sDrmExtras[i].fd);
+				if (efd < 0)
+					continue;
+				size_t used = strlen(extras);
+				snprintf(extras + used, sizeof(extras) - used, "%s%d:%d",
+					used > 0 ? "," : "", efd, sDrmExtras[i].cardIndex);
+			}
+			if (extras[0] != '\0')
+				setenv("JANUS_DRM_FDS", extras, 1);
 		} else if (ks->needs_drm) {
 			// Safe Mode / nomodeset: no DRM device. Tell app_server to skip
 			// DRM entirely and fall back to fbdev instead of hanging in
@@ -1154,29 +1286,6 @@ drm_card_present()
 }
 
 
-static bool
-kernel_cmdline_has(const char* option)
-{
-	char cmdline[4096];
-	int fd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
-	if (fd < 0)
-		return false;
-	ssize_t n = read(fd, cmdline, sizeof(cmdline) - 1);
-	close(fd);
-	if (n <= 0)
-		return false;
-	cmdline[n] = '\0';
-
-	char* save = NULL;
-	for (char* token = strtok_r(cmdline, " \n", &save); token != NULL;
-			token = strtok_r(NULL, " \n", &save)) {
-		if (strcmp(token, option) == 0)
-			return true;
-	}
-	return false;
-}
-
-
 static void
 ownToUser(const char* path)
 {
@@ -1366,7 +1475,8 @@ open_drm_device()
 	int fd = -1;
 	int cardIndex = -1;
 	const char* why = NULL;
-	if (!drm_select_seat_device(sSeat, deviceId, fd, cardIndex, why)) {
+	if (!drm_select_seat_device(sSeat, deviceId, fd, cardIndex, why,
+			sDrmExtras, &sDrmExtraCount)) {
 		fprintf(stderr, "janus_session: could not open any KMS DRM device\n");
 		return false;
 	}
@@ -1581,6 +1691,58 @@ run_first_login_for_user()
 }
 
 
+// ~/config/settings/boot/UserBootscript, on every login, inside the session
+// so the apps it starts stay up.
+static void
+run_user_script(const char* path)
+{
+	if (sUserUid == (uid_t)-1 || sUserHome[0] == '\0')
+		return;
+	if (access(path, R_OK) != 0)
+		return;
+
+	gid_t* groups = NULL;
+	int ngroups = 0;
+	if (!resolve_user_groups(&groups, &ngroups)) {
+		fprintf(stderr, "janus_session: %s: cannot resolve groups for %s\n",
+			path, sUserName);
+		return;
+	}
+
+	pid_t child = fork();
+	if (child == 0) {
+		setenv("HOME",    sUserHome, 1);
+		setenv("USER",    sUserName, 1);
+		setenv("LOGNAME", sUserName, 1);
+		if (!drop_to_user(groups, ngroups))
+			_exit(1);
+		if (chdir(sUserHome) != 0)
+			_exit(1);
+		char* const argv[] = { (char*)"/bin/sh", (char*)path, NULL };
+		execv("/bin/sh", argv);
+		_exit(127);
+	}
+	free(groups);
+	if (child < 0)
+		return;
+
+	int status;
+	waitpid(child, &status, 0);
+	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+		fprintf(stderr, "janus_session: %s exited %d\n", path, status);
+}
+
+
+static void
+run_user_bootscript()
+{
+	char path[PATH_MAX + 64];
+	snprintf(path, sizeof(path), "%s/config/settings/boot/UserBootscript",
+		sUserHome);
+	run_user_script(path);
+}
+
+
 static void*
 _first_login_thread(void*)
 {
@@ -1589,6 +1751,9 @@ _first_login_thread(void*)
 			"running anyway (replicants may not install)\n");
 	}
 	run_first_login_for_user();
+	// Every login, so apps installed since the last one are registered.
+	run_user_script("/system/boot/RegisterAppTypes");
+	run_user_bootscript();
 	return NULL;
 }
 
@@ -1662,6 +1827,7 @@ run_signature_migration_for_user()
 //
 // The session owns the display socket and starts Xvitr on the first
 // connection. The socket outlives the server, so a later client restarts it.
+// The socket exists even without Xvitr installed; clients are then refused.
 
 static const char* const kXServer = "/usr/bin/Xvitr";
 static int    sXDisplay  = -1;
@@ -1671,6 +1837,7 @@ static bigtime_t sXStarted = 0;
 static char   sXSockPath[64] = "";
 static char   sXLockPath[64] = "";
 static char   sXAuthPath[PATH_MAX] = "";
+static pid_t  sXAlertPid = -1;
 
 
 static bool
@@ -1842,10 +2009,82 @@ x_release_display()
 }
 
 
+// D-Bus-activated services (portals, gvfs) start from the user manager, which
+// knows nothing of the display reserved here; without it GTK portal backends
+// fail with "cannot open display" and apps wait out the activation timeout.
+static void
+x_export_env()
+{
+	gid_t* groups = NULL;
+	int ngroups = 0;
+	if (!resolve_user_groups(&groups, &ngroups))
+		return;
+
+	pid_t pid = fork();
+	if (pid == 0) {
+		apply_session_env("systemctl");
+		if (!drop_to_user(groups, ngroups))
+			_exit(126);
+		execlp("systemctl", "systemctl", "--user", "import-environment",
+			"DISPLAY", "XAUTHORITY", "LANG", "LANGUAGE", "LC_TIME",
+			"LC_NUMERIC", "LC_MONETARY", "LC_MEASUREMENT", "LC_PAPER",
+			getenv("GSK_RENDERER") != NULL ? "GSK_RENDERER" : (char*)NULL,
+			(char*)NULL);
+		_exit(127);
+	}
+	free(groups);
+	if (pid > 0)
+		waitpid(pid, NULL, 0);
+}
+
+
+// True when no render node can draw in hardware: no node at all, or a
+// virtio GPU without 3D.
+static bool
+x_gpu_is_software()
+{
+	DIR* dir = opendir("/dev/dri");
+	if (dir == NULL)
+		return true;
+
+	bool software = true;
+	while (struct dirent* entry = readdir(dir)) {
+		if (strncmp(entry->d_name, "renderD", 7) != 0)
+			continue;
+		char path[PATH_MAX];
+		snprintf(path, sizeof(path), "/dev/dri/%s", entry->d_name);
+		int fd = open(path, O_RDWR | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+
+		char name[32] = "";
+		struct drm_version version = {};
+		version.name = name;
+		version.name_len = sizeof(name) - 1;
+		bool hardware = ioctl(fd, DRM_IOCTL_VERSION, &version) == 0;
+		if (hardware && strcmp(name, "virtio_gpu") == 0) {
+			int features = 0;
+			struct drm_virtgpu_getparam param = {};
+			param.param = VIRTGPU_PARAM_3D_FEATURES;
+			param.value = (uint64_t)(uintptr_t)&features;
+			hardware = ioctl(fd, DRM_IOCTL_VIRTGPU_GETPARAM, &param) == 0
+				&& features != 0;
+		}
+		close(fd);
+		if (hardware) {
+			software = false;
+			break;
+		}
+	}
+	closedir(dir);
+	return software;
+}
+
+
 static void
 x_session_setup()
 {
-	if (sGreeterMode || access(kXServer, X_OK) != 0)
+	if (sGreeterMode)
 		return;
 
 	mkdir("/tmp/.X11-unix", 01777);
@@ -1870,7 +2109,12 @@ x_session_setup()
 		snprintf(name, sizeof(name), ":%d", n);
 		setenv("DISPLAY", name, 1);
 		setenv("XAUTHORITY", sXAuthPath, 1);
+		// GTK's GL renderer on llvmpipe shows black first frames and is
+		// slower than its software one.
+		if (x_gpu_is_software())
+			setenv("GSK_RENDERER", "cairo", 0);
 		printf("janus_session: X display %s reserved\n", name);
+		x_export_env();
 		return;
 	}
 	fprintf(stderr, "janus_session: no free X display\n");
@@ -1895,12 +2139,14 @@ x_start_server()
 		return;
 	}
 	if (pid == 0) {
-		int logfd = open("/var/log/Xvitr.log",
-			O_WRONLY | O_CREAT | O_APPEND, 0644);
-		if (logfd >= 0) {
-			dup2(logfd, STDOUT_FILENO);
-			dup2(logfd, STDERR_FILENO);
-			close(logfd);
+		if (sDebugLogs) {
+			int logfd = open("/var/log/Xvitr.log",
+				O_WRONLY | O_CREAT | O_APPEND, 0644);
+			if (logfd >= 0) {
+				dup2(logfd, STDOUT_FILENO);
+				dup2(logfd, STDERR_FILENO);
+				close(logfd);
+			}
 		}
 		fcntl(sXSocket, F_SETFD, 0);
 		apply_session_env("Xvitr");
@@ -1920,6 +2166,82 @@ x_start_server()
 	sXPid = pid;
 	sXStarted = system_time();
 	printf("janus_session: Xvitr started pid=%d on %s\n", (int)pid, number);
+}
+
+
+// Tells the user why the X client got no display; one alert at a time.
+static void
+x_alert_missing_server()
+{
+	if (sXAlertPid > 0)
+		return;
+
+	gid_t* groups = NULL;
+	int ngroups = 0;
+	if (!resolve_user_groups(&groups, &ngroups))
+		return;
+
+	pid_t pid = fork();
+	if (pid < 0) {
+		free(groups);
+		return;
+	}
+	if (pid == 0) {
+		apply_session_env("alert");
+		if (!drop_to_user(groups, ngroups))
+			_exit(126);
+		if (chdir(sUserHome) != 0 && chdir("/") != 0)
+			_exit(126);
+		execl("/bin/alert", "alert", "--warning",
+			"This application needs the X Window System, which is not "
+			"installed.\n\nInstall the X Window System component from the "
+			"Store, or run \"sudo apt install xvitruvian-launcher\" in "
+			"Terminal.", "OK", (char*)NULL);
+		_exit(127);
+	}
+	free(groups);
+	sXAlertPid = pid;
+}
+
+
+// A client connected: start the server, or refuse the client without one.
+static void
+x_client_pending()
+{
+	if (access(kXServer, X_OK) == 0) {
+		x_start_server();
+		return;
+	}
+	int flags = fcntl(sXSocket, F_GETFL);
+	fcntl(sXSocket, F_SETFL, flags | O_NONBLOCK);
+	bool alert = false;
+	int fd;
+	while ((fd = accept4(sXSocket, NULL, NULL, SOCK_CLOEXEC)) >= 0) {
+		char comm[64] = "?";
+		struct ucred cred = {};
+		socklen_t len = sizeof(cred);
+		if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) == 0) {
+			char path[32];
+			snprintf(path, sizeof(path), "/proc/%d/comm", (int)cred.pid);
+			FILE* f = fopen(path, "r");
+			if (f != NULL) {
+				if (fgets(comm, sizeof(comm), f) != NULL)
+					comm[strcspn(comm, "\n")] = '\0';
+				fclose(f);
+			}
+		}
+		// The GStreamer plugin scanner constructs every frei0r effect while
+		// it rebuilds the registry, and some of them probe the display.
+		bool probe = strcmp(comm, "gst-plugin-scan") == 0;
+		printf("janus_session: refused X client %s pid=%d%s\n", comm,
+			(int)cred.pid, probe ? " (probe)" : "");
+		if (!probe)
+			alert = true;
+		close(fd);
+	}
+	fcntl(sXSocket, F_SETFL, flags);
+	if (alert)
+		x_alert_missing_server();
 }
 
 
@@ -2049,6 +2371,8 @@ teardown_and_exit()
 	kill_fanout();
 	kill_session_cgroup();
 
+	for (int i = 0; i < sDrmExtraCount && sSeat; i++)
+		libseat_close_device(sSeat, sDrmExtras[i].deviceId);
 	if (sDrmDeviceId >= 0 && sSeat)
 		libseat_close_device(sSeat, sDrmDeviceId);
 	if (sSeat) {
@@ -2309,7 +2633,7 @@ daemon_loop()
 				if ((pfds[i].revents & POLLIN) == 0)
 					continue;
 				if (i == xIndex) {
-					x_start_server();
+					x_client_pending();
 				} else if (pfds[i].fd == seat_fd) {
 					if (sSeat)
 						libseat_dispatch(sSeat, 0);
@@ -2333,11 +2657,23 @@ daemon_loop()
 				sXPid = -1;
 				continue;
 			}
+			if (reaped == sXAlertPid) {
+				sXAlertPid = -1;
+				continue;
+			}
 			// A zero exit is the registrar's logout quit dance; only
 			// deaths earn a supervised restart.
-			if (invalidate_app_by_pid(reaped, name, sizeof(name))
-					&& exit_warrants_restart(status))
-				schedule_restart(name);
+			if (invalidate_app_by_pid(reaped, name, sizeof(name))) {
+				if (exit_warrants_restart(status))
+					schedule_restart(name);
+				else if (!sShuttingDown && strcmp(name, "app_server") == 0) {
+					// Nobody asked for this exit (SIGTERM, say); the
+					// session has no window server, so end it.
+					fprintf(stderr, "janus_session: app_server exited "
+						"cleanly; ending session\n");
+					teardown_and_exit();
+				}
+			}
 		}
 	}
 
@@ -2447,6 +2783,8 @@ main(int argc, char** argv)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	setvbuf(stderr, NULL, _IONBF, 0);
+
+	sDebugLogs = kernel_cmdline_has("vitruvian.sshdebug");
 
 	setsid();
 	signal(SIGTERM, sig_handler);

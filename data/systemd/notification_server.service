@@ -8,6 +8,7 @@ Requires=janus.service app_server.service
 BusName=org.freedesktop.Notifications
 
 [Service]
+ExecStartPre=-/usr/libexec/vos-rotate-log /var/log/notification_server.log
 Type=forking
 PIDFile=/run/vos/notification_server.pid
 ExecStart=/system/servers/janus_launch notification_server

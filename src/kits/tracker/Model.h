@@ -85,7 +85,7 @@ public:
 	Model(const entry_ref*, bool traverse = false, bool open = false,
 		bool writable = false);
 	Model(const node_ref* dirNode, const node_ref* node, const char* name,
-		bool open = false, bool writable = false);
+		bool open = false, bool writable = false, int dirFd = -1);
 	~Model();
 
 	Model& operator=(const Model&);
@@ -97,7 +97,8 @@ public:
 	status_t SetTo(const entry_ref*, bool traverse = false,
 		bool open = false, bool writable = false);
 	status_t SetTo(const node_ref* dirNode, const node_ref* node,
-		const char* name, bool open = false, bool writable = false);
+		const char* name, bool open = false, bool writable = false,
+		int dirFd = -1);
 
 	int CompareFolderNamesFirst(const Model* compare) const;
 
@@ -105,6 +106,7 @@ public:
 	status_t OpenNode(bool writable = false);
 		// also used to switch from read-only to writable
 	void CloseNode();
+	void Unpin();
 	bool IsNodeOpen() const;
 	bool IsNodeOpenForWriting() const;
 
@@ -261,7 +263,10 @@ private:
 	entry_ref fEntryRef;
 	StatStruct fStatBuf;
 	time_t fCreationTime = 0;
+	void _ReadNodeRef();
+
 	node_ref fNodeRef;
+	bool fUnpinned = false;
 	BString fMimeType;
 		// should use string that may be shared for common types
 

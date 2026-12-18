@@ -112,13 +112,14 @@ main()
 
 
 BRect
-DeskbarScreenFrame(BWindow* window)
+DeskbarScreenFrame(BWindow* /*window*/)
 {
 	BRect frame;
 	if (BPrivate::get_display_frame(BRect(), false, frame) == B_OK
 		&& frame.IsValid())
 		return frame;
-	return window != NULL ? BScreen(window).Frame() : BScreen().Frame();
+	// Without a display layout the Deskbar lives on the main screen.
+	return BScreen(B_MAIN_SCREEN_ID).Frame();
 }
 
 
@@ -1158,6 +1159,17 @@ TBarApp::_AddTeamLocked(team_id team, uint32 flags, const char* sig,
 		DesktopEntry entry(desktopEntryPath.String());
 		if (entry.IsValid() && entry.Name()[0] != '\0')
 			name = entry.Name();
+	} else if (strncasecmp(sig, "application/x-vnd.vos-x-", 24) == 0) {
+		// X clients run through an interpreter (java, python) have the
+		// interpreter as app file: the entry's own name is the type's
+		// description.
+		BMimeType sigMime(sig);
+		char description[B_MIME_TYPE_LENGTH];
+		if (sigMime.InitCheck() == B_OK
+			&& sigMime.GetShortDescription(description) == B_OK
+			&& description[0] != '\0') {
+			name = description;
+		}
 	}
 
 	BarTeamInfo* barInfo = new BarTeamInfo(new BList(), flags, strdup(sig),

@@ -19,7 +19,9 @@
 #include <math.h>
 #include <new>
 #include <stdio.h>
+#include <stdlib.h>
 
+#include <Autolock.h>
 #include <Debug.h>
 
 #include <DirectWindow.h>
@@ -34,10 +36,13 @@
 #include "Desktop.h"
 #include "DrawingEngine.h"
 #include "HWInterface.h"
+#include "OverlayPlane.h"
+#include "Screen.h"
 #include "MessagePrivate.h"
 #include "PortLink.h"
 #include "ServerApp.h"
 #include "ServerWindow.h"
+#include "ViewSwapChain.h"
 #include "WindowBehaviour.h"
 #include "Workspace.h"
 #include "WorkspacesView.h"
@@ -78,6 +83,7 @@ Window::Window(const BRect& frame, const char *name,
 	fTitle(name),
 	fFrame(frame),
 	fScreen(NULL),
+	fOverlayPlane(NULL),
 
 	fVisibleRegion(),
 	fVisibleContentRegion(),
@@ -101,6 +107,7 @@ Window::Window(const BRect& frame, const char *name,
 	fPendingUpdateSession(&fUpdateSessions[1]),
 	fUpdateRequested(false),
 	fInUpdate(false),
+	fResized(false),
 	fUpdatesEnabled(false),
 
 	// Windows start hidden
@@ -172,6 +179,14 @@ Window::Window(const BRect& frame, const char *name,
 
 Window::~Window()
 {
+	_ReleaseExposeHold();
+	ReleaseOverlay();
+	fSwapChainLock.Lock();
+	for (size_t i = 0; i < fSwapChains.size(); i++)
+		fSwapChains[i]->Detach();
+	fSwapChains.clear();
+	fSwapChainLock.Unlock();
+
 	if (fTopView.IsSet()) {
 		fTopView->DetachedFromWindow();
 	}
@@ -221,6 +236,197 @@ Window::SetClipping(BRegion* stillAvailableOnScreen)
 		border.IntersectWith(&fVisibleRegion);
 		if (border.CountRects() > 0)
 			ProcessDirtyRegion(border);
+	}
+
+	if (fOverlayPlane != NULL) {
+		// moved, resized, hidden or partly covered: back to composition
+		BRegion uncovered(fOverlayRect);
+		uncovered.Exclude(&VisibleContentRegion());
+		if (fFrame != fOverlayFrame || !IsVisible()
+				|| uncovered.CountRects() > 0)
+			ReleaseBitmapOverlay(true);
+	}
+
+	BAutolock locker(fSwapChainLock);
+	for (size_t i = 0; i < fSwapChains.size(); i++)
+		fSwapChains[i]->Revalidate();
+}
+
+
+void
+Window::FlushSwapChains()
+{
+	BAutolock locker(fSwapChainLock);
+	for (size_t i = 0; i < fSwapChains.size(); i++)
+		fSwapChains[i]->Flush(fDrawingEngine.Get());
+}
+
+
+void
+Window::AddSwapChain(ViewSwapChain* chain)
+{
+	BAutolock locker(fSwapChainLock);
+	try {
+		fSwapChains.push_back(chain);
+	} catch (std::bad_alloc&) {
+	}
+}
+
+
+void
+Window::RemoveSwapChain(ViewSwapChain* chain)
+{
+	BAutolock locker(fSwapChainLock);
+	for (size_t i = 0; i < fSwapChains.size(); i++) {
+		if (fSwapChains[i] == chain) {
+			fSwapChains.erase(fSwapChains.begin() + i);
+			break;
+		}
+	}
+}
+
+
+void
+Window::VisibleViewRegion(View* view, BRegion& region)
+{
+	region.MakeEmpty();
+	if (!IsVisible())
+		return;
+
+	if (!fContentRegionValid)
+		_UpdateContentRegion();
+	region = VisibleContentRegion();
+	region.IntersectWith(&view->ScreenAndUserClipping(&fContentRegion));
+}
+
+
+void
+Window::ComposeSwapChains(ServerBitmap* target, const BRect& bounds)
+{
+	BAutolock locker(fSwapChainLock);
+	for (size_t i = 0; i < fSwapChains.size(); i++)
+		fSwapChains[i]->Compose(target, bounds);
+
+	if (fOverlayPlane == NULL || fOverlayBitmap.Get() == NULL)
+		return;
+
+	ServerBitmap* bitmap = fOverlayBitmap.Get();
+	const BRect area = fOverlayRect & bounds;
+	if (!area.IsValid())
+		return;
+
+	SwapChainCpuRead reading(bitmap);
+	target->ImportBits(bitmap->Bits(), bitmap->BitsLength(),
+		bitmap->BytesPerRow(), bitmap->ColorSpace(),
+		BPoint(area.left - fOverlayRect.left, area.top - fOverlayRect.top),
+		BPoint(area.left - bounds.left, area.top - bounds.top),
+		area.IntegerWidth() + 1, area.IntegerHeight() + 1);
+}
+
+
+/*static*/ bool
+Window::BitmapOverlayEnabled()
+{
+	static const bool enabled = getenv("VOS_OVERLAY_GL") != NULL
+		&& atoi(getenv("VOS_OVERLAY_GL")) == 1;
+	return enabled;
+}
+
+
+bool
+Window::IsRectFullyVisible(View* view, const BRect& screenRect)
+{
+	if (!IsVisible())
+		return false;
+
+	if (!fContentRegionValid)
+		_UpdateContentRegion();
+	BRegion visible(VisibleContentRegion());
+	visible.IntersectWith(&view->ScreenAndUserClipping(&fContentRegion));
+	BRegion uncovered(screenRect);
+	uncovered.Exclude(&visible);
+	return uncovered.CountRects() == 0;
+}
+
+
+bool
+Window::TryOverlayBitmap(View* view, ServerBitmap* bitmap,
+	const BRect& source, const BRect& screenRect)
+{
+	if (!BitmapOverlayEnabled() || bitmap == NULL || bitmap->GbmBuffer() == NULL
+			|| IsOffscreenWindow() || fScreen == NULL || !IsVisible())
+		return false;
+
+	// whole bitmap, unscaled, on whole pixels
+	const BRect bounds(0, 0, bitmap->Width() - 1, bitmap->Height() - 1);
+	bool eligible = source == bounds
+		&& screenRect.Width() == bounds.Width()
+		&& screenRect.Height() == bounds.Height()
+		&& screenRect.left == floorf(screenRect.left)
+		&& screenRect.top == floorf(screenRect.top);
+
+	// nothing of the view's rect may be clipped or covered
+	if (eligible)
+		eligible = IsRectFullyVisible(view, screenRect);
+
+	if (!eligible) {
+		ReleaseBitmapOverlay(false);
+		return false;
+	}
+
+	if (fOverlayPlane != NULL) {
+		if (fOverlayBitmap.Get() == bitmap && fOverlayRect == screenRect
+				&& fOverlayFrame == fFrame)
+			return true;
+		ReleaseBitmapOverlay(false);
+	}
+
+	::HWInterface* hw = fScreen->HWInterface();
+	OverlayPlane* plane = NULL;
+	if (hw == NULL || hw->AcquireOverlayPlaneForBitmap(bitmap, &plane, screenRect)
+			!= B_OK)
+		return false;
+	if (plane->Configure(source, screenRect) != B_OK) {
+		hw->ReleaseOverlayPlane(plane);
+		return false;
+	}
+
+	fOverlayPlane = plane;
+	fOverlayBitmap.SetTo(bitmap);
+	fOverlayRect = screenRect;
+	fOverlayFrame = fFrame;
+	return true;
+}
+
+
+void
+Window::ReleaseOverlay(bool redraw)
+{
+	fSwapChainLock.Lock();
+	for (size_t i = 0; i < fSwapChains.size(); i++)
+		fSwapChains[i]->Hide(redraw, "window overlay released");
+	fSwapChainLock.Unlock();
+
+	ReleaseBitmapOverlay(redraw);
+}
+
+
+// Only the plane of a drawn bitmap; swap chains keep theirs.
+void
+Window::ReleaseBitmapOverlay(bool redraw)
+{
+	if (fOverlayPlane == NULL)
+		return;
+
+	::HWInterface* hw = fScreen != NULL ? fScreen->HWInterface() : NULL;
+	if (hw != NULL)
+		hw->ReleaseOverlayPlane(fOverlayPlane);
+	fOverlayPlane = NULL;
+	fOverlayBitmap.Unset();
+
+	if (redraw) {
+		BRegion dirty(fOverlayRect);
+		MarkContentDirtyAsync(dirty);
 	}
 }
 
@@ -305,6 +511,10 @@ Window::MoveBy(int32 x, int32 y, bool moveStack)
 	if (x == 0 && y == 0)
 		return;
 
+	if (fExposeHold.CountRects() > 0) {
+		fExposeHold.OffsetBy(x, y);
+		_SetExposeHold();
+	}
 	fFrame.OffsetBy(x, y);
 	_PropagatePosition();
 
@@ -386,6 +596,7 @@ Window::ResizeBy(int32 x, int32 y, BRegion* dirtyRegion, bool resizeStack)
 
 	fFrame.right += x;
 	fFrame.bottom += y;
+	fResized = true;
 
 	fContentRegionValid = false;
 	fEffectiveDrawingRegionValid = false;
@@ -873,6 +1084,10 @@ Window::RedrawDirtyRegion()
 		BRegion* exposeContentRegion = fRegionPool.GetRegion(VisibleContentRegion());
 		dirtyContentRegion->IntersectWith(&fDirtyRegion);
 		exposeContentRegion->IntersectWith(&fExposeRegion);
+		// client behind on a resize: paint backgrounds now, not only on expose
+		if (fResized && (fUpdateRequested || fInUpdate))
+			exposeContentRegion->Include(dirtyContentRegion);
+		fResized = false;
 
 		_TriggerContentRedraw(*dirtyContentRegion, *exposeContentRegion);
 
@@ -1207,6 +1422,13 @@ Window::SetHidden(bool hidden)
 	// the desktop takes care of dirty regions
 	if (fHidden != hidden) {
 		fHidden = hidden;
+		if (hidden) {
+			_ReleaseExposeHold();
+		}
+
+		// The planes go with the frame, not with the teardown.
+		if (hidden)
+			ReleaseOverlay(false);
 
 		fTopView->SetHidden(hidden);
 
@@ -1232,6 +1454,9 @@ Window::SetMinimized(bool minimized)
 		return;
 
 	fMinimized = minimized;
+	if (minimized) {
+		_ReleaseExposeHold();
+	}
 }
 
 
@@ -1880,11 +2105,49 @@ Window::_TriggerContentRedraw(BRegion& dirty, const BRegion& expose)
 		// draw exposed region background right now to avoid stamping artifacts
 		if (fDrawingEngine->LockParallelAccess()) {
 			bool copyToFrontEnabled = fDrawingEngine->CopyToFrontEnabled();
-			fDrawingEngine->SetCopyToFrontEnabled(true);
+			fDrawingEngine->SetCopyToFrontEnabled(false);
+			// the server background waits for the client's redraw
+			fExposeHold.Include(&expose);
+			_SetExposeHold();
 			fTopView->Draw(fDrawingEngine.Get(), &expose, &fContentRegion, true);
 			fDrawingEngine->SetCopyToFrontEnabled(copyToFrontEnabled);
 			fDrawingEngine->UnlockParallelAccess();
 		}
+	}
+}
+
+
+/*!	Draws the border part of \a dirty from the calling thread, so it joins
+	the caller's publish batch. \a dirty loses what was drawn. The all
+	window lock must be held.
+*/
+void
+Window::DrawExposedBorder(BRegion& dirty)
+{
+	::Decorator* decorator = Decorator();
+	if (decorator == NULL || !IsVisible() || TopLayerStackWindow() != this)
+		return;
+
+	BRegion border;
+	GetBorderRegion(&border);
+	border.IntersectWith(&fVisibleRegion);
+	border.IntersectWith(&dirty);
+	if (border.CountRects() == 0)
+		return;
+
+	DrawingEngine* engine = decorator->GetDrawingEngine();
+	if (engine->LockParallelAccess()) {
+		engine->ConstrainClippingRegion(&border);
+		bool copyToFrontEnabled = engine->CopyToFrontEnabled();
+		engine->SetCopyToFrontEnabled(false);
+		decorator->Draw(border.Frame());
+		engine->SetCopyToFrontEnabled(copyToFrontEnabled);
+		HWInterface::SetPublishKind("decorator");
+		engine->CopyToFront(border);
+		HWInterface::SetPublishKind(NULL);
+		fWindow->ResyncDrawState();
+		engine->UnlockParallelAccess();
+		dirty.Exclude(&border);
 	}
 }
 
@@ -2053,6 +2316,9 @@ Window::BeginUpdate(BPrivate::PortLink& link)
 	link.Attach<int32>(B_NULL_TOKEN);
 	link.Flush();
 
+	if (fScreen != NULL && fScreen->HWInterface() != NULL)
+		fScreen->HWInterface()->BeginUpdateRegion(this, *dirty);
+
 	// suppress back to front buffer copies in the drawing engine
 	fDrawingEngine->SetCopyToFrontEnabled(false);
 
@@ -2066,6 +2332,27 @@ Window::BeginUpdate(BPrivate::PortLink& link)
 }
 
 
+// Exposed area: published when the client painted it, or after a refresh.
+void
+Window::_SetExposeHold()
+{
+	if (fScreen != NULL && fScreen->HWInterface() != NULL) {
+		fScreen->HWInterface()->DeferPublish(&fExposeHold, fExposeHold, 20000);
+	}
+}
+
+
+void
+Window::_ReleaseExposeHold()
+{
+	fExposeHold.MakeEmpty();
+	if (fScreen != NULL && fScreen->HWInterface() != NULL) {
+		fScreen->HWInterface()->CancelPublish(&fExposeHold);
+		fScreen->HWInterface()->EndUpdateRegion(this, false);
+	}
+}
+
+
 void
 Window::EndUpdate()
 {
@@ -2074,22 +2361,29 @@ Window::EndUpdate()
 	if (fInUpdate) {
 		// re-enable copy to front
 		fDrawingEngine->SetCopyToFrontEnabled(true);
-
 		BRegion* dirty = fRegionPool.GetRegion(
 			fCurrentUpdateSession->DirtyRegion());
 
-		if (dirty) {
+		if (dirty)
 			dirty->IntersectWith(&VisibleContentRegion());
 
-			// CopyToFront blits the render buffer into the scanout
-			// buffer; SetMode rebuilds and unmaps those under the
-			// exclusive lock, so hold the parallel lock across it.
-			if (fDrawingEngine->LockParallelAccess()) {
+		// Publishing copies the render buffer; SetMode rebuilds it under
+		// the exclusive lock, so hold the parallel lock across it.
+		if (fDrawingEngine->LockParallelAccess()) {
+			HWInterface::SetPublishKind("update-end");
+			if (dirty)
 				fDrawingEngine->CopyToFront(*dirty);
-				fDrawingEngine->UnlockParallelAccess();
-			}
+			HWInterface::SetPublishKind(NULL);
+			if (fScreen != NULL && fScreen->HWInterface() != NULL)
+				fScreen->HWInterface()->FlushPublish(&fExposeHold);
+			if (fScreen != NULL && fScreen->HWInterface() != NULL)
+				fScreen->HWInterface()->EndUpdateRegion(this, true);
+			fDrawingEngine->UnlockParallelAccess();
+		} else if (fScreen != NULL && fScreen->HWInterface() != NULL)
+			fScreen->HWInterface()->EndUpdateRegion(this, false);
+		fExposeHold.MakeEmpty();
+		if (dirty)
 			fRegionPool.Recycle(dirty);
-		}
 
 		fCurrentUpdateSession->SetUsed(false);
 
@@ -2126,7 +2420,8 @@ Window::_UpdateContentRegion()
 /*!	Lets the decorator know whether this window should have square corners:
 	when it spans a display from edge to edge in either direction (as a
 	zoomed window does) or is tiled against other windows.
-	eturn whether the window's shape changed.
+	
+eturn whether the window's shape changed.
 */
 bool
 Window::_UpdateCornerShape()

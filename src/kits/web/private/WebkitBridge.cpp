@@ -7,6 +7,7 @@
 #include "webkit_bridge.h"
 #include "compositor_adapter.h"
 #include "ContentFilterStore.h"
+#include "GMParse.h"
 #include "domain_filter.h"
 #include "download_handler.h"
 #include "focus_and_cursor.h"
@@ -15,25 +16,58 @@
 #include "notifications_bridge.h"
 #include "process_manager.h"
 #include "session_adapter.h"
-#include "url_scheme_adapter.h"
+#include "WebEngine.h"
+#ifdef HAS_WPE_PLATFORM
+#include "vos_platform.h"
+#endif
 
 #include <Cursor.h>
 #include <DataIO.h>
 #include <OS.h>
 #include <Url.h>
+#include <Referenceable.h>
+#include <UrlContext.h>
 #include <UrlProtocolRoster.h>
 #include <UrlRequest.h>
+#include <HttpRequest.h>
+#include <HttpRequestPrivate.h>
 #include <HttpResult.h>
 #include <wpe/webkit.h>
+#include <libsoup/soup.h>
+#ifndef HAS_WPE_PLATFORM
 #include <wpe/wpe.h>
 #include <wpe/fdo.h>
+#endif
 
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <sys/socket.h>
+
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <unistd.h>
 #include <string>
 #include <vector>
+
+using BPrivate::_GMEscapeJSON;
+using BPrivate::_GMIsLocalAddress;
+using BPrivate::_GMJsonString;
+using BPrivate::_GMReadString;
+using BPrivate::_GMSkipValue;
+using BPrivate::GMHostIsBlocked;
+
+
+// The stem of the script worlds GM userscripts and their prelude run
+// in, one world per extension ("<stem>.<id>"). A world shares the
+// page's DOM but not its JavaScript globals: pages cannot reach what is
+// registered for it (the netplusGM.* message handler), and one
+// userscript cannot reach another's.
+static const char* const kUserscriptWorld = "netplus-userscripts";
 
 
 // Completes the binding type before the destructor tears the
@@ -44,13 +78,128 @@ struct WebKitBridge::ScriptMessageBinding {
 };
 
 
+// One GM message handler and the extension id it serves: the id rides
+// to the call so the body cannot name another extension.
+struct WebKitBridge::GMMessageBinding {
+	WebKitBridge*	self;
+	std::string		id;
+};
+
+
+//	#pragma mark - Site registry
+
+
+// Live views by site, GLib thread only. Views of one persistent session
+// and the same site share a web process; WebKit moves a related view to
+// a new process when it navigates to another site.
+namespace {
+
+struct SiteEntry {
+	WebKitBridge*	bridge;
+	SessionAdapter*	session;
+	std::string		site;
+};
+
+std::vector<SiteEntry> sSiteViews;
+
+
+// scheme://registrable-domain, empty for anything that must not share.
+std::string
+site_of(const char* uri)
+{
+	if (uri == nullptr || uri[0] == '\0')
+		return "";
+	GUri* parsed = g_uri_parse(uri, G_URI_FLAGS_PARSE_RELAXED, nullptr);
+	if (parsed == nullptr)
+		return "";
+	std::string site;
+	const char* scheme = g_uri_get_scheme(parsed);
+	const char* host = g_uri_get_host(parsed);
+	if (scheme != nullptr && host != nullptr && host[0] != '\0'
+		&& (strcmp(scheme, "http") == 0 || strcmp(scheme, "https") == 0)) {
+		char* lower = g_ascii_strdown(host, -1);
+		GError* error = nullptr;
+		const char* base = soup_tld_get_base_domain(lower, &error);
+		site = std::string(scheme) + "://" + (base != nullptr ? base : lower);
+		if (error != nullptr)
+			g_error_free(error);
+		g_free(lower);
+	}
+	g_uri_unref(parsed);
+	return site;
+}
+
+}	// namespace
+
+
+WebKitWebView*
+WebKitBridge::_FindRelatedView(SessionAdapter* session, int profile,
+	const char* initialURL)
+{
+#ifdef HAS_WPE_PLATFORM
+	if (profile != 0 || session == nullptr || session->IsEphemeral())
+		return nullptr;
+	std::string site = site_of(initialURL);
+	if (site.empty())
+		return nullptr;
+	for (const SiteEntry& entry : sSiteViews) {
+		if (entry.session == session && entry.site == site
+			&& entry.bridge->webView != nullptr)
+			return entry.bridge->webView;
+	}
+#endif
+	return nullptr;
+}
+
+
+void
+WebKitBridge::_RegisterSite(SessionAdapter* session, int profile,
+	const char* initialURL)
+{
+	if (profile != 0 || session == nullptr || session->IsEphemeral())
+		return;
+	sSiteViews.push_back({this, session, site_of(initialURL)});
+}
+
+
+void
+WebKitBridge::_UnregisterSite()
+{
+	for (size_t i = 0; i < sSiteViews.size(); i++) {
+		if (sSiteViews[i].bridge == this) {
+			sSiteViews.erase(sSiteViews.begin() + i);
+			return;
+		}
+	}
+}
+
+
+void
+WebKitBridge::_UpdateSite(const char* uri)
+{
+	for (SiteEntry& entry : sSiteViews) {
+		if (entry.bridge == this) {
+			entry.site = site_of(uri);
+			return;
+		}
+	}
+}
+
+
 //	#pragma mark - Constructor/Destructor
 
 
 WebKitBridge::WebKitBridge(int width, int height, SessionAdapter* session,
-	int autoplayPolicy)
+	int autoplayPolicy, DmabufPresenter* presenter, int profile,
+	const char* initialURL)
 	:
+#ifdef HAS_WPE_PLATFORM
+	wpeView(nullptr),
+	fDisplay(nullptr),
+	fPlatformHost(nullptr),
+#else
 	backend(nullptr),
+#endif
 	downloadHandler(nullptr),
 	webView(nullptr),
 	context(nullptr),
@@ -66,22 +215,29 @@ WebKitBridge::WebKitBridge(int width, int height, SessionAdapter* session,
 	fExtensionGeneration(0),
 	fBlockedCount(0),
 	fAlive(std::make_shared<std::atomic<bool> >(true)),
-	fGMExtensions(NULL)
+	fGMExtensions(NULL),
+	fGMFetchCount(0)
 {
 	log_info("WebKitBridge: creating (size %dx%d)", width, height);
 	ProcessManager::Instance().InvokeOnGLibThreadSync([&]() {
-		_Init(width, height, session, autoplayPolicy);
+		_Init(width, height, session, autoplayPolicy, presenter, profile,
+			initialURL);
 	});
 }
 
 
 void
 WebKitBridge::_Init(int width, int height, SessionAdapter* session,
-	int autoplayPolicy)
+	int autoplayPolicy, DmabufPresenter* presenter, int profile,
+	const char* initialURL)
 {
 
-	// 1. Compositor + WPE backend (FDO SHM path).
+	// 1. Compositor. The FDO build creates the wpe_view_backend through
+	// its exportable here; the platform build only sets up the bitmaps
+	// and lets the WPEView push frames into them.
 	compositor = std::make_unique<CompositorAdapter>(width, height);
+	compositor->SetPresenter(presenter);
+#ifndef HAS_WPE_PLATFORM
 	if (!compositor->Backend()) {
 		log_error("WebKitBridge: compositor failed to create FDO backend");
 		return;
@@ -91,6 +247,7 @@ WebKitBridge::_Init(int width, int height, SessionAdapter* session,
 	// none is set; the embedder answers later with did_enter/did_exit.
 	wpe_view_backend_set_fullscreen_handler(backend, _OnBackendFullscreen,
 		this);
+#endif
 
 	notifier = std::make_unique<FrameNotifier>();
 	compositor->onFrameReady = [this]() { notifier->Notify(); };
@@ -104,18 +261,11 @@ WebKitBridge::_Init(int width, int height, SessionAdapter* session,
 	setenv("ALSOFT_DRIVERS", "pipewire", 0);
 	// A paused off-screen video never resumed after a scroll or resize.
 	setenv("WEBKIT_GST_ALLOW_PLAYBACK_OF_INVISIBLE_VIDEOS", "1", 0);
-	context = webkit_web_context_new();
-	if (const char* runtimeDir = g_getenv("XDG_RUNTIME_DIR")) {
-		std::string socket = std::string(runtimeDir) + "/pipewire-0";
-		webkit_web_context_add_path_to_sandbox(context, socket.c_str(),
-			FALSE);
-	}
-
-	schemeAdapter = std::make_unique<UrlSchemeAdapter>();
-	schemeAdapter->RegisterSchemes(context);
+	context = WebEngineContext(profile);
 
 	// 3. Settings.
 	settings = webkit_settings_new();
+	WebEngineApplySettings(settings, profile);
 	webkit_settings_set_enable_javascript(settings, TRUE);
 	webkit_settings_set_auto_load_images(settings, TRUE);
 	webkit_settings_set_enable_fullscreen(settings, TRUE);
@@ -125,12 +275,60 @@ WebKitBridge::_Init(int width, int height, SessionAdapter* session,
 		"AppleWebKit/605.1.15 (KHTML, like Gecko) "
 		"Version/17.4 Safari/605.1.15 NetPlus/0.5");
 
+#ifdef HAS_WPE_PLATFORM
+	// 4. The platform display and its host block. The toplevel and the
+	// view WebKit creates from the display borrow the block for their
+	// callbacks; every one of those runs on this same GLib thread.
+	fPlatformHost = new VosPlatformHost;
+	fPlatformHost->compositor = compositor.get();
+	fPlatformHost->onFullscreenRequest = [this](bool enable) {
+		if (onFullscreenChanged == nullptr)
+			return;
+		onFullscreenChanged(enable);
+	};
+	fPlatformHost->onResizeRequest = [this](int, int) {
+		// The host window is not page-resizable: settle the page at
+		// the size it already has.
+		if (wpeView == nullptr)
+			return;
+		WPEToplevel* toplevel = wpe_view_get_toplevel(wpeView);
+		if (toplevel != nullptr) {
+			int w = 0;
+			int h = 0;
+			wpe_toplevel_get_size(toplevel, &w, &h);
+			wpe_toplevel_resized(toplevel, w, h);
+		}
+	};
+	fPlatformHost->onCursorName = [this](const char* name) {
+		if (onCursorNameChanged)
+			onCursorNameChanged(std::string(name));
+	};
+
+	// A view opened for a site that is already live joins that view's
+	// web process; WebKit then hands it the related view's display too.
+	WebKitWebView* related = _FindRelatedView(session, profile, initialURL);
+	if (related != nullptr) {
+		fDisplay = WPE_DISPLAY(g_object_ref(
+			webkit_web_view_get_display(related)));
+	} else
+		fDisplay = vos_display_new(fPlatformHost);
+	GError* displayError = nullptr;
+	if (related == nullptr
+		&& !wpe_display_connect(fDisplay, &displayError)) {
+		log_error("WebKitBridge: display connect failed: %s",
+			displayError != nullptr ? displayError->message : "unknown");
+		if (displayError != nullptr)
+			g_error_free(displayError);
+		return;
+	}
+#else
 	// 4. WebKitWebViewBackend wrapping our FDO wpe_view_backend.
 	// WebKit owns the exportable from here and destroys it after it is done
 	// with the backend; destroying it ourselves first crashed on quit.
 	WebKitWebViewBackend* wkBackend = webkit_web_view_backend_new(backend,
 		(GDestroyNotify)wpe_view_backend_exportable_fdo_destroy,
 		compositor->ReleaseExportable());
+#endif
 
 	// 5. Create the WebView, wiring in context, session, settings, backend.
 	WebKitNetworkSession* networkSession =
@@ -149,6 +347,27 @@ WebKitBridge::_Init(int width, int height, SessionAdapter* session,
 	WebKitWebsitePolicies* policies = webkit_website_policies_new_with_policies(
 		"autoplay", autoplay, nullptr);
 
+#ifdef HAS_WPE_PLATFORM
+	if (related != nullptr) {
+		// Context, session and display come from the related view; the
+		// platform objects it creates belong to this window's host.
+		vos_display_set_next_host(fPlatformHost);
+		webView = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW,
+			"related-view",     related,
+			"settings",         settings,
+			"website-policies", policies,
+			nullptr));
+		vos_display_set_next_host(nullptr);
+	} else {
+		webView = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW,
+			"display",          fDisplay,
+			"web-context",      context,
+			"network-session",  networkSession,
+			"settings",         settings,
+			"website-policies", policies,
+			nullptr));
+	}
+#else
 	webView = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW,
 		"backend",          wkBackend,
 		"web-context",      context,
@@ -156,15 +375,37 @@ WebKitBridge::_Init(int width, int height, SessionAdapter* session,
 		"settings",         settings,
 		"website-policies", policies,
 		nullptr));
+#endif
 	g_object_unref(policies);
+#ifndef HAS_WPE_PLATFORM
 	// wkBackend is now owned by the WebView (transfer-full via "backend" prop).
+#endif
 
 	if (!webView) {
 		log_error("WebKitBridge: failed to create WebKitWebView");
+#ifdef HAS_WPE_PLATFORM
+#else
 		// wkBackend ownership was supposed to transfer; if construction failed
 		// it may still be live. WebKit destroys it on cleanup either way.
+#endif
 		return;
 	}
+
+#ifdef HAS_WPE_PLATFORM
+	// WebKit created the view and its toplevel from the display.
+	wpeView = webkit_web_view_get_wpe_view(webView);
+	if (wpeView == nullptr) {
+		log_error("WebKitBridge: WebView has no WPEView");
+		return;
+	}
+	// The toplevel still carries the settings default size: report the
+	// real window size and map so frames start flowing.
+	WPEToplevel* toplevel = wpe_view_get_toplevel(wpeView);
+	if (toplevel != nullptr)
+		wpe_toplevel_resized(toplevel, width, height);
+	wpe_view_resized(wpeView, width, height);
+	wpe_view_map(wpeView);
+#endif
 
 	// 6. Downloads: one handler per session, this bridge listens.
 	downloadHandler = DownloadHandler::ForSession(networkSession);
@@ -187,7 +428,11 @@ WebKitBridge::_Init(int width, int height, SessionAdapter* session,
 
 	// 7. Focus adapter.
 	focusAdapter = std::make_unique<FocusAndCursorAdapter>();
+#ifdef HAS_WPE_PLATFORM
+	focusAdapter->SetView(wpeView);
+#else
 	focusAdapter->SetBackend(backend);
+#endif
 
 	// 8. Web notifications.
 	notifications = std::make_unique<NotificationsBridge>();
@@ -196,17 +441,10 @@ WebKitBridge::_Init(int width, int height, SessionAdapter* session,
 	if (session != NULL && !session->ProfileDir().empty())
 		ContentFilterStore::Instance().SetCacheDir(
 			session->ProfileDir() + "/content-filters");
-	{
-		WebKitUserContentManager* ucm
-			= webkit_web_view_get_user_content_manager(webView);
-		// GM.* calls answer synchronously through the reply API.
-		webkit_user_content_manager_register_script_message_handler_with_reply(
-			ucm, "netplusGM", nullptr);
-		g_signal_connect(ucm, "script-message-received-with-reply::netplusGM",
-			G_CALLBACK(_OnGMMessage), this);
-	}
 
-	// 10. Initial size dispatch.
+#ifndef HAS_WPE_PLATFORM
+	// 9. Initial size dispatch. The platform path pushed it above while
+	// mapping the view.
 	struct SizeArgs { wpe_view_backend* b; uint32_t w, h; };
 	auto* sa = new SizeArgs{backend, (uint32_t)width, (uint32_t)height};
 	ProcessManager::Instance().InvokeOnGLibThread([](void* d) -> gboolean {
@@ -215,9 +453,11 @@ WebKitBridge::_Init(int width, int height, SessionAdapter* session,
 		delete a;
 		return G_SOURCE_REMOVE;
 	}, sa);
+#endif
 
 	// 11. Connect GObject signals.
 	_ConnectSignals();
+	_RegisterSite(session, profile, initialURL);
 
 	fValid = true;
 	log_info("WebKitBridge: created successfully");
@@ -231,6 +471,7 @@ WebKitBridge::~WebKitBridge()
 	if (downloadHandler != nullptr)
 		downloadHandler->RemoveListener(this);
 	ProcessManager::Instance().InvokeOnGLibThreadSync([this]() {
+		_UnregisterSite();
 		for (auto& entry : fPageScripts) {
 			if (entry.second != nullptr) {
 				webkit_user_content_manager_remove_script(
@@ -252,6 +493,15 @@ WebKitBridge::~WebKitBridge()
 		fPageFilters.clear();
 		if (webView)
 			g_object_unref(webView);
+#ifdef HAS_WPE_PLATFORM
+		// wpeView belonged to the WebView; the display and the host
+		// block are ours. The platform objects borrow the block, so
+		// it dies last.
+		wpeView = nullptr;
+		if (fDisplay)
+			g_object_unref(fDisplay);
+		delete fPlatformHost;
+#endif
 		if (context)
 			g_object_unref(context);
 		if (settings)
@@ -272,6 +522,8 @@ WebKitBridge::_ConnectSignals()
 		G_CALLBACK(_OnLoadChanged), this);
 	g_signal_connect(webView, "load-failed",
 		G_CALLBACK(_OnLoadFailed), this);
+	g_signal_connect(webView, "load-failed-with-tls-errors",
+		G_CALLBACK(_OnLoadFailedTLSErrors), this);
 	g_signal_connect(webView, "notify::title",
 		G_CALLBACK(_OnNotifyTitle), this);
 	g_signal_connect(webView, "notify::estimated-load-progress",
@@ -288,8 +540,6 @@ WebKitBridge::_ConnectSignals()
 		G_CALLBACK(_OnMouseTargetChanged), this);
 	g_signal_connect(webView, "context-menu",
 		G_CALLBACK(_OnContextMenu), this);
-	g_signal_connect(webView, "web-process-crashed",
-		G_CALLBACK(_OnWebProcessCrashed), this);
 	g_signal_connect(webView, "web-process-terminated",
 		G_CALLBACK(_OnWebProcessTerminated), this);
 	g_signal_connect(webView, "enter-fullscreen",
@@ -302,8 +552,8 @@ WebKitBridge::_ConnectSignals()
 		G_CALLBACK(_OnShowNotification), this);
 	// Content-blocked and failed subresources both land here; the
 	// count is the page's "blocked or failed" tally.
-	g_signal_connect(webView, "resource-load-failed",
-		G_CALLBACK(_OnResourceLoadFailed), this);
+	g_signal_connect(webView, "resource-load-started",
+		G_CALLBACK(_OnResourceLoadStarted), this);
 }
 
 
@@ -333,6 +583,10 @@ WebKitBridge::_OnLoadChanged(WebKitWebView* view, WebKitLoadEvent event,
 		case WEBKIT_LOAD_STARTED:
 		{
 			self->fCrashReported = false;
+			{
+				std::lock_guard<std::mutex> lock(self->fStateMutex);
+				self->tlsInfo = BPrivate::WebTLSInfo();
+			}
 			const char* uri = webkit_web_view_get_uri(view);
 			std::string url = uri ? uri : "";
 			{
@@ -347,11 +601,13 @@ WebKitBridge::_OnLoadChanged(WebKitWebView* view, WebKitLoadEvent event,
 
 		case WEBKIT_LOAD_COMMITTED:
 			self->_UpdateCachedNavState();
+			self->_UpdateTLSInfo();
 			break;
 
 		case WEBKIT_LOAD_FINISHED:
 		{
 			self->_UpdateCachedNavState();
+			self->_UpdateTLSInfo();
 			{
 				std::lock_guard<std::mutex> lock(self->fStateMutex);
 				self->fCachedIsLoading = false;
@@ -383,6 +639,63 @@ WebKitBridge::_OnLoadFailed(WebKitWebView* view, WebKitLoadEvent event,
 	}
 	if (self->onLoadFailed)
 		self->onLoadFailed(message);
+}
+
+
+void
+WebKitBridge::_OnLoadFailedTLSErrors(WebKitWebView* view,
+	const gchar* failingURI, GTlsCertificate* certificate,
+	GTlsCertificateFlags errors, gpointer data)
+{
+	auto* self = static_cast<WebKitBridge*>(data);
+	std::lock_guard<std::mutex> lock(self->fStateMutex);
+	self->tlsInfo.tlsError = true;
+	self->tlsInfo.tlsFlags = (uint32_t)errors;
+	if (certificate != NULL)
+		self->tlsInfo.hasCertificate = true;
+}
+
+
+void
+WebKitBridge::_UpdateTLSInfo()
+{
+	// Called on the GLib thread once the load commits.
+	GTlsCertificate* certificate = NULL;
+	GTlsCertificateFlags flags = G_TLS_CERTIFICATE_NO_FLAGS;
+	BPrivate::WebTLSInfo info;
+	info.hasCertificate = webkit_web_view_get_tls_info(webView,
+		&certificate, &flags) && certificate != NULL;
+	info.tlsFlags = (uint32_t)flags;
+
+	if (certificate != NULL) {
+		gchar* issuer = g_tls_certificate_get_issuer_name(certificate);
+		gchar* subject = g_tls_certificate_get_subject_name(certificate);
+		info.issuerName = issuer != NULL ? issuer : "";
+		info.subjectName = subject != NULL ? subject : "";
+		g_free(issuer);
+		g_free(subject);
+
+		GDateTime* from
+			= g_tls_certificate_get_not_valid_before(certificate);
+		GDateTime* until
+			= g_tls_certificate_get_not_valid_after(certificate);
+		if (from != NULL) {
+			gchar* text = g_date_time_format(from, "%Y-%m-%d %H:%M");
+			info.validFrom = text != NULL ? text : "";
+			g_free(text);
+			g_date_time_unref(from);
+		}
+		if (until != NULL) {
+			gchar* text = g_date_time_format(until, "%Y-%m-%d %H:%M");
+			info.validUntil = text != NULL ? text : "";
+			g_free(text);
+			g_date_time_unref(until);
+		}
+	}
+
+	std::lock_guard<std::mutex> lock(fStateMutex);
+	info.tlsError = tlsInfo.tlsError;
+	tlsInfo = info;
 }
 
 
@@ -425,14 +738,17 @@ WebKitBridge::_OnNotifyURI(WebKitWebView* view, GParamSpec*, gpointer data)
 		std::lock_guard<std::mutex> lock(self->fStateMutex);
 		if (!url.empty()) self->fCachedURL = url;
 	}
+	if (!url.empty())
+		self->_UpdateSite(url.c_str());
 	if (self->onURLChanged && !url.empty())
 		self->onURLChanged(url);
 }
 
 
 gboolean
-WebKitBridge::_OnDecidePolicy(WebKitWebView*, WebKitPolicyDecision* decision,
-	WebKitPolicyDecisionType type, gpointer data)
+WebKitBridge::_OnDecidePolicy(WebKitWebView* view,
+	WebKitPolicyDecision* decision, WebKitPolicyDecisionType type,
+	gpointer data)
 {
 	auto* self = static_cast<WebKitBridge*>(data);
 
@@ -457,6 +773,48 @@ WebKitBridge::_OnDecidePolicy(WebKitWebView*, WebKitPolicyDecision* decision,
 					self->onNewWindowRequested(uri);
 				webkit_policy_decision_ignore(decision);
 				return TRUE;
+			}
+
+			// The host may lock the view to its own pages: the veto
+			// runs before any provisional load. A vetoed link click
+			// is offered like a new-window request so the host opens
+			// it outside the view.
+			if (type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION
+				&& self->onDecideNavigation != nullptr
+				&& !self->onDecideNavigation(uri)) {
+				WebKitNavigationType navType
+					= webkit_navigation_action_get_navigation_type(
+						action);
+				if (navType == WEBKIT_NAVIGATION_TYPE_LINK_CLICKED
+					&& self->onNewWindowRequested != nullptr
+					&& (g_str_has_prefix(uri, "http:")
+						|| g_str_has_prefix(uri, "https:")
+						|| g_str_has_prefix(uri, "about:")))
+					self->onNewWindowRequested(uri);
+				webkit_policy_decision_ignore(decision);
+				return TRUE;
+			}
+
+			// A web page must not steer the frame at local files:
+			// file links work between local pages, never from the
+			// web. User navigation (address bar, history) passes.
+			if (g_str_has_prefix(uri, "file:")) {
+				WebKitNavigationType navType
+					= webkit_navigation_action_get_navigation_type(
+						action);
+				if (navType == WEBKIT_NAVIGATION_TYPE_LINK_CLICKED
+					|| navType == WEBKIT_NAVIGATION_TYPE_FORM_SUBMITTED) {
+					const char* current
+						= webkit_web_view_get_uri(view);
+					if (current != NULL
+						&& (g_str_has_prefix(current, "http:")
+							|| g_str_has_prefix(current, "https:"))) {
+						log_info("WebKitBridge: blocked %s",
+							"file link from web page");
+						webkit_policy_decision_ignore(decision);
+						return TRUE;
+					}
+				}
 			}
 
 			// Extract host from URI for domain blocking.
@@ -484,9 +842,14 @@ WebKitBridge::_OnDecidePolicy(WebKitWebView*, WebKitPolicyDecision* decision,
 
 		// Popups and target=_blank open in a host window: WebKit never
 		// creates the new view itself, so the decision is always ignored
-		// and the host is asked to open the URL.
+		// and the host is asked to open the URL. Web pages may pop up
+		// web pages only: a file: popup would make the host display a
+		// local file on the page's say-so.
 		if (type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
-			if (self->onNewWindowRequested && uri)
+			if (self->onNewWindowRequested && uri != nullptr
+				&& (g_str_has_prefix(uri, "http:")
+					|| g_str_has_prefix(uri, "https:")
+					|| g_str_has_prefix(uri, "about:")))
 				self->onNewWindowRequested(uri);
 			webkit_policy_decision_ignore(decision);
 			return TRUE;
@@ -510,11 +873,32 @@ WebKitBridge::_OnDecidePolicy(WebKitWebView*, WebKitPolicyDecision* decision,
 		bool attachment = disposition != NULL
 			&& g_ascii_strncasecmp(disposition, "attachment", 10) == 0;
 
-		// No in-tree PDF viewer: anything WebKit cannot render,
-		// PDFs included, becomes a download.
-		if (attachment
-			|| !webkit_response_policy_decision_is_mime_type_supported(
+		// Subframes (ads, trackers, empty 204 replies) never download.
+		if (!webkit_response_policy_decision_is_main_frame_main_resource(
 				response)) {
+			if (!webkit_response_policy_decision_is_mime_type_supported(
+					response))
+				webkit_policy_decision_ignore(decision);
+			else
+				webkit_policy_decision_use(decision);
+			return TRUE;
+		}
+		guint status = webkit_uri_response_get_status_code(uriResponse);
+		if (status == 204 || status == 205) {
+			webkit_policy_decision_ignore(decision);
+			return TRUE;
+		}
+
+		// No in-tree PDF viewer: anything WebKit cannot render,
+		// PDFs included, becomes a download. A missing or text type
+		// (service worker replies) is left to WebKit's sniffing.
+		const char* mime = webkit_uri_response_get_mime_type(uriResponse);
+		bool sniff = mime == NULL || mime[0] == '\0'
+			|| g_str_has_prefix(mime, "text/");
+		if (attachment
+			|| (!sniff
+				&& !webkit_response_policy_decision_is_mime_type_supported(
+					response))) {
 			webkit_policy_decision_download(decision);
 			return TRUE;
 		}
@@ -647,30 +1031,18 @@ WebKitBridge::_OnContextMenu(WebKitWebView*, WebKitContextMenu* menu,
 }
 
 
-gboolean
-WebKitBridge::_OnWebProcessCrashed(WebKitWebView*, gpointer data)
-{
-	auto* self = static_cast<WebKitBridge*>(data);
-	log_error("WebKitBridge: web process crashed");
-	if (self->fCrashReported)
-		return TRUE;
-	self->fCrashReported = true;
-	{
-		std::lock_guard<std::mutex> lock(self->fStateMutex);
-		self->fCachedIsLoading = false;
-	}
-	if (self->onWebProcessCrashed)
-		self->onWebProcessCrashed();
-	return TRUE;
-}
-
-
 void
 WebKitBridge::_OnWebProcessTerminated(WebKitWebView* view,
 	WebKitWebProcessTerminationReason reason, gpointer data)
 {
 	auto* self = static_cast<WebKitBridge*>(data);
-	log_error("WebKitBridge: web process terminated (reason %d)", (int)reason);
+	if (reason == WEBKIT_WEB_PROCESS_TERMINATED_BY_API) {
+		log_info("WebKitBridge: web process terminated on request");
+		return;
+	}
+	log_error("WebKitBridge: web process %s",
+		reason == WEBKIT_WEB_PROCESS_EXCEEDED_MEMORY_LIMIT
+			? "exceeded its memory limit" : "crashed");
 	if (self->fCrashReported)
 		return;
 	self->fCrashReported = true;
@@ -795,6 +1167,16 @@ WebKitBridge::IsLoading() const
 }
 
 
+void
+WebKitBridge::GetTLSInfo(BPrivate::WebTLSInfo* out) const
+{
+	if (out == NULL)
+		return;
+	std::lock_guard<std::mutex> lock(fStateMutex);
+	*out = tlsInfo;
+}
+
+
 //	#pragma mark - Mutating calls (marshalled to GLib thread)
 
 
@@ -816,11 +1198,13 @@ WebKitBridge::LoadURL(const std::string& url)
 void
 WebKitBridge::LoadHTML(const std::string& html, const std::string& baseURL)
 {
-	struct Args { WebKitWebView* v; std::string html; std::string base; };
-	auto* a = new Args{webView, html, baseURL};
+	struct Args { WebKitBridge* b; std::string html; std::string base; };
+	auto* a = new Args{this, html, baseURL};
 	ProcessManager::Instance().InvokeOnGLibThread([](void* d) -> gboolean {
 		auto* a = static_cast<Args*>(d);
-		webkit_web_view_load_html(a->v, a->html.c_str(),
+		a->b->fHTML = a->html;
+		a->b->fHTMLBase = a->base;
+		webkit_web_view_load_html(a->b->webView, a->html.c_str(),
 			a->base.empty() ? nullptr : a->base.c_str());
 		delete a;
 		return G_SOURCE_REMOVE;
@@ -831,14 +1215,19 @@ WebKitBridge::LoadHTML(const std::string& html, const std::string& baseURL)
 void
 WebKitBridge::Reload(bool bypassCache)
 {
-	struct Args { WebKitWebView* v; bool bypass; };
-	auto* a = new Args{webView, bypassCache};
+	struct Args { WebKitBridge* b; bool bypass; };
+	auto* a = new Args{this, bypassCache};
 	ProcessManager::Instance().InvokeOnGLibThread([](void* d) -> gboolean {
 		auto* a = static_cast<Args*>(d);
-		if (a->bypass)
-			webkit_web_view_reload_bypass_cache(a->v);
+		WebKitBridge* b = a->b;
+		const char* uri = webkit_web_view_get_uri(b->webView);
+		if (!b->fHTML.empty() && uri != nullptr && b->fHTMLBase == uri) {
+			webkit_web_view_load_html(b->webView, b->fHTML.c_str(),
+				b->fHTMLBase.c_str());
+		} else if (a->bypass)
+			webkit_web_view_reload_bypass_cache(b->webView);
 		else
-			webkit_web_view_reload(a->v);
+			webkit_web_view_reload(b->webView);
 		delete a;
 		return G_SOURCE_REMOVE;
 	}, a);
@@ -906,6 +1295,83 @@ WebKitBridge::EvaluateJS(const std::string& script,
 					cbArgs->cb("", true);
 				}
 				delete cbArgs;
+			}, a);
+		return G_SOURCE_REMOVE;
+	}, a);
+}
+
+
+void
+WebKitBridge::ClearWebsiteData(const std::string& origin)
+{
+	struct Args {
+		WebKitWebView* v;
+		std::string origin;
+	};
+	auto* a = new Args{webView, origin};
+	ProcessManager::Instance().InvokeOnGLibThread([](void* d) -> gboolean {
+		auto* a = static_cast<Args*>(d);
+		WebKitNetworkSession* session
+			= webkit_web_view_get_network_session(a->v);
+		WebKitWebsiteDataManager* manager = session != NULL
+			? webkit_network_session_get_website_data_manager(session)
+			: NULL;
+		if (manager == NULL
+			|| webkit_website_data_manager_is_ephemeral(manager)) {
+			delete a;
+			return G_SOURCE_REMOVE;
+		}
+
+		webkit_website_data_manager_fetch(manager,
+			WEBKIT_WEBSITE_DATA_ALL, NULL,
+			[](GObject* object, GAsyncResult* result, gpointer cbData) {
+				auto* a = static_cast<Args*>(cbData);
+				WebKitWebsiteDataManager* manager
+					= WEBKIT_WEBSITE_DATA_MANAGER(object);
+				GError* error = NULL;
+				GList* data = webkit_website_data_manager_fetch_finish(
+					manager, result, &error);
+				if (error != NULL) {
+					g_error_free(error);
+					delete a;
+					return;
+				}
+
+				// Keep the matching sites only; an empty origin
+				// clears everything.
+				GList* kept = NULL;
+				for (GList* item = data; item != NULL; item = item->next) {
+					WebKitWebsiteData* site
+						= (WebKitWebsiteData*)item->data;
+					const char* name
+						= webkit_website_data_get_name(site);
+					if (a->origin.empty()
+						|| (name != NULL && a->origin == name)) {
+						kept = g_list_append(kept, site);
+					} else
+						webkit_website_data_unref(site);
+				}
+				g_list_free(data);
+
+				if (kept == NULL) {
+					delete a;
+					return;
+				}
+
+				webkit_website_data_manager_remove(manager,
+					WEBKIT_WEBSITE_DATA_ALL, kept, NULL,
+					[](GObject* object, GAsyncResult* result,
+						gpointer cbData) {
+						GError* error = NULL;
+						webkit_website_data_manager_remove_finish(
+							WEBKIT_WEBSITE_DATA_MANAGER(object),
+							result, &error);
+						if (error != NULL)
+							g_error_free(error);
+						g_list_free_full((GList*)cbData,
+							(GDestroyNotify)webkit_website_data_unref);
+					}, kept);
+				delete a;
 			}, a);
 		return G_SOURCE_REMOVE;
 	}, a);
@@ -1022,7 +1488,40 @@ WebKitBridge::RegisterScriptMessageHandler(const std::string& name,
 void
 WebKitBridge::SetGMExtensions(BWebExtensions* extensions)
 {
+	// Only views with an extension registry get a GM.* channel; the
+	// handlers register per extension when its scripts are applied.
 	fGMExtensions = extensions;
+}
+
+
+// Registers the with-reply handler for one GM extension, bound to its
+// own script world, so a call serves that extension's id alone. GLib
+// thread.
+void
+WebKitBridge::_EnsureGMHandler(const std::string& ext)
+{
+	for (const auto& binding : fGMMessageBindings) {
+		if (binding->id == ext)
+			return;
+	}
+	auto owned = std::make_unique<GMMessageBinding>();
+	owned->self = this;
+	owned->id = ext;
+	GMMessageBinding* binding = owned.get();
+	fGMMessageBindings.push_back(std::move(owned));
+
+	WebKitUserContentManager* ucm
+		= webkit_web_view_get_user_content_manager(webView);
+	std::string world = std::string(kUserscriptWorld) + "." + ext;
+	std::string name = "netplusGM." + ext;
+	// GM.* calls answer synchronously through the reply API; only the
+	// extension's own world sees the handler. Connect before the name
+	// registers so no call can race the connection.
+	std::string signal = "script-message-with-reply-received::" + name;
+	g_signal_connect(ucm, signal.c_str(), G_CALLBACK(_OnGMMessage),
+		binding);
+	webkit_user_content_manager_register_script_message_handler_with_reply(
+		ucm, name.c_str(), world.c_str());
 }
 
 
@@ -1087,13 +1586,26 @@ WebKitBridge::_ApplyPageExtensions(
 			fPageScripts.erase(it);
 			continue;
 		}
-		WebKitUserScript* userScript = webkit_user_script_new(
-			script.source.c_str(),
-			WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
-			script.atDocumentStart
-				? WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START
-				: WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END,
-			nullptr, nullptr);
+		WebKitUserScriptInjectionTime when = script.atDocumentStart
+			? WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START
+			: WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END;
+		// GM scripts run in their own world per extension, the only one
+		// that can reach their netplusGM.<id> handler; the rest share
+		// the page world as before.
+		WebKitUserScript* userScript = NULL;
+		if (script.isolated) {
+			std::string world = std::string(kUserscriptWorld)
+				+ "." + script.id;
+			_EnsureGMHandler(script.id);
+			userScript = webkit_user_script_new_for_world(
+				script.source.c_str(),
+				WEBKIT_USER_CONTENT_INJECT_TOP_FRAME, when,
+				world.c_str(), nullptr, nullptr);
+		} else {
+			userScript = webkit_user_script_new(script.source.c_str(),
+				WEBKIT_USER_CONTENT_INJECT_TOP_FRAME, when,
+				nullptr, nullptr);
+		}
 		webkit_user_content_manager_add_script(ucm, userScript);
 		newScripts[key] = userScript;
 	}
@@ -1171,11 +1683,37 @@ WebKitBridge::_ApplyPageExtensions(
 }
 
 
+// Tied to a resource's "failed" signal; the alive flag guards against the
+// bridge going away while the resource is still around.
+struct WebKitBridge::ResourceWatch {
+	WebKitBridge*						bridge;
+	std::shared_ptr<std::atomic<bool> >	alive;
+};
+
+
 void
-WebKitBridge::_OnResourceLoadFailed(WebKitWebView*, WebKitWebResource*,
-	GError*, gpointer data)
+WebKitBridge::_OnResourceLoadStarted(WebKitWebView*, WebKitWebResource* resource,
+	WebKitURIRequest*, gpointer data)
 {
 	auto* self = static_cast<WebKitBridge*>(data);
+	// The tally only matters while the host shows it.
+	if (!self->onBlockedCountChanged)
+		return;
+	auto* watch = new ResourceWatch{self, self->fAlive};
+	g_signal_connect_data(resource, "failed",
+		G_CALLBACK(_OnResourceFailed), watch,
+		[](gpointer d, GClosure*) { delete static_cast<ResourceWatch*>(d); },
+		(GConnectFlags)0);
+}
+
+
+void
+WebKitBridge::_OnResourceFailed(WebKitWebResource*, GError*, gpointer data)
+{
+	auto* watch = static_cast<ResourceWatch*>(data);
+	if (!watch->alive->load())
+		return;
+	WebKitBridge* self = watch->bridge;
 	int32_t count = ++self->fBlockedCount;
 	if (self->onBlockedCountChanged != nullptr)
 		self->onBlockedCountChanged(count);
@@ -1188,8 +1726,8 @@ WebKitBridge::_OnResourceLoadFailed(WebKitWebView*, WebKitWebResource*,
 using namespace BPrivate::Network;
 
 
-// Synchronous single-shot fetch for GM.xmlHttpRequest; runs on the
-// GLib thread and blocks it for the duration, like script dialogs.
+// Single-shot fetch for GM.xmlHttpRequest; blocks its fetch thread for
+// the duration, never the GLib thread.
 class _GMFetchListener : public BUrlProtocolListener {
 public:
 								_GMFetchListener()
@@ -1226,72 +1764,105 @@ public:
 };
 
 
+
+/*!	The GM fetch only goes to the public web: http and https, to a host
+	that resolves to no local address. Returns an error for the reply, or
+	an empty string when the URL may be fetched. This only rejects early:
+	a name that resolves to a public address here and to a local one at
+	connect time (DNS rebinding) is caught by the connect gate
+	(_GMFetchAddressAllowed), not here. Redirects are not followed for
+	the same reason.
+*/
 static std::string
-_GMEscapeJSON(const std::string& in)
+_GMCheckFetchTarget(const BUrl& url)
 {
-	std::string out;
-	for (char c : in) {
-		switch (c) {
-			case '"': out += "\\\""; break;
-			case '\\': out += "\\\\"; break;
-			case '\n': out += "\\n"; break;
-			case '\r': out += "\\r"; break;
-			case '\t': out += "\\t"; break;
-			default:
-				if ((unsigned char)c < 0x20) {
-					char buffer[8];
-					snprintf(buffer, sizeof(buffer), "\\u%04x", c);
-					out += buffer;
-				} else
-					out += c;
-				break;
+	BString scheme = url.Protocol();
+	scheme.ToLower();
+	if (scheme != "http" && scheme != "https")
+		return "scheme not allowed";
+	BString host = url.Host();
+	if (host.IsEmpty())
+		return "no host";
+
+	// Literal spellings of local hosts first: names, numeric or
+	// hex/octal IPv4, IPv6 and mapped IPv4.
+	if (BPrivate::GMHostIsBlocked(host.String()))
+		return "local address not allowed";
+
+	struct addrinfo hints = {};
+	hints.ai_family = AF_UNSPEC;
+	hints.ai_socktype = SOCK_STREAM;
+	struct addrinfo* addresses = NULL;
+	if (getaddrinfo(host.String(), NULL, &hints, &addresses) != 0
+		|| addresses == NULL)
+		return "host not found";
+	bool local = false;
+	for (struct addrinfo* entry = addresses; entry != NULL;
+			entry = entry->ai_next) {
+		if (_GMIsLocalAddress(entry->ai_addr)) {
+			local = true;
+			break;
 		}
 	}
-	return out;
+	freeaddrinfo(addresses);
+	return local ? "local address not allowed" : "";
 }
 
 
-// Minimal reader for the flat {key: "string-or-number"} GM payloads.
-static std::string
-_GMJsonString(const std::string& body, const char* key, size_t from = 0)
+// Bounds a GM fetch response: a hostile server must not fill memory
+// through the bridge. A write past the cap fails and aborts the
+// transfer.
+static const size_t kGMFetchLimit = 4 * 1024 * 1024;
+
+
+class _GMCappedOutput : public BMallocIO {
+public:
+								_GMCappedOutput()
+									:
+									fOverflow(false)
+								{
+								}
+
+	virtual	ssize_t				WriteAt(off_t position,
+									const void* buffer, size_t size)
+								{
+									if (position < 0
+										|| (uint64)position + size
+											> kGMFetchLimit) {
+										fOverflow = true;
+										return B_ERROR;
+									}
+									return BMallocIO::WriteAt(position,
+										buffer, size);
+								}
+
+			bool				fOverflow;
+};
+
+
+// One fetch's buffers; freed only once the request thread wound down
+// (the done sem), so nothing writes into freed state. refused records
+// that the connect gate turned a local address away.
+struct _GMFetchState {
+			_GMCappedOutput		output;
+			_GMFetchListener	listener;
+			bool				refused;
+};
+
+
+// Connect gate for one GM fetch: whatever DNS answered when the request
+// resolves, no local address may be reached (see _GMIsLocalAddress).
+// Rejects a candidate and lets the request try the next one, so every
+// candidate, retries included, passes through here before connecting.
+static bool
+_GMFetchAddressAllowed(const BNetworkAddress& address, void* cookie)
 {
-	std::string needle = std::string("\"") + key + "\"";
-	size_t pos = body.find(needle, from);
-	if (pos == std::string::npos)
-		return std::string();
-	pos = body.find(':', pos + needle.size());
-	if (pos == std::string::npos)
-		return std::string();
-	pos++;
-	while (pos < body.size() && (body[pos] == ' ' || body[pos] == '\t'
-		|| body[pos] == '\n' || body[pos] == '\r'))
-		pos++;
-	if (pos >= body.size())
-		return std::string();
-	if (body[pos] == '"') {
-		std::string value;
-		pos++;
-		while (pos < body.size() && body[pos] != '"') {
-			if (body[pos] == '\\' && pos + 1 < body.size()) {
-				pos++;
-				switch (body[pos]) {
-					case 'n': value += '\n'; break;
-					case 'r': value += '\r'; break;
-					case 't': value += '\t'; break;
-					default: value += body[pos]; break;
-				}
-				pos++;
-				continue;
-			}
-			value += body[pos++];
-		}
-		return value;
+	auto* state = static_cast<_GMFetchState*>(cookie);
+	if (_GMIsLocalAddress(&address.SockAddr())) {
+		state->refused = true;
+		return false;
 	}
-	size_t end = pos;
-	while (end < body.size() && body[end] != ',' && body[end] != '}'
-		&& body[end] != ' ' && body[end] != '\n' && body[end] != '\r')
-		end++;
-	return body.substr(pos, end - pos);
+	return true;
 }
 
 
@@ -1299,7 +1870,8 @@ static std::string
 _GMPerformFetch(const std::string& body)
 {
 	std::string url = _GMJsonString(body, "url");
-	std::string method = _GMJsonString(body, "method");
+	// "method" names the GM call itself; the HTTP verb has its own key.
+	std::string method = _GMJsonString(body, "httpMethod");
 	std::string data = _GMJsonString(body, "data");
 	if (url.empty())
 		return "{\"ok\":false,\"error\":\"no url\"}";
@@ -1308,32 +1880,83 @@ _GMPerformFetch(const std::string& body)
 	if (!method.empty() && method != "GET" && method != "HEAD")
 		return "{\"ok\":false,\"error\":\"method unsupported\"}";
 
-	BMallocIO output;
 	BUrl requestUrl;
 	requestUrl.SetUrlString(BString(url.c_str()), true);
-	_GMFetchListener listener;
+	std::string refused = _GMCheckFetchTarget(requestUrl);
+	if (!refused.empty())
+		return "{\"ok\":false,\"error\":\"" + refused + "\"}";
+	_GMFetchState* state = new _GMFetchState;
+	state->refused = false;
+	// A context of its own: no proxy another thread could set on the
+	// shared default, and no browser cookies.
+	BReference<BUrlContext> context(new(std::nothrow) BUrlContext, true);
+	if (!context.IsSet()) {
+		delete state;
+		return "{\"ok\":false,\"error\":\"no memory\"}";
+	}
 	BUrlRequest* request = BUrlProtocolRoster::MakeRequest(requestUrl,
-		&output, &listener);
-	if (request == NULL)
+		&state->output, &state->listener, context.Get());
+	if (request == NULL) {
+		delete state;
 		return "{\"ok\":false,\"error\":\"unsupported url\"}";
+	}
+	// A proxy could fetch the intranet on its own; refuse rather than
+	// send the request through it.
+	if (request->Context() != NULL && request->Context()->UseProxy()) {
+		delete request;
+		delete state;
+		return "{\"ok\":false,\"error\":\"proxy not allowed\"}";
+	}
+	BHttpRequest* http = dynamic_cast<BHttpRequest*>(request);
+	if (http == NULL) {
+		delete request;
+		delete state;
+		return "{\"ok\":false,\"error\":\"unsupported url\"}";
+	}
+	// A redirect could lead to a local address the check above refused.
+	http->SetFollowLocation(false);
+	// The check above only rejects early; DNS may answer a local address
+	// only when the request connects. Gate every address it connects to,
+	// retries included, on _GMIsLocalAddress.
+	BHttpRequestSetAddressFilter(http, _GMFetchAddressAllowed, state);
 
 	if (request->Run() < B_OK) {
 		delete request;
+		delete state;
 		return "{\"ok\":false,\"error\":\"start failed\"}";
 	}
-	// Ten seconds is the userscript-manager norm; a stuck fetch must
-	// not wedge the UI thread for longer.
-	status_t wait = acquire_sem_etc(listener.fDone, 1, B_TIMEOUT, 10000000);
+	// Ten seconds is the userscript-manager norm; this runs on a
+	// fetch thread, so the wait costs the page nothing.
+	status_t wait = acquire_sem_etc(state->listener.fDone, 1, B_TIMEOUT,
+		10000000);
 	if (wait != B_OK) {
+		// Stop() only sets a flag: the request thread may still be
+		// writing to state. Wait it out here — a fetch thread may
+		// block — then free both; the response cap bounds what a
+		// stuck fetch holds.
 		request->Stop();
+		acquire_sem(state->listener.fDone);
 		delete request;
+		delete state;
 		return "{\"ok\":false,\"error\":\"timeout\"}";
 	}
-	std::string text(static_cast<const char*>(output.Buffer()),
-		output.BufferLength());
-	bool success = listener.fSuccess;
-	int32 status = listener.fStatus;
+	if (state->output.fOverflow) {
+		delete request;
+		delete state;
+		return "{\"ok\":false,\"error\":\"response too large\"}";
+	}
+	std::string text(static_cast<const char*>(state->output.Buffer()),
+		state->output.BufferLength());
+	bool success = state->listener.fSuccess;
+	int32 status = state->listener.fStatus;
+	bool gateRefused = state->refused;
 	delete request;
+	delete state;
+
+	// A gate refusal has no response of its own; say what failed when
+	// nothing else was reached.
+	if (!success && gateRefused)
+		return "{\"ok\":false,\"error\":\"local address not allowed\"}";
 
 	char header[128];
 	snprintf(header, sizeof(header), "{\"ok\":%s,\"status\":%d,",
@@ -1343,19 +1966,27 @@ _GMPerformFetch(const std::string& body)
 }
 
 
+// Only an installed, enabled GM userscript may use the bridge. The id
+// comes from the handler the call arrived on, never from the body: it
+// names the storage directory.
+bool
+WebKitBridge::_GMAllowed(const std::string& ext) const
+{
+	return fGMExtensions != NULL && fGMExtensions->AllowsGM(ext.c_str());
+}
+
+
 std::string
-WebKitBridge::_HandleGMCall(const std::string& body)
+WebKitBridge::_HandleGMCall(const std::string& ext, const std::string& body)
 {
 	std::string method = _GMJsonString(body, "method");
-	std::string ext = _GMJsonString(body, "ext");
 	if (method.empty())
 		return "{\"ok\":false,\"error\":\"no method\"}";
+	if (!_GMAllowed(ext))
+		return "{\"ok\":false,\"error\":\"not allowed\"}";
 
-	if (method == "xmlHttpRequest")
-		return _GMPerformFetch(body);
-
-	if (fGMExtensions == NULL)
-		return "{\"ok\":false,\"error\":\"no storage\"}";
+	// xmlHttpRequest answers from its fetch thread; _OnGMMessage
+	// dispatches it before this runs.
 	if (method == "getValue") {
 		std::string key = _GMJsonString(body, "key");
 		std::string value;
@@ -1366,27 +1997,121 @@ WebKitBridge::_HandleGMCall(const std::string& body)
 	if (method == "setValue") {
 		std::string key = _GMJsonString(body, "key");
 		std::string value = _GMJsonString(body, "value");
-		fGMExtensions->SetValue(ext.c_str(), key.c_str(), value.c_str());
+		if (fGMExtensions->SetValue(ext.c_str(), key.c_str(),
+				value.c_str()) != B_OK)
+			return "{\"ok\":false,\"error\":\"rejected\"}";
 		return "{\"ok\":true}";
 	}
 	return "{\"ok\":false,\"error\":\"unknown method\"}";
 }
 
 
-void
-WebKitBridge::_OnGMMessage(WebKitUserContentManager*,
-	WebKitScriptMessageReply* reply, JSCValue* value, gpointer data)
-{
-	auto* self = static_cast<WebKitBridge*>(data);
-	gchar* text = jsc_value_to_string(value);
-	std::string response = self->_HandleGMCall(
-		text != nullptr ? text : "");
-	g_free(text);
+// At most this many GM fetches in flight per bridge; past it the page
+// hears "busy" at once.
+static const int kGMFetchConcurrency = 4;
 
-	JSCContext* context = jsc_value_get_context(value);
+
+// One in-flight GM fetch: the reply the GLib thread kept alive and
+// what answers it. Owned by the fetch thread, freed by the completion
+// on the GLib thread.
+struct _GMFetchJob {
+	WebKitScriptMessageReply*			reply;
+	JSCContext*							context;
+	WebKitBridge*						bridge;
+	std::shared_ptr<std::atomic<bool> >	alive;
+	std::string							body;
+	std::string							response;
+};
+
+
+// Answers one GM call and drops nothing: the caller releases its
+// reply ref once this returned.
+static void
+_GMSendReply(WebKitScriptMessageReply* reply, JSCContext* context,
+	const std::string& response)
+{
 	JSCValue* result = jsc_value_new_string(context, response.c_str());
 	webkit_script_message_reply_return_value(reply, result);
 	g_object_unref(result);
+}
+
+
+// Runs one GM fetch off the GLib thread; the reply is answered from
+// the GLib thread once the fetch finished.
+void*
+WebKitBridge::_GMFetchThreadEntry(void* data)
+{
+	auto* job = static_cast<_GMFetchJob*>(data);
+	job->response = _GMPerformFetch(job->body);
+	ProcessManager::Instance().InvokeOnGLibThread([](void* d) -> gboolean {
+		auto* job = static_cast<_GMFetchJob*>(d);
+		// The bridge may be gone by now; the shared flag makes the
+		// test safe and a late completion only releases the reply.
+		if (job->alive->load()) {
+			job->bridge->fGMFetchCount--;
+			_GMSendReply(job->reply, job->context, job->response);
+		}
+		webkit_script_message_reply_unref(job->reply);
+		g_object_unref(job->context);
+		delete job;
+		return G_SOURCE_REMOVE;
+	}, job);
+	return NULL;
+}
+
+
+gboolean
+WebKitBridge::_OnGMMessage(WebKitUserContentManager*, JSCValue* value,
+	WebKitScriptMessageReply* reply, gpointer data)
+{
+	auto* binding = static_cast<WebKitBridge::GMMessageBinding*>(data);
+	gchar* text = jsc_value_to_string(value);
+	std::string body = text != nullptr ? text : "";
+	g_free(text);
+	WebKitBridge* self = binding->self;
+
+	// xmlHttpRequest must not block the GLib thread: the reply and the
+	// message context are kept alive, the fetch runs on its own thread
+	// and answers when it finishes. getValue and setValue stay
+	// synchronous.
+	if (_GMJsonString(body, "method") == "xmlHttpRequest") {
+		if (!self->_GMAllowed(binding->id)) {
+			_GMSendReply(reply, jsc_value_get_context(value),
+				"{\"ok\":false,\"error\":\"not allowed\"}");
+			return TRUE;
+		}
+		if (self->fGMFetchCount >= kGMFetchConcurrency) {
+			_GMSendReply(reply, jsc_value_get_context(value),
+				"{\"ok\":false,\"error\":\"busy\"}");
+			return TRUE;
+		}
+		self->fGMFetchCount++;
+		auto* job = new _GMFetchJob;
+		job->reply = webkit_script_message_reply_ref(reply);
+		job->context = static_cast<JSCContext*>(g_object_ref(
+			jsc_value_get_context(value)));
+		job->bridge = self;
+		job->alive = self->fAlive;
+		job->body = std::move(body);
+		pthread_t thread;
+		if (pthread_create(&thread, nullptr, _GMFetchThreadEntry, job)
+				!= 0) {
+			// No thread to fetch on: tell the page at once.
+			self->fGMFetchCount--;
+			_GMSendReply(job->reply, job->context,
+				"{\"ok\":false,\"error\":\"busy\"}");
+			webkit_script_message_reply_unref(job->reply);
+			g_object_unref(job->context);
+			delete job;
+			return TRUE;
+		}
+		pthread_detach(thread);
+		return TRUE;
+	}
+
+	std::string response = self->_HandleGMCall(binding->id, body);
+	_GMSendReply(reply, jsc_value_get_context(value), response);
+	return TRUE;
 }
 
 
@@ -1405,11 +2130,22 @@ WebKitBridge::Resize(int width, int height)
 		int w = (int)(size >> 32);
 		int h = (int)(size & 0xffffffffu);
 		self->compositor->Resize(w, h);
+#ifdef HAS_WPE_PLATFORM
+		// The host window owns the size: report it to the toplevel and
+		// the view so WebKit re-lays out at the new geometry.
+		if (self->wpeView != nullptr) {
+			wpe_view_resized(self->wpeView, w, h);
+			WPEToplevel* toplevel = wpe_view_get_toplevel(self->wpeView);
+			if (toplevel != nullptr)
+				wpe_toplevel_resized(toplevel, w, h);
+		}
+#else
 		wpe_view_backend_dispatch_set_size(self->backend,
 			(uint32_t)w, (uint32_t)h);
 		// A completion lost across the size change would stall WebKit;
 		// an extra one with no frame pending is ignored.
 		self->compositor->ScheduleFrameComplete();
+#endif
 		return G_SOURCE_REMOVE;
 	}, this);
 }
@@ -1601,33 +2337,84 @@ WebKitBridge::DownloadURI(const std::string& uri,
 void
 WebKitBridge::NotifyDidEnterFullscreen()
 {
+#ifdef HAS_WPE_PLATFORM
+	// The window is full screen now: tell WebKit through the toplevel
+	// state, which completes its enter-fullscreen transition.
+	ProcessManager::Instance().InvokeOnGLibThread([](void* d) -> gboolean {
+		auto* self = static_cast<WebKitBridge*>(d);
+		if (self->wpeView == nullptr)
+			return G_SOURCE_REMOVE;
+		WPEToplevel* toplevel = wpe_view_get_toplevel(self->wpeView);
+		if (toplevel != nullptr) {
+			wpe_toplevel_state_changed(toplevel,
+				static_cast<WPEToplevelState>(
+					wpe_toplevel_get_state(toplevel)
+					| WPE_TOPLEVEL_STATE_FULLSCREEN));
+		}
+		return G_SOURCE_REMOVE;
+	}, this);
+#else
 	ProcessManager::Instance().InvokeOnGLibThread([](void* d) -> gboolean {
 		wpe_view_backend_dispatch_did_enter_fullscreen(
 			static_cast<wpe_view_backend*>(d));
 		return G_SOURCE_REMOVE;
 	}, backend);
+#endif
 }
 
 
 void
 WebKitBridge::NotifyDidExitFullscreen()
 {
+#ifdef HAS_WPE_PLATFORM
+	// Drop the full screen flag: WebKit asks the page to leave full
+	// screen when the toplevel leaves while it is in it.
+	ProcessManager::Instance().InvokeOnGLibThread([](void* d) -> gboolean {
+		auto* self = static_cast<WebKitBridge*>(d);
+		if (self->wpeView == nullptr)
+			return G_SOURCE_REMOVE;
+		WPEToplevel* toplevel = wpe_view_get_toplevel(self->wpeView);
+		if (toplevel != nullptr) {
+			wpe_toplevel_state_changed(toplevel,
+				static_cast<WPEToplevelState>(
+					wpe_toplevel_get_state(toplevel)
+					& ~WPE_TOPLEVEL_STATE_FULLSCREEN));
+		}
+		return G_SOURCE_REMOVE;
+	}, this);
+#else
 	ProcessManager::Instance().InvokeOnGLibThread([](void* d) -> gboolean {
 		wpe_view_backend_dispatch_did_exit_fullscreen(
 			static_cast<wpe_view_backend*>(d));
 		return G_SOURCE_REMOVE;
 	}, backend);
+#endif
 }
 
 
 void
 WebKitBridge::RequestExitFullscreen()
 {
+#ifdef HAS_WPE_PLATFORM
+	// Escape: ask the toplevel to leave full screen. That runs the
+	// set_fullscreen vfunc, the window drops out, and the state change
+	// above tells WebKit.
+	ProcessManager::Instance().InvokeOnGLibThread([](void* d) -> gboolean {
+		auto* self = static_cast<WebKitBridge*>(d);
+		if (self->wpeView == nullptr)
+			return G_SOURCE_REMOVE;
+		WPEToplevel* toplevel = wpe_view_get_toplevel(self->wpeView);
+		if (toplevel != nullptr)
+			wpe_toplevel_unfullscreen(toplevel);
+		return G_SOURCE_REMOVE;
+	}, this);
+#else
 	ProcessManager::Instance().InvokeOnGLibThread([](void* d) -> gboolean {
 		wpe_view_backend_dispatch_request_exit_fullscreen(
 			static_cast<wpe_view_backend*>(d));
 		return G_SOURCE_REMOVE;
 	}, backend);
+#endif
 }
 
 

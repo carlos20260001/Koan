@@ -12,6 +12,7 @@
 
 #include <Alert.h>
 #include <Button.h>
+#include <Catalog.h>
 #include <LayoutBuilder.h>
 #include <ListView.h>
 #include <PopUpMenu.h>
@@ -28,6 +29,9 @@
 
 #include "AccountsPreflet.h"
 #include "MailAccountWindow.h"
+
+
+#define B_TRANSLATION_CONTEXT "Accounts"
 
 
 enum {
@@ -65,7 +69,8 @@ class HintListView : public BListView {
 public:
 	HintListView(const char* name, const char* hint)
 		:
-		BListView(name, B_SINGLE_SELECTION_LIST),
+		BListView(name, B_SINGLE_SELECTION_LIST, B_WILL_DRAW
+			| B_FRAME_EVENTS | B_FULL_UPDATE_ON_RESIZE | B_NAVIGABLE),
 		fHint(hint)
 	{
 	}
@@ -93,12 +98,13 @@ private:
 
 AccountsWindow::AccountsWindow()
 	:
-	BWindow(BRect(0, 0, 560, 420), "Accounts", B_TITLED_WINDOW,
+	BWindow(BRect(0, 0, 560, 420),
+		B_TRANSLATE_SYSTEM_NAME("Accounts"), B_TITLED_WINDOW,
 		B_NOT_ZOOMABLE | B_AUTO_UPDATE_SIZE_LIMITS
 			| B_QUIT_ON_WINDOW_CLOSE)
 {
 	fList = new HintListView("accounts",
-		"No accounts yet. Use Add to create one.");
+		B_TRANSLATE("No accounts yet. Use Add to create one."));
 	fList->SetSelectionMessage(new BMessage(msg_selection));
 
 	BScrollView* scroll = new BScrollView("scroll", fList, 0, false, true,
@@ -109,16 +115,16 @@ AccountsWindow::AccountsWindow()
 	fStatus = new BStringView("status", "");
 	fStatus->Hide();
 
-	fAddButton = new BButton("add", "Add" B_UTF8_ELLIPSIS,
+	fAddButton = new BButton("add", B_TRANSLATE("Add" B_UTF8_ELLIPSIS),
 		new BMessage(msg_add_account));
-	fRemoveButton = new BButton("remove", "Remove",
+	fRemoveButton = new BButton("remove", B_TRANSLATE("Remove"),
 		new BMessage(msg_remove_account));
 	fRemoveButton->SetEnabled(false);
-	fEditButton = new BButton("edit", "Edit" B_UTF8_ELLIPSIS,
+	fEditButton = new BButton("edit", B_TRANSLATE("Edit" B_UTF8_ELLIPSIS),
 		new BMessage(msg_edit_account));
 	fEditButton->SetEnabled(false);
 	fList->SetInvocationMessage(new BMessage(msg_edit_account));
-	fTokenButton = new BButton("token", "Get token",
+	fTokenButton = new BButton("token", B_TRANSLATE("Get token"),
 		new BMessage(msg_request_token));
 	fTokenButton->SetEnabled(false);
 
@@ -224,7 +230,7 @@ AccountsWindow::MessageReceived(BMessage* message)
 			int32 status = B_ERROR;
 			message->FindInt32(kAccountsStatusField, &status);
 			if (status != B_OK)
-				_SetStatus("Setup failed");
+				_SetStatus(B_TRANSLATE("Setup failed"));
 			_Refresh();
 			break;
 		}
@@ -235,11 +241,12 @@ AccountsWindow::MessageReceived(BMessage* message)
 			if (message->FindString(kAccountsUrlField, &url) != B_OK)
 				break;
 
-			BString text("Open this page in a browser to authorize:\n");
-			text << url;
+			BString text(B_TRANSLATE(
+				"Open this page in a browser to authorize:\n%url%"));
+			text.ReplaceFirst("%url%", url);
 
-			BAlert* alert = new BAlert("Consent", text.String(), "Open",
-				"Close", NULL, B_WIDTH_AS_USUAL, B_WARNING_ALERT);
+			BAlert* alert = new BAlert(B_TRANSLATE("Consent"), text.String(),
+				B_TRANSLATE("Open"), B_TRANSLATE("Close"), NULL, B_WIDTH_AS_USUAL, B_WARNING_ALERT);
 			alert->SetShortcut(1, B_ESCAPE);
 			if (alert->Go() == 0) {
 				BMessage open(msg_open_url);
@@ -256,20 +263,23 @@ AccountsWindow::MessageReceived(BMessage* message)
 			if (status != B_OK) {
 				const char* reason = NULL;
 				message->FindString(kAccountsReasonField, &reason);
-				BString text("Token failed");
-				if (reason != NULL)
-					text << ": " << reason;
+				BString text(B_TRANSLATE("Token failed"));
+				if (reason != NULL) {
+					text = B_TRANSLATE("Token failed: %reason%");
+					text.ReplaceFirst("%reason%", reason);
+				}
 				_SetStatus(text.String());
 				break;
 			}
 
 			const char* token = NULL;
 			message->FindString(kAccountsTokenField, &token);
-			BString text("Token: ");
+			BString text(B_TRANSLATE("Token: %token%"));
 			if (token != NULL && token[0] != '\0') {
-				text << BString().SetToFormat("%.16s...", token);
+				text.ReplaceFirst("%token%",
+					BString().SetToFormat("%.16s...", token).String());
 			} else
-				text << "(empty)";
+				text.ReplaceFirst("%token%", B_TRANSLATE("(empty)"));
 			_SetStatus(text.String());
 			break;
 		}
@@ -286,7 +296,7 @@ AccountsWindow::_AddAccount()
 {
 	BAccountRoster* roster = BAccountRoster::Default();
 	if (roster == NULL) {
-		_SetStatus("Accounts are unavailable");
+		_SetStatus(B_TRANSLATE("Accounts are unavailable"));
 		return;
 	}
 
@@ -294,7 +304,7 @@ AccountsWindow::_AddAccount()
 	roster->GetProviders(providers);
 
 	BPopUpMenu menu("type");
-	menu.AddItem(new BMenuItem("Mail", new BMessage(msg_add_mail)));
+	menu.AddItem(new BMenuItem(B_TRANSLATE("Mail"), new BMessage(msg_add_mail)));
 	if (providers.CountItems() > 0)
 		menu.AddSeparatorItem();
 	for (int32 i = 0; i < providers.CountItems(); i++) {
@@ -332,7 +342,7 @@ AccountsWindow::_AddAccount()
 
 	status_t status = provider->EditAccount(account, BMessenger(this));
 	if (status != B_OK)
-		_SetStatus("Setup was cancelled");
+		_SetStatus(B_TRANSLATE("Setup was cancelled"));
 }
 
 
@@ -348,10 +358,11 @@ AccountsWindow::_RemoveAccount()
 		return;
 
 	if (MailAccountWindow::IsMailAccount(*account)) {
-		BString text("Remove the account ");
-		text << account->UserName() << " and its stored passwords?";
-		BAlert* alert = new BAlert("Remove", text.String(), "Cancel",
-			"Remove", NULL, B_WIDTH_AS_USUAL, B_WARNING_ALERT);
+		BString text(B_TRANSLATE(
+			"Remove the account %name% and its stored passwords?"));
+		text.ReplaceFirst("%name%", account->UserName());
+		BAlert* alert = new BAlert(B_TRANSLATE("Remove"), text.String(),
+			B_TRANSLATE("Cancel"), B_TRANSLATE("Remove"), NULL, B_WIDTH_AS_USUAL, B_WARNING_ALERT);
 		alert->SetShortcut(0, B_ESCAPE);
 		if (alert->Go() != 1)
 			return;
@@ -385,7 +396,7 @@ AccountsWindow::_EditAccount()
 
 	BAccountProvider* provider = NULL;
 	if (roster->GetProvider(provider, account->ProviderId()) != B_OK) {
-		_SetStatus("Provider add-on not installed");
+		_SetStatus(B_TRANSLATE("Provider add-on not installed"));
 		return;
 	}
 
@@ -400,7 +411,7 @@ AccountsWindow::_RequestToken()
 	if (account == NULL)
 		return;
 
-	_SetStatus("Requesting token...");
+	_SetStatus(B_TRANSLATE("Requesting token" B_UTF8_ELLIPSIS));
 	account->GetTokenAsync(BMessenger(this));
 }
 

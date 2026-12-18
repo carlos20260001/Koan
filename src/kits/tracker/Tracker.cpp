@@ -51,6 +51,10 @@ All rights reserved.
 #include <Autolock.h>
 #include <Catalog.h>
 #include <Debug.h>
+#include <DiskDevice.h>
+#include <DiskDeviceRoster.h>
+#include <MessageRunner.h>
+#include <Partition.h>
 #include <FindDirectory.h>
 #include <Locale.h>
 #include <MenuItem.h>
@@ -117,6 +121,7 @@ const int8 kOpenWindowHasState = 2;
 
 const uint32 PSV_MAKE_PRINTER_ACTIVE_QUIETLY = 'pmaq';
 const uint32 kForceUnmountChoice = 'fumc';
+const uint32 kSendUnmountRequest = 'sumr';
 	// from pr_server.h
 
 const int32 kNodeMonitorBumpValue = 512;
@@ -228,7 +233,7 @@ GetVolumeFlags(Model* model)
 		// search for the correct volume
 		int32 cookie = 0;
 		dev_t device;
-		while ((device = next_dev(&cookie)) >= B_OK) {
+		while ((device = next_dev(&cookie)) != B_INVALID_DEV) {
 			if (fs_stat_dev(device,&info))
 				continue;
 
@@ -533,6 +538,15 @@ TTracker::MessageReceived(BMessage* message)
 			run_add_printer_panel();
 			break;
 
+		case kConnectToServer:
+		{
+			// Network shares preflet; same pattern as Add printer.
+			be_roster->Launch("application/x-vnd.vos-NetworkShares");
+			BMessenger shares("application/x-vnd.vos-NetworkShares");
+			shares.SendMessage('NSOA');
+			break;
+		}
+
 		case kMakeActivePrinter:
 			// get the current selection
 			SetDefaultPrinter(message);
@@ -563,6 +577,14 @@ TTracker::MessageReceived(BMessage* message)
 			_HandleUnmountVolumeReply(message);
 			break;
 
+		case kSendUnmountRequest:
+		{
+			BMessage request;
+			if (message->FindMessage("request", &request) == B_OK)
+				MountServer().SendMessage(&request, BMessenger(be_app));
+			break;
+		}
+
 		case kForceUnmountChoice:
 		{
 			int32 which;
@@ -577,7 +599,7 @@ TTracker::MessageReceived(BMessage* message)
 			if (message->FindInt64("device_id", &rawDevice) == B_OK)
 				forceMessage.AddInt64("device_id", rawDevice);
 			forceMessage.AddBool("force", true);
-			MountServer().SendMessage(&forceMessage, BMessenger(be_app));
+			_UnmountVolume(&forceMessage);
 			break;
 		}
 
@@ -1851,7 +1873,93 @@ TTracker::_UnmountVolume(BMessage* message)
 {
 	// mount_server is headless (no app_server connection), so it replies
 	// instead of asking; the alert runs here in the desktop session.
-	MountServer().SendMessage(message, BMessenger(be_app));
+	BMessage request(*message);
+	int64 rawId;
+	if (!request.HasInt64("device_id")
+		&& request.FindInt64("id", &rawId) == B_OK) {
+		BDiskDeviceRoster roster;
+		BDiskDevice diskDevice;
+		BPartition* partition = NULL;
+		BVolume volume;
+		if (roster.GetPartitionWithID((partition_id)rawId, &diskDevice,
+				&partition) == B_OK
+			&& partition->GetVolume(&volume) == B_OK) {
+			request.AddInt64("device_id", (int64)volume.Device());
+		}
+	}
+
+	int64 rawDevice;
+	BVolume boot;
+	BVolumeRoster().GetBootVolume(&boot);
+	int32 asked = 0;
+	bool closing = false;
+	if (request.FindInt64("device_id", &rawDevice) == B_OK
+		&& (dev_t)rawDevice != boot.Device()) {
+		BMessage release(kReleaseVolume);
+		release.AddInt64("device", rawDevice);
+
+		AutoLock<WindowList> lock(&fWindowList);
+		for (int32 index = fWindowList.CountItems() - 1; index >= 0; index--) {
+			BContainerWindow* window
+				= dynamic_cast<BContainerWindow*>(fWindowList.ItemAt(index));
+			if (window == NULL)
+				continue;
+
+			if (dynamic_cast<BDeskWindow*>(window) == NULL) {
+				if (window->LockWithTimeout(100000) == B_OK) {
+					if (window->TargetModel() != NULL
+						&& window->TargetModel()->NodeRef()->device()
+							== (dev_t)rawDevice) {
+						closing = true;
+					}
+					window->Unlock();
+				} else
+					closing = true;
+			}
+
+			if (window->PostMessage(&release) == B_OK)
+				asked++;
+		}
+	}
+
+	if (closing && !request.HasBool("force"))
+		fUnmountRetries[(dev_t)rawDevice] = std::make_pair(request, (int32)8);
+
+	if (asked > 0)
+		_SendUnmountRequestLater(request);
+	else
+		MountServer().SendMessage(&request, BMessenger(be_app));
+}
+
+
+void
+TTracker::_SendUnmountRequestLater(const BMessage& request)
+{
+	BMessage later(kSendUnmountRequest);
+	later.AddMessage("request", &request);
+	if (BMessageRunner::StartSending(be_app_messenger, &later, 500000, 1)
+			!= B_OK) {
+		MountServer().SendMessage(const_cast<BMessage*>(&request),
+			BMessenger(be_app));
+	}
+}
+
+
+void
+TTracker::_RemoveVolumePoses(dev_t device)
+{
+	// the same notice the mount watcher sends
+	BMessage notice(B_NODE_MONITOR);
+	notice.AddInt32("opcode", B_DEVICE_UNMOUNTED);
+	notice.AddUInt64("device", (uint64)device);
+
+	AutoLock<WindowList> lock(&fWindowList);
+	for (int32 index = fWindowList.CountItems() - 1; index >= 0; index--) {
+		BContainerWindow* window
+			= dynamic_cast<BContainerWindow*>(fWindowList.ItemAt(index));
+		if (window != NULL && window->PoseView() != NULL)
+			window->PostMessage(&notice, window->PoseView());
+	}
 }
 
 
@@ -1860,8 +1968,25 @@ TTracker::_HandleUnmountVolumeReply(const BMessage* message)
 {
 	int32 error = B_OK;
 	message->FindInt32("error", &error);
-	if (error == B_OK)
+	int64 device = -1;
+	message->FindInt64("device_id", &device);
+	std::map<dev_t, std::pair<BMessage, int32> >::iterator retry
+		= fUnmountRetries.find((dev_t)device);
+	if (error == B_BUSY && retry != fUnmountRetries.end()
+		&& retry->second.second > 0) {
+		retry->second.second--;
+		_SendUnmountRequestLater(retry->second.first);
 		return;
+	}
+	if (retry != fUnmountRetries.end())
+		fUnmountRetries.erase(retry);
+
+	if (error == B_OK) {
+		// Don't count on the mount watcher alone to take the icon down.
+		if (message->FindInt64("device_id", &device) == B_OK)
+			_RemoveVolumePoses((dev_t)device);
+		return;
+	}
 
 	const char* name = message->FindString("name");
 	if (name == NULL)

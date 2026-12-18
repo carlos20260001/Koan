@@ -7,11 +7,11 @@ Server(
 	NotificationWindow.cpp
 
 	INCLUDES 
-	LIBS translation notification localestub systemd
+	LIBS translation notification localestub systemd media2
 	RDEF notification_server.rdef
 )
 
-UsePrivateHeaders(notification_server app notification)
+UsePrivateHeaders(notification_server app notification interface)
 
 AddOn(
 	notification

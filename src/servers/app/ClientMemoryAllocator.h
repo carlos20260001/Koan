@@ -108,4 +108,52 @@ private:
 };
 
 
+#ifdef HAVE_GBM
+/*! Backs a ServerBitmap with a GBM buffer object. The buffer is CPU
+	mapped for the server, exported as a dma-buf, and the dma-buf pages
+	are placed in a cloneable area so the client maps them zero-copy
+	through the ordinary bitmap area protocol. Owns the buffer object,
+	the mapping cookie and the area.
+ */
+class GbmMemory : public AreaMemory {
+public:
+								GbmMemory();
+	virtual						~GbmMemory();
+
+			status_t			Adopt(struct gbm_bo* bo, area_id area,
+									uint8* base, void* mapData);
+			// An imported buffer keeps the modifier its exporter gave:
+			// the device's own layout is not linear.
+			void				KeepModifier() { fKeepModifier = true; }
+
+	virtual	area_id				Area();
+	virtual	uint8*				Address();
+	virtual	size_t				AreaOffset();
+
+			struct gbm_bo*		BufferObject() const { return fBo; }
+
+			// dma-buf export; the caller closes the returned fd.
+			int					ExportFd() const;
+			uint32				Width() const;
+			uint32				Height() const;
+			uint32				Stride() const;
+			uint32				Format() const;
+			uint64				Modifier() const;
+			// Whether the pages hold rows the CPU can read as they are.
+			bool				IsLinear() const;
+			uint32				Offset() const;
+			// GEM handle of the buffer object on the gbm device fd.
+			uint32				Handle() const;
+			// The fd of the gbm device the buffer object lives on.
+			int					DeviceFd() const;
+
+private:
+			struct gbm_bo*		fBo;
+			void*				fMapData;
+			area_id				fArea;
+			uint8*				fBase;
+			bool				fKeepModifier;
+};
+#endif	// HAVE_GBM
+
 #endif	/* CLIENT_MEMORY_ALLOCATOR_H */

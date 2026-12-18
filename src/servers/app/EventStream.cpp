@@ -162,6 +162,23 @@ InputServerStream::UpdateScreenBounds(BRect bounds, int32 orientation,
 
 
 void
+InputServerStream::UpdateScreenLayout(const BRect* frames, int32 count,
+	const BRect& panel, int32 panelOrientation, int32 panelReflection,
+	const BRect& main)
+{
+	BMessage update(IS_SCREEN_LAYOUT_UPDATED);
+	for (int32 i = 0; i < count; i++)
+		update.AddRect("screen_rect", frames[i]);
+	update.AddRect("panel_rect", panel);
+	update.AddInt32("panel_orientation", panelOrientation);
+	update.AddInt32("panel_reflection", panelReflection);
+	update.AddRect("main_rect", main);
+
+	fInputServer.SendMessage(&update);
+}
+
+
+void
 InputServerStream::SetPointerConstraint(uint32 flags, const BRect& rect)
 {
 	BMessage constraint(IS_SET_POINTER_CONSTRAINT);

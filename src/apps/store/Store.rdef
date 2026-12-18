@@ -1,0 +1,30 @@
+resource app_signature "application/x-vnd.vos-Store";
+
+resource app_name_catalog_entry
+	"x-vnd.vos-Store:System name:Store";
+
+resource app_version {
+	major  = 0,
+	middle = 1,
+	minor  = 0,
+
+	/* 0 = development	1 = alpha			2 = beta
+	   3 = gamma		4 = golden master	5 = final */
+	variety = 0,
+
+	internal = 0,
+
+	short_info = "Store",
+	long_info  = "Store ©2026 Vitruvian OS"
+};
+
+resource app_flags B_SINGLE_LAUNCH;
+
+resource vector_icon {
+	$"6E63696605033E232D03FCC72D03E84826039E221E03FF965A040806A60DDC3D"
+	$"A60DB2CDAF9DA60DCF7DA2DDD90DAF9DD90DCC4D0A04293648314A5A2B580A04"
+	$"4831573657544A5A0A0429364831C3373BB6DD3F070A000100123A0000000000"
+	$"0000003A00004922004644000117A211040A010100123A00000000000000003A"
+	$"000049220046440001178B11040A0001011001158211040A0001021001158211"
+	$"040A020101000A030102000A04010300"
+};

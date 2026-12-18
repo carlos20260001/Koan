@@ -152,6 +152,9 @@ InputServer::InputServer()
 	fMouseSettings(),
 	fChars(NULL),
 	fScreen(B_MAIN_SCREEN_ID),
+	fScreenRectCount(0),
+	fPanelOrientation(0),
+	fPanelReflection(0),
 	fScreenOrientation(0),
 	fScreenReflection(0),
 	fScreenBoundsValid(false),
@@ -333,12 +336,14 @@ InputServer::_SaveKeymap(bool isDefault)
 		((uint32*)&fKeys)[i] = B_HOST_TO_BENDIAN_INT32(((uint32*)&fKeys)[i]);
 	}
 
-	if ((err = file.Write(&fKeys, sizeof(fKeys))) < (ssize_t)sizeof(fKeys))
-		return err;
+	err = file.Write(&fKeys, sizeof(fKeys));
 
 	for (uint32 i = 0; i < sizeof(fKeys) / sizeof(uint32); i++) {
 		((uint32*)&fKeys)[i] = B_BENDIAN_TO_HOST_INT32(((uint32*)&fKeys)[i]);
 	}
+
+	if (err < (ssize_t)sizeof(fKeys))
+		return err < 0 ? err : B_IO_ERROR;
 
 	uint32 size = B_HOST_TO_BENDIAN_INT32(fCharsSize);
 
@@ -396,6 +401,39 @@ InputServer::ReadyToRun()
 	BPrivate::AppServerLink link;
 	link.StartMessage(AS_REGISTER_INPUT_SERVER);
 	link.Flush();
+}
+
+
+/*!	The nearest point on the screens: they can have different sizes, so the
+	desktop has corners the pointer cannot reach.
+*/
+BPoint
+InputServer::_ConstrainToScreens(BPoint where) const
+{
+	if (fScreenRectCount < 2) {
+		where.ConstrainTo(fFrame);
+		return where;
+	}
+
+	BPoint best = where;
+	float bestDistance = -1;
+	for (int32 i = 0; i < fScreenRectCount; i++) {
+		BPoint point = where;
+		point.ConstrainTo(fScreenRects[i]);
+
+		const float dx = point.x - where.x;
+		const float dy = point.y - where.y;
+		const float distance = dx * dx + dy * dy;
+		if (distance == 0)
+			return where;
+
+		if (bestDistance < 0 || distance < bestDistance) {
+			bestDistance = distance;
+			best = point;
+		}
+	}
+
+	return best;
 }
 
 
@@ -566,6 +604,40 @@ InputServer::MessageReceived(BMessage* message)
 		case IS_RELEASE_INPUT:
 			_ReleaseInput(message);
 			return;
+		case IS_SCREEN_LAYOUT_UPDATED:
+		{
+			fScreenRectCount = 0;
+			BRect rect;
+			while (fScreenRectCount < kMaxScreenRects
+				&& message->FindRect("screen_rect", fScreenRectCount, &rect)
+					== B_OK)
+				fScreenRects[fScreenRectCount++] = rect;
+			if (message->FindRect("panel_rect", &fPanelRect) != B_OK)
+				fPanelRect = BRect();
+			if (message->FindRect("main_rect", &fMainRect) != B_OK)
+				fMainRect = BRect();
+			if (message->FindInt32("panel_orientation", &fPanelOrientation)
+					!= B_OK)
+				fPanelOrientation = 0;
+			if (message->FindInt32("panel_reflection", &fPanelReflection)
+					!= B_OK)
+				fPanelReflection = 0;
+
+			// Devices glued to the panel map onto it alone.
+			if (fScreenBoundsValid) {
+				BMessage bounds;
+				bounds.AddRect("screen_bounds", fFrame);
+				bounds.AddInt32("screen_orientation", fScreenOrientation);
+				bounds.AddInt32("screen_reflection", fScreenReflection);
+				bounds.AddRect("panel_rect", fPanelRect);
+				bounds.AddRect("main_rect", fMainRect);
+				bounds.AddInt32("panel_orientation", fPanelOrientation);
+				bounds.AddInt32("panel_reflection", fPanelReflection);
+				ControlDevices(NULL, B_POINTING_DEVICE,
+					B_SCREEN_BOUNDS_CHANGED, &bounds);
+			}
+			return;
+		}
 		case IS_SCREEN_BOUNDS_UPDATED:
 		{
 			// This is what the R5 app_server sends us when the screen
@@ -688,14 +760,15 @@ InputServer::MessageReceived(BMessage* message)
 		{
 			BApplication::MessageReceived(message);
 
-			// Only register if neither a registration is already in flight
-			// (fRegistrationPending) nor a port is already established
-			// (fAppServerPort >= 0). The race: ReadyToRun sends
-			// AS_REGISTER_INPUT_SERVER and sets fRegistrationPending, but
-			// _ASt can arrive before IS_ACQUIRE_INPUT comes back — if we
-			// re-send here, we get two IS_ACQUIRE_INPUT -> two ports -> the
-			// EventDispatcher blocks on the first port while input_server
-			// writes to the second.
+			// A registration in flight must not be repeated, two acquires
+			// give two ports and the dispatcher reads the wrong one. A
+			// restarted app_server has to be registered again.
+			team_info info;
+			if (fAppServerPort >= 0 && fAppServerTeam >= 0
+				&& get_team_info(fAppServerTeam, &info) != B_OK) {
+				_ReleaseInput(NULL);
+				fAppServerPort = -1;
+			}
 			if (!fRegistrationPending && fAppServerPort < 0) {
 				fRegistrationPending = true;
 				BPrivate::AppServerLink link;
@@ -1518,6 +1591,10 @@ debug_printf("InputServer::RegisterDevices() device_ref already exists: %s\n", d
 					bounds.AddRect("screen_bounds", fFrame);
 					bounds.AddInt32("screen_orientation", fScreenOrientation);
 					bounds.AddInt32("screen_reflection", fScreenReflection);
+					bounds.AddRect("panel_rect", fPanelRect);
+					bounds.AddRect("main_rect", fMainRect);
+					bounds.AddInt32("panel_orientation", fPanelOrientation);
+					bounds.AddInt32("panel_reflection", fPanelReflection);
 					item->Control(B_SCREEN_BOUNDS_CHANGED, &bounds);
 				}
 				BMessage message(IS_NOTIFY_DEVICE);
@@ -1891,7 +1968,7 @@ InputServer::_SanitizeEvents(EventList& events)
 				// point to the message.
 				where.x = roundf(where.x);
 				where.y = roundf(where.y);
-				where.ConstrainTo(fFrame);
+				where = _ConstrainToScreens(where);
 				_ConstrainToDisplays(where);
 				if (event->ReplacePoint("where", where) != B_OK)
 					event->AddPoint("where", where);

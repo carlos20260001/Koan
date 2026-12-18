@@ -34,6 +34,17 @@ class ServerCursor;
 class ServerFont;
 
 
+// Composes what the frame buffer does not hold into a screen read.
+class ReadOverlay {
+public:
+	virtual					~ReadOverlay() {}
+	virtual	void			Compose(ServerBitmap* bitmap, BRect bounds) = 0;
+};
+
+
+extern __thread bool sCopyToFrontOff;
+
+
 class DrawingEngine : public HWInterfaceListener {
 public:
 							DrawingEngine(HWInterface* interface = NULL);
@@ -45,9 +56,16 @@ public:
 	// for "changing" hardware
 			void			SetHWInterface(HWInterface* interface);
 
+	// Parallel access held; End only for a Begin that returned true.
+			bool			BeginPublishBatch()
+								{ return fGraphicsCard->BeginPublishBatch(); }
+			void			EndPublishBatch(bool opened)
+								{ if (opened) fGraphicsCard->EndPublishBatch(); }
+	// Per thread: a window thread holds its own drawing back while the
+	// others keep publishing on the shared engine.
 	virtual	void			SetCopyToFrontEnabled(bool enable);
 			bool			CopyToFrontEnabled() const
-								{ return fCopyToFront; }
+								{ return !sCopyToFrontOff; }
 			float			RenderScale() const;
 								// buffer pixels per logical pixel
 	virtual	void			CopyToFront(/*const*/ BRegion& region);
@@ -207,6 +225,10 @@ public:
 	virtual	BRect			CopyRect(BRect rect, int32 xOffset,
 								int32 yOffset) const;
 
+			// Exclusive lock held while set.
+			void			SetReadOverlay(ReadOverlay* overlay)
+								{ fReadOverlay = overlay; }
+
 			void			SetRendererOffset(int32 offsetX, int32 offsetY);
 
 private:
@@ -219,12 +241,12 @@ private:
 			ObjectDeleter<Painter>
 							fPainter;
 			HWInterface*	fGraphicsCard;
-			bool			fCopyToFront;
-
 			bool			_CopyRegion(/*const*/ BRegion* region,
 								int32 xOffset, int32 yOffset);
 			void			_ScaleRegion(const BRegion& region,
 								BRegion& scaled) const;
+
+			ReadOverlay*	fReadOverlay;
 };
 
 #endif // DRAWING_ENGINE_H_

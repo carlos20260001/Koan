@@ -8,8 +8,12 @@
 
 #include <glib.h>
 #include <wpe/webkit.h>
+#ifdef HAS_WPE_PLATFORM
+#include <wpe/wpe-platform.h>
+#endif
 
 #include <web/WebExtensions.h>
+#include <private/web/WebSecurity.h>
 
 #include <atomic>
 #include <functional>
@@ -22,21 +26,27 @@
 struct CompositorAdapter;
 struct FrameNotifier;
 struct DownloadEntry;
+struct VosPlatformHost;
+class DmabufPresenter;
 class DownloadHandler;
 class FocusAndCursorAdapter;
 class NotificationsBridge;
 class SessionAdapter;
-class UrlSchemeAdapter;
 
 
 struct WebKitBridge {
 	// Completes in the .cpp; public so the GObject trampoline can
 	// name it.
 	struct	ScriptMessageBinding;
+	struct	GMMessageBinding;
+	struct	ResourceWatch;
 
 								WebKitBridge(int width, int height,
 									SessionAdapter* session = nullptr,
-									int autoplayPolicy = 0);
+									int autoplayPolicy = 0,
+									DmabufPresenter* presenter = nullptr,
+									int profile = 0,
+									const char* initialURL = nullptr);
 								~WebKitBridge();
 
 			bool				IsValid() const { return fValid; }
@@ -85,6 +95,11 @@ struct WebKitBridge {
 			std::string			Title() const;
 			double				LoadProgress() const;
 			bool				IsLoading() const;
+			void				GetTLSInfo(BPrivate::WebTLSInfo* out) const;
+
+			// Drops the stored site data of one origin on the GLib
+			// thread; an empty origin clears every site.
+			void				ClearWebsiteData(const std::string& origin);
 
 			// Coalesced: only the latest size reaches the GLib thread.
 			void				Resize(int width, int height);
@@ -130,11 +145,18 @@ struct WebKitBridge {
 			void				SetNotificationPermissionHandler(
 									std::function<bool(const std::string&)> fn);
 
+#ifdef HAS_WPE_PLATFORM
+	// The WPEView WebKit created from our display; input goes
+	// through it. NULL until the WebView exists.
+	WPEView*			wpeView;
+	WPEDisplay*			fDisplay;
+	VosPlatformHost*	fPlatformHost;
+#else
 	struct	wpe_view_backend*	backend;
+#endif
 
 			std::unique_ptr<CompositorAdapter>		compositor;
 			std::unique_ptr<FrameNotifier>			notifier;
-			std::unique_ptr<UrlSchemeAdapter>		schemeAdapter;
 			// Shared per network session; not owned.
 			DownloadHandler*						downloadHandler;
 			std::unique_ptr<FocusAndCursorAdapter>	focusAdapter;
@@ -165,8 +187,16 @@ struct WebKitBridge {
 			// Main-frame navigation about to start (decide-policy,
 			// GLib thread): re-apply the page extension set.
 			std::function<void(const std::string&)>	onNavigationStarting;
+			// Navigation veto (decide-policy, GLib thread): false
+			// drops the navigation before any provisional load; a
+			// vetoed link click is then offered through
+			// onNewWindowRequested instead.
+			std::function<bool(const std::string&)>	onDecideNavigation;
 			// Cursor shape id (B_CURSOR_ID_*) for the current hit target.
 			std::function<void(int32)>				onCursorChanged;
+			// Cursor shape name from the page ("text", "pointer", ...);
+			// WPEPlatform only, the hit-test path covers the FDO build.
+			std::function<void(const std::string&)>	onCursorNameChanged;
 			// Context menu request with hit URIs; runs on the GLib
 			// thread, the receiver posts to its window thread.
 			std::function<void(const std::string& linkUri,
@@ -195,16 +225,38 @@ struct WebKitBridge {
 private:
 			void				_Init(int width, int height,
 								SessionAdapter* session,
-								int autoplayPolicy);
+								int autoplayPolicy,
+								DmabufPresenter* presenter,
+								int profile, const char* initialURL);
 			void				_ConnectSignals();
+	static	WebKitWebView*		_FindRelatedView(SessionAdapter* session,
+									int profile, const char* initialURL);
+			void				_RegisterSite(SessionAdapter* session,
+									int profile, const char* initialURL);
+			void				_UnregisterSite();
+			void				_UpdateSite(const char* uri);
 			void				_UpdateCachedNavState();
+			// GLib thread only: refreshes tlsInfo from the view.
+			void				_UpdateTLSInfo();
 
 			// GLib thread only.
 			void				_ApplyPageExtensions(
 									const std::vector<WebExtensionScript>& scripts,
 									const std::vector<WebExtensionStyle>& styles,
 									const std::vector<WebExtensionFilter>& filters);
-			std::string			_HandleGMCall(const std::string& body);
+			std::string			_HandleGMCall(const std::string& ext,
+									const std::string& body);
+			// Only an installed, enabled GM userscript may use the
+			// bridge; the id comes from the handler the call arrived
+			// on, never from the body: it names the storage
+			// directory.
+			bool				_GMAllowed(const std::string& ext) const;
+			// One GM fetch on its own thread; takes a _GMFetchJob
+			// and answers the reply from the GLib thread.
+	static	void*				_GMFetchThreadEntry(void* data);
+			// GLib thread only: the with-reply handler for one GM
+			// extension, bound to its own script world.
+			void				_EnsureGMHandler(const std::string& ext);
 
 			bool				fValid;
 			// crash and terminated can both fire for one crash: the
@@ -218,6 +270,8 @@ private:
 			bool				fCachedIsLoading;
 			bool				fCachedCanGoBack;
 			bool				fCachedCanGoForward;
+			// TLS state of the current document.
+			BPrivate::WebTLSInfo	tlsInfo;
 
 			// Latest requested size (width << 32 | height) and whether a
 			// GLib task is already queued to apply it.
@@ -230,10 +284,17 @@ private:
 	// Script message handler bindings; the user content manager
 	// keeps the raw pointer, this owns the objects.
 			std::vector<std::unique_ptr<ScriptMessageBinding> >	fScriptBindings;
+	// GM handler bindings, one per userscript id.
+			std::vector<std::unique_ptr<GMMessageBinding> >	fGMMessageBindings;
 
 			// GLib thread only: scripts in the content manager, keyed
 			// by content so a re-add replaces instead of stacking.
 			std::map<std::string, WebKitUserScript*> fUserScripts;
+
+			// GLib thread only: the last LoadHTML page, which a reload
+			// re-loads; WebKit alone would reload the base URL.
+			std::string			fHTML;
+			std::string			fHTMLBase;
 
 			// Extension payloads applied for the current page; the
 			// maps are keyed "ext:<id>" and re-synced per navigation.
@@ -249,6 +310,10 @@ private:
 			std::shared_ptr<std::atomic<bool> >	fAlive;
 			// GM.* storage host; not owned.
 			BWebExtensions*		fGMExtensions;
+			// GM fetches in flight, capped so a page cannot flood
+			// the bridge; started and finished on the GLib thread
+			// only, so no lock.
+			int32_t				fGMFetchCount;
 
 			std::function<bool(const std::string&)>
 									fNotificationPermissionHandler;
@@ -260,10 +325,11 @@ private:
 	static void		_OnNotifyURI(WebKitWebView*, GParamSpec*, gpointer);
 	static gboolean	_OnDecidePolicy(WebKitWebView*, WebKitPolicyDecision*,
 						WebKitPolicyDecisionType, gpointer);
-	static void		_OnResourceLoadFailed(WebKitWebView*, WebKitWebResource*,
-						GError*, gpointer);
-	static void		_OnGMMessage(WebKitUserContentManager*,
-						WebKitScriptMessageReply*, JSCValue*, gpointer);
+	static void		_OnResourceLoadStarted(WebKitWebView*, WebKitWebResource*,
+						WebKitURIRequest*, gpointer);
+	static void		_OnResourceFailed(WebKitWebResource*, GError*, gpointer);
+	static gboolean	_OnGMMessage(WebKitUserContentManager*, JSCValue*,
+						WebKitScriptMessageReply*, gpointer);
 	static gboolean	_OnScriptDialog(WebKitWebView*, WebKitScriptDialog*,
 						gpointer);
 	static gboolean	_OnPermissionRequest(WebKitWebView*,
@@ -272,7 +338,6 @@ private:
 						WebKitHitTestResult*, guint, gpointer);
 	static gboolean	_OnContextMenu(WebKitWebView*, WebKitContextMenu*,
 						WebKitHitTestResult*, gpointer);
-	static gboolean	_OnWebProcessCrashed(WebKitWebView*, gpointer);
 	static void		_OnWebProcessTerminated(WebKitWebView*,
 						WebKitWebProcessTerminationReason, gpointer);
 	static bool		_OnBackendFullscreen(void* data, bool enable);
@@ -284,6 +349,9 @@ private:
 						gpointer);
 	static void		_OnLoadFailed(WebKitWebView*, WebKitLoadEvent,
 						const gchar*, GError*, gpointer);
+	static void		_OnLoadFailedTLSErrors(WebKitWebView*,
+						const gchar*, GTlsCertificate*,
+						GTlsCertificateFlags, gpointer);
 };
 
 

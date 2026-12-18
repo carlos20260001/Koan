@@ -377,6 +377,35 @@ get_subpixel_antialiasing(bool* subpix)
 }
 
 
+status_t
+get_variable_refresh(bool* supported, bool* enabled)
+{
+	BPrivate::AppServerLink link;
+
+	link.StartMessage(AS_GET_VARIABLE_REFRESH);
+	int32 status = B_ERROR;
+	if (link.FlushWithReply(status) != B_OK || status < B_OK)
+		return status;
+	link.Read<bool>(supported);
+	link.Read<bool>(enabled);
+	return B_OK;
+}
+
+
+status_t
+set_variable_refresh(bool enable)
+{
+	BPrivate::AppServerLink link;
+
+	link.StartMessage(AS_SET_VARIABLE_REFRESH);
+	link.Attach<bool>(enable);
+	int32 status = B_ERROR;
+	if (link.FlushWithReply(status) != B_OK)
+		return B_ERROR;
+	return status;
+}
+
+
 void
 set_hinting_mode(uint8 hinting)
 {
@@ -1437,6 +1466,38 @@ set_ui_colors(const BMessage* colors)
 
 	desktop.Attach<color_which>(B_NO_COLOR);
 	desktop.Flush();
+}
+
+
+status_t
+set_cursor_scale(float scale)
+{
+	BPrivate::DesktopLink link;
+	if (link.InitCheck() != B_OK)
+		return link.InitCheck();
+
+	link.StartMessage(AS_SET_CURSOR_SCALE);
+	link.Attach<float>(scale);
+	status_t result = link.Flush();
+	return result;
+}
+
+
+status_t
+get_cursor_scale(float* scale)
+{
+	if (scale == NULL)
+		return B_BAD_VALUE;
+
+	BPrivate::DesktopLink link;
+	if (link.InitCheck() != B_OK)
+		return link.InitCheck();
+
+	link.StartMessage(AS_GET_CURSOR_SCALE);
+	int32 code = B_ERROR;
+	if (link.FlushWithReply(code) != B_OK || code != B_OK)
+		return B_ERROR;
+	return link.Read<float>(scale);
 }
 
 

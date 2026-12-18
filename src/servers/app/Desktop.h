@@ -87,6 +87,19 @@ struct screen_change_snapshot {
 			int32				modeCount;
 			display_mode		modes[kMaxWorkspaces];
 			bool				hasModes[kMaxWorkspaces];
+
+			// Every screen: place, transform and current mode.
+			enum { kMaxScreens = 8 };
+			int32				screenCount;
+			int32				screenIDs[kMaxScreens];
+			float				originX[kMaxScreens];
+			float				originY[kMaxScreens];
+			int32				rotations[kMaxScreens];
+			int32				reflections[kMaxScreens];
+			display_mode		screenModes[kMaxScreens];
+			int32				mainScreen;
+			int32				disabledCount;
+			char				disabled[kMaxScreens][32];
 };
 
 
@@ -165,6 +178,19 @@ public:
 			status_t			SetReflection(int32 id, int32 reflection);
 			int32				Reflection(int32 id) const;
 			status_t			SetTemperature(int32 id, float kelvin);
+
+			// Clients know the main screen as B_MAIN_SCREEN_ID; this
+			// swaps that id with the real one, both ways.
+			enum { kMaxLayoutScreens = 8 };
+			int32				MapScreenID(int32 id) const;
+			void				UpdateInputBounds();
+			status_t			SetMainScreen(int32 id);
+			int32				MainScreen() const
+									{ return fMainScreenID; }
+			status_t			SetScreenLayout(const int32* ids,
+									const BPoint* origins, int32 count);
+			status_t			SetOutputEnabled(const char* name,
+									bool enabled);
 			float				Temperature(int32 id) const;
 
 	// Unconfirmed display change: the deadline lives here so that the
@@ -199,8 +225,8 @@ public:
 									// this function
 
 	// ScreenOwner implementation
-	virtual	void				ScreenRemoved(Screen* screen) {}
-	virtual	void				ScreenAdded(Screen* screen) {}
+	virtual	void				ScreenRemoved(Screen* screen);
+	virtual	void				ScreenAdded(Screen* screen);
 	virtual	void				ScreenChanged(Screen* screen);
 	virtual	bool				ReleaseScreen(Screen* screen) { return false; }
 
@@ -216,6 +242,8 @@ public:
 									{ return fWorkspaces[index]; }
 			status_t			SetWorkspacesLayout(int32 columns, int32 rows);
 			BRect				WorkspaceFrame(int32 index) const;
+			int32				WorkspaceScreens(int32 index, BRect* frames,
+										int32 max) const;
 
 			void				StoreWorkspaceConfiguration(int32 index);
 
@@ -273,6 +301,11 @@ public:
 			void				FontsChanged(Window* window);
 			void				ColorUpdated(Window* window, color_which which,
 									rgb_color color);
+
+			// Re-applies the cursor scale from DesktopSettings.
+			void				RefreshCursors();
+			float				_CursorScale() const;
+			void				_ReinitCursors();
 
 			void				SetWindowLook(Window* window, window_look look);
 			void				SetWindowFeel(Window* window, window_feel feel);
@@ -404,6 +437,14 @@ private:
 			void				_SendFakeMouseMoved(Window* window = NULL);
 
 			Screen*				_DetermineScreenFor(BRect frame);
+			void				_UpdateInputBounds(
+									const BRegion* displays = NULL);
+			::HWInterface*		_InterfaceFor(int32 id) const;
+			void				_MoveDesktopWindows(const BRect& from,
+									const BRect& to);
+			void				_AddOutputSettings(BMessage& settings);
+			void				_StoreScreenLayout();
+			void				_NotifyAllWindows();
 			void				_RebuildClippingForAllWindows(
 									BRegion& stillAvailableOnScreen);
 			void				_TriggerWindowRedrawing(
@@ -428,7 +469,8 @@ private:
 									const DisplayLayout& after);
 			void				_RelayoutWindowsForScreen(Screen* screen,
 									const BRect& oldFrame,
-									const BRect& newFrame);
+									const BRect& newFrame,
+									bool byPlace = false);
 			void				_SetCurrentWorkspaceConfiguration();
 			void				_PublishDeviceScale();
 			bool				_CopyWindowApproximately(Window* window,
@@ -477,6 +519,12 @@ private:
 			int32				fCurrentWorkspace;
 			int32				fPreviousWorkspace;
 			int32				fWindowDrags;
+
+			// The real id of the screen clients know as the main one, and
+			// the one the user chose, which may be unplugged right now.
+			int32				fMainScreenID;
+			int32				fStoredMainScreenID;
+			BObjectList<BString, true>	fDisabledOutputs;
 
 			WindowList			fAllWindows;
 			WindowList			fSubsetWindows;

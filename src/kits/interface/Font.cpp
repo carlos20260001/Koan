@@ -28,6 +28,10 @@
 #include <String.h>
 
 #include <new>
+#include <string>
+#include <algorithm>
+#include <unordered_map>
+#include <vector>
 #include <stdio.h>
 #include <stdlib.h>
 #include <pthread.h>
@@ -1032,6 +1036,50 @@ BFont::StringWidth(const char* string, int32 length) const
 }
 
 
+namespace {
+
+// Widths already measured by the server, keyed by font and string. They only
+// depend on family, style, size and spacing.
+struct StringWidthCache {
+	BLocker lock;
+	std::unordered_map<std::string, float> widths;
+
+	static StringWidthCache& Get()
+	{
+		static StringWidthCache sCache;
+		return sCache;
+	}
+
+	static std::string Key(uint16 family, uint16 style, float size,
+		uint8 spacing, const char* string, int32 length)
+	{
+		std::string key((const char*)&family, sizeof(family));
+		key.append((const char*)&style, sizeof(style));
+		key.append((const char*)&size, sizeof(size));
+		key.append((const char*)&spacing, sizeof(spacing));
+		key.append(string, length);
+		return key;
+	}
+};
+
+// Per-glyph escapements already measured by the server, keyed by font
+// parameters, delta and string.
+struct EscapementCache {
+	BLocker lock;
+	std::unordered_map<std::string, std::vector<float> > entries;
+
+	std::unordered_map<std::string, std::vector<BPoint> > pointEntries;
+
+	static EscapementCache& Get()
+	{
+		static EscapementCache sCache;
+		return sCache;
+	}
+};
+
+}	// namespace
+
+
 void
 BFont::GetStringWidths(const char* stringArray[], const int32 lengthArray[],
 	int32 numStrings, float widthArray[]) const
@@ -1041,25 +1089,53 @@ BFont::GetStringWidths(const char* stringArray[], const int32 lengthArray[],
 		return;
 	}
 
+	StringWidthCache& cache = StringWidthCache::Get();
+	std::vector<std::string> keys(numStrings);
+	std::vector<int32> missing;
+	{
+		BAutolock locker(cache.lock);
+		for (int32 i = 0; i < numStrings; i++) {
+			keys[i] = StringWidthCache::Key(fFamilyID, fStyleID, fSize,
+				fSpacing, stringArray[i], lengthArray[i]);
+			std::unordered_map<std::string, float>::iterator found
+				= cache.widths.find(keys[i]);
+			if (found != cache.widths.end())
+				widthArray[i] = found->second;
+			else
+				missing.push_back(i);
+		}
+	}
+	if (missing.empty())
+		return;
+
 	BPrivate::AppServerLink link;
 	link.StartMessage(AS_GET_STRING_WIDTHS);
 	link.Attach<uint16>(fFamilyID);
 	link.Attach<uint16>(fStyleID);
 	link.Attach<float>(fSize);
 	link.Attach<uint8>(fSpacing);
-	link.Attach<int32>(numStrings);
+	link.Attach<int32>((int32)missing.size());
 
 	// TODO: all strings into a single array???
 	// we do have a maximum message length, and it could be easily touched
 	// here...
-	for (int32 i = 0; i < numStrings; i++)
-		link.AttachString(stringArray[i], lengthArray[i]);
+	for (size_t i = 0; i < missing.size(); i++)
+		link.AttachString(stringArray[missing[i]], lengthArray[missing[i]]);
 
 	status_t status;
 	if (link.FlushWithReply(status) != B_OK || status != B_OK)
 		return;
 
-	link.Read(widthArray, sizeof(float) * numStrings);
+	std::vector<float> measured(missing.size());
+	link.Read(&measured[0], sizeof(float) * missing.size());
+
+	BAutolock locker(cache.lock);
+	if (cache.widths.size() > 2048)
+		cache.widths.clear();
+	for (size_t i = 0; i < missing.size(); i++) {
+		widthArray[missing[i]] = measured[i];
+		cache.widths[keys[missing[i]]] = measured[i];
+	}
 }
 
 
@@ -1078,6 +1154,33 @@ BFont::GetEscapements(const char charArray[], int32 numChars,
 	if (charArray == NULL || numChars < 1 || escapementArray == NULL)
 		return;
 
+	uint32 bytesInBuffer = UTF8CountBytes(charArray, numChars);
+	float nonspace = delta ? delta->nonspace : 0.0f;
+	float space = delta ? delta->space : 0.0f;
+
+	std::string key((const char*)&fFamilyID, sizeof(fFamilyID));
+	key.append((const char*)&fStyleID, sizeof(fStyleID));
+	key.append((const char*)&fSize, sizeof(fSize));
+	key.append((const char*)&fSpacing, sizeof(fSpacing));
+	key.append((const char*)&fRotation, sizeof(fRotation));
+	key.append((const char*)&fFlags, sizeof(fFlags));
+	key.append((const char*)&nonspace, sizeof(nonspace));
+	key.append((const char*)&space, sizeof(space));
+	key.append((const char*)&numChars, sizeof(numChars));
+	key.append(charArray, bytesInBuffer);
+
+	EscapementCache& cache = EscapementCache::Get();
+	{
+		BAutolock locker(cache.lock);
+		std::unordered_map<std::string, std::vector<float> >::iterator found
+			= cache.entries.find(key);
+		if (found != cache.entries.end()) {
+			memcpy(escapementArray, &found->second[0],
+				numChars * sizeof(float));
+			return;
+		}
+	}
+
 	BPrivate::AppServerLink link;
 	link.StartMessage(AS_GET_ESCAPEMENTS_AS_FLOATS);
 	link.Attach<uint16>(fFamilyID);
@@ -1087,12 +1190,11 @@ BFont::GetEscapements(const char charArray[], int32 numChars,
 	link.Attach<float>(fRotation);
 	link.Attach<uint32>(fFlags);
 
-	link.Attach<float>(delta ? delta->nonspace : 0.0f);
-	link.Attach<float>(delta ? delta->space : 0.0f);
+	link.Attach<float>(nonspace);
+	link.Attach<float>(space);
 	link.Attach<int32>(numChars);
 
 	// TODO: Should we not worry about the port capacity here?!?
-	uint32 bytesInBuffer = UTF8CountBytes(charArray, numChars);
 	link.Attach<int32>(bytesInBuffer);
 	link.Attach(charArray, bytesInBuffer);
 
@@ -1100,7 +1202,13 @@ BFont::GetEscapements(const char charArray[], int32 numChars,
 	if (link.FlushWithReply(code) != B_OK || code != B_OK)
 		return;
 
-	link.Read(escapementArray, numChars * sizeof(float));
+	if (link.Read(escapementArray, numChars * sizeof(float)) != B_OK)
+		return;
+
+	BAutolock locker(cache.lock);
+	if (cache.entries.size() > 2048)
+		cache.entries.clear();
+	cache.entries[key].assign(escapementArray, escapementArray + numChars);
 }
 
 
@@ -1120,6 +1228,39 @@ BFont::GetEscapements(const char charArray[], int32 numChars,
 	if (charArray == NULL || numChars < 1 || escapementArray == NULL)
 		return;
 
+	uint32 bytesInBuffer = UTF8CountBytes(charArray, numChars);
+	float nonspace = delta ? delta->nonspace : 0.0f;
+	float space = delta ? delta->space : 0.0f;
+	bool wantOffsets = offsetArray != NULL;
+
+	std::string key((const char*)&fFamilyID, sizeof(fFamilyID));
+	key.append((const char*)&fStyleID, sizeof(fStyleID));
+	key.append((const char*)&fSize, sizeof(fSize));
+	key.append((const char*)&fSpacing, sizeof(fSpacing));
+	key.append((const char*)&fRotation, sizeof(fRotation));
+	key.append((const char*)&fFlags, sizeof(fFlags));
+	key.append((const char*)&nonspace, sizeof(nonspace));
+	key.append((const char*)&space, sizeof(space));
+	key.append((const char*)&wantOffsets, sizeof(wantOffsets));
+	key.append((const char*)&numChars, sizeof(numChars));
+	key.append(charArray, bytesInBuffer);
+
+	EscapementCache& cache = EscapementCache::Get();
+	{
+		BAutolock locker(cache.lock);
+		std::unordered_map<std::string, std::vector<BPoint> >::iterator found
+			= cache.pointEntries.find(key);
+		if (found != cache.pointEntries.end()) {
+			std::copy(found->second.begin(), found->second.begin() + numChars,
+				escapementArray);
+			if (wantOffsets) {
+				std::copy(found->second.begin() + numChars,
+					found->second.end(), offsetArray);
+			}
+			return;
+		}
+	}
+
 	BPrivate::AppServerLink link;
 	link.StartMessage(AS_GET_ESCAPEMENTS);
 	link.Attach<uint16>(fFamilyID);
@@ -1129,13 +1270,12 @@ BFont::GetEscapements(const char charArray[], int32 numChars,
 	link.Attach<float>(fRotation);
 	link.Attach<uint32>(fFlags);
 
-	link.Attach<float>(delta ? delta->nonspace : 0.0);
-	link.Attach<float>(delta ? delta->space : 0.0);
-	link.Attach<bool>(offsetArray != NULL);
+	link.Attach<float>(nonspace);
+	link.Attach<float>(space);
+	link.Attach<bool>(wantOffsets);
 	link.Attach<int32>(numChars);
 
 	// TODO: Should we not worry about the port capacity here?!?
-	uint32 bytesInBuffer = UTF8CountBytes(charArray, numChars);
 	link.Attach<int32>(bytesInBuffer);
 	link.Attach(charArray, bytesInBuffer);
 
@@ -1143,9 +1283,20 @@ BFont::GetEscapements(const char charArray[], int32 numChars,
 	if (link.FlushWithReply(code) != B_OK || code != B_OK)
 		return;
 
-	link.Read(escapementArray, sizeof(BPoint) * numChars);
-	if (offsetArray)
-		link.Read(offsetArray, sizeof(BPoint) * numChars);
+	if (link.Read(escapementArray, sizeof(BPoint) * numChars) != B_OK)
+		return;
+	if (wantOffsets
+		&& link.Read(offsetArray, sizeof(BPoint) * numChars) != B_OK) {
+		return;
+	}
+
+	BAutolock locker(cache.lock);
+	if (cache.pointEntries.size() > 2048)
+		cache.pointEntries.clear();
+	std::vector<BPoint>& entry = cache.pointEntries[key];
+	entry.assign(escapementArray, escapementArray + numChars);
+	if (wantOffsets)
+		entry.insert(entry.end(), offsetArray, offsetArray + numChars);
 }
 
 

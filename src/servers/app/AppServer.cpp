@@ -26,6 +26,7 @@
 
 #include "BitmapManager.h"
 #include "Desktop.h"
+#include "DisplayProfile.h"
 #include "GlobalFontManager.h"
 #include "HWInterface.h"
 #include "InputManager.h"
@@ -55,6 +56,10 @@ extern "C" {
 
 // Globals
 port_id gAppServerPort = -1;
+
+// Posted by the SIGUSR1 handler: print the display profile.
+static const int32 kMsgDumpDisplayProfile = 'dDsp';
+
 BTokenSpace gTokenSpace;
 uint32 gAppServerSIMDFlags = 0;
 
@@ -338,6 +343,16 @@ AppServer::MessageReceived(BMessage* message)
 				gWaylandWindowBridge->TestFenceReached(message);
 			break;
 #endif
+		case kMsgDumpDisplayProfile:
+		{
+			BAutolock locker(fDesktopLock);
+			for (int32 i = 0; i < fDesktops.CountItems(); i++) {
+				::HWInterface* hw = fDesktops.ItemAt(i)->HWInterface();
+				if (hw != NULL)
+					DumpDisplayProfile(hw, "SIGUSR1");
+			}
+			break;
+		}
 
 		default:
 			// We don't allow application scripting
@@ -368,6 +383,17 @@ AppServer::QuitRequested()
 
 		thread_id thread = desktop->Thread();
 		desktop->PostMessage(B_QUIT_REQUESTED);
+
+		// The desktop waits for its apps to quit; one that does not would
+		// hold us forever. Exiting closes the DRM fd, which drops master.
+		thread_info info;
+		for (int i = 0; i < 30
+				&& get_thread_info(thread, &info) == B_OK; i++)
+			snooze(100000);
+		if (get_thread_info(thread, &info) == B_OK) {
+			syslog(LOG_WARNING, "desktop did not quit, exiting\n");
+			_exit(EXIT_SUCCESS);
+		}
 
 		status_t status;
 		wait_for_thread(thread, &status);
@@ -445,42 +471,37 @@ AppServer::_FindDesktop(uid_t userID, const char* targetScreen)
 //	#pragma mark -
 
 
-// Self-pipe for SIGTERM/SIGINT. The handler only does an async-signal-safe
-// write(); a watcher thread turns it into a real B_QUIT_REQUESTED BMessage
-// so the looper unwinds the C++ teardown (Desktop -> HWInterface dtor ->
-// drmDropMaster). A raw write_port() without a flattened BMessage is
-// discarded by BLooper, which left the DRM master held after a SIGTERM.
-static int sQuitPipe[2] = { -1, -1 };
+// The handler only writes the signal number to a pipe; a thread posts
+// the BMessage. The quit unwinds Desktop -> HWInterface -> drmDropMaster.
+static int sSignalPipe[2] = { -1, -1 };
 
 
 static void
-signal_quit(int /*signo*/)
+signal_handler(int signo)
 {
-	int savedErrno = errno;
-	if (sQuitPipe[1] >= 0) {
-		char byte = 1;
-		ssize_t written = write(sQuitPipe[1], &byte, 1);
-		(void)written;
-	}
-	errno = savedErrno;
+	unsigned char byte = signo;
+	int saved = errno;
+	write(sSignalPipe[1], &byte, 1);
+	errno = saved;
 }
 
 
-static int32
-quit_watcher(void* data)
+static status_t
+signal_thread(void*)
 {
-	AppServer* server = (AppServer*)data;
-	char byte;
 	for (;;) {
-		ssize_t bytesRead = read(sQuitPipe[0], &byte, 1);
-		if (bytesRead == 1)
-			break;
-		if (bytesRead < 0 && errno == EINTR)
+		unsigned char signo;
+		ssize_t n = read(sSignalPipe[0], &signo, 1);
+		if (n < 0 && errno == EINTR)
 			continue;
-		return 0;
+		if (n != 1)
+			break;
+		if (signo == SIGUSR1)
+			be_app_messenger.SendMessage(kMsgDumpDisplayProfile);
+		else
+			be_app_messenger.SendMessage(B_QUIT_REQUESTED);
 	}
-	server->PostMessage(B_QUIT_REQUESTED);
-	return 0;
+	return B_OK;
 }
 
 
@@ -489,27 +510,21 @@ main(int argc, char** argv)
 {
 	srand(real_time_clock_usecs());
 
-	if (pipe2(sQuitPipe, O_CLOEXEC) != 0) {
-		sQuitPipe[0] = -1;
-		sQuitPipe[1] = -1;
-	}
-
-	struct sigaction sa;
-	memset(&sa, 0, sizeof(sa));
-	sa.sa_handler = signal_quit;
-	sigemptyset(&sa.sa_mask);
-	sa.sa_flags = SA_RESTART;
-	sigaction(SIGTERM, &sa, NULL);
-	sigaction(SIGINT,  &sa, NULL);
-
 	status_t status;
 	AppServer* server = new AppServer(&status);
 	if (status == B_OK) {
-		if (sQuitPipe[0] >= 0) {
-			thread_id watcher = spawn_thread(quit_watcher,
-				"app_server quit watcher", B_NORMAL_PRIORITY, server);
-			if (watcher >= B_OK)
-				resume_thread(watcher);
+		if (pipe2(sSignalPipe, O_CLOEXEC) == 0) {
+			resume_thread(spawn_thread(signal_thread, "signals",
+				B_LOW_PRIORITY, NULL));
+
+			struct sigaction sa;
+			memset(&sa, 0, sizeof(sa));
+			sa.sa_handler = signal_handler;
+			sigemptyset(&sa.sa_mask);
+			sa.sa_flags = SA_RESTART;
+			sigaction(SIGTERM, &sa, NULL);
+			sigaction(SIGINT, &sa, NULL);
+			sigaction(SIGUSR1, &sa, NULL);
 		}
 
 #ifdef VOS_WITH_WLROOTS
@@ -521,6 +536,7 @@ main(int argc, char** argv)
 			}
 		}
 #endif
+
 		server->Run();
 	}
 

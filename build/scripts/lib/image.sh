@@ -1,5 +1,19 @@
 #!/bin/sh
 
+# Chroot script for the opt-in NVIDIA lane: $1 is its package list (empty
+# prints nothing), $2 the kernel version, literal or a chroot variable.
+# Debian's dkms.conf refuses PREEMPT_RT and --force does not bypass it.
+nvidia_dkms_stage() {
+    [ -n "$1" ] || return 0
+    cat <<EOF
+for _conf in /usr/src/nvidia-current-*/dkms.conf; do
+    if [ -f "\$_conf" ]; then sed -i 's|^BUILD_EXCLUSIVE_CONFIG=|#&|' "\$_conf"; fi
+done
+IGNORE_PREEMPT_RT_PRESENCE=1 dkms autoinstall -k "$2" || { dkms status; exit 1; }
+dkms status | grep -i nvidia || exit 1
+EOF
+}
+
 # Cleanup for the loop-device image builders. Reads _mnt, _loop, _raw; idempotent (success path + trap).
 _loop_image_cleanup() {
     if [ "$VOS_ROOTLESS" -eq 1 ]; then
@@ -55,7 +69,7 @@ _gpt_set_type_guid() {
     _gpt_num="$2"
     _gpt_guid="$3"
     require_cmd python3 "python3"
-    python3 - "$_gpt_disk" "$_gpt_num" "$_gpt_guid" <<'PYEOF'
+    vrun python3 - "$_gpt_disk" "$_gpt_num" "$_gpt_guid" <<'PYEOF'
 import struct, sys, uuid, zlib
 disk, num, guid = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 SECTOR = 512
@@ -128,10 +142,16 @@ create_raw() {
     _ovmf_vars="$_basedir/OVMF_VARS.fd"
     _host_shared="$_basedir/shared"
     _guest_mnt="/mnt/host_shared"
+    # The 9p share only exists under bake's QEMU; opt-in so other boots
+    # don't try to mount it.
+    _shared_fstab=""
+    if [ "${VOS_HOST_SHARED:-0}" = 1 ]; then
+        _shared_fstab="host_shared      $_guest_mnt  9p     trans=virtio,version=9p2000.L,rw,nofail 0 0"
+    fi
 
-    # 4 GiB disk unless --size, nothing grows it on boot: 128 MiB ESP
+    # 4.5 GiB disk unless --size, nothing grows it on boot: 128 MiB ESP
     # (GRUB loaders), the rest root.
-    _disk_mib="${VOS_RAW_DISK_MIB:-4096}"
+    _disk_mib="${VOS_RAW_DISK_MIB:-4608}"
     [ "$_disk_mib" -ge 1024 ] || die "raw disk must be at least 1G"
     _esp_start_mib=1
     _esp_size_mib=128
@@ -184,6 +204,7 @@ create_raw() {
 
     vrun mkdir -p "$_root_dir/localdeb"
     vrun cp "$_basedir"/*.deb "$_root_dir/localdeb/"
+    vos_localdeb_source "$_root_dir" /localdeb
 
     log_step "Configuring system, installing Vitruvian, and setting up bootloader..."
 
@@ -194,6 +215,8 @@ create_raw() {
     fi
     _raw_pkgs="$(get_raw_image_packages "$_arch")"
     [ "$_sshdebug" = 1 ] && _raw_pkgs="$_raw_pkgs python3 iproute2"
+    _nvidia_pkgs="$(get_nvidia_image_packages "$_arch")"
+    [ -z "$_nvidia_pkgs" ] || _raw_pkgs="$_raw_pkgs $_nvidia_pkgs"
     _raw_dev_pkgs="$(get_dev_packages "$_arch")"
     _raw_kver="$(ls -1 "$_root_dir/lib/modules" | sort -V | tail -1)"
     if [ "$VOS_ROOTLESS" -eq 1 ] && ! command -v proot >/dev/null 2>&1; then
@@ -209,7 +232,8 @@ apt-get install -y --download-only --no-install-recommends $_raw_pkgs \
 
 umount /sys/firmware/efi/efivars 2>/dev/null || true
 
-apt-get remove -y vos nexus-dkms 2>/dev/null || true
+# Not vos: libxcb1 depends on it, removing it cascades through X, GL and PipeWire.
+apt-get remove -y nexus-dkms 2>/dev/null || true
 
 # Before anything builds an initramfs: /proc/swaps would hand it the build host's swap.
 mkdir -p /etc/initramfs-tools/conf.d
@@ -227,7 +251,10 @@ apt-get install -y --no-install-recommends $_raw_pkgs
 _kver=\$(ls -1 /lib/modules | sort -V | tail -1)
 apt-get install -y --no-install-recommends dkms build-essential \"linux-headers-\$_kver\"
 
-apt-get install -y --no-install-recommends --reinstall /localdeb/*.deb
+apt-get install -y --no-install-recommends --reinstall --allow-downgrades /localdeb/*.deb
+for _d in /localdeb/*.deb; do _n=\$(dpkg-deb -f \$_d Package); [ \"\$(dpkg-query -W -f='\${Version}' \$_n 2>/dev/null)\" = \"\$(dpkg-deb -f \$_d Version)\" ] || { echo \"local deb \$_n is not installed at its own version\" >&2; exit 1; }; done
+
+$(nvidia_dkms_stage "$_nvidia_pkgs" '$_kver')
 
 # The root is a copy of the build chroot; drop its -dev packages, autoremove keeps what dkms needs.
 for _p in $_raw_dev_pkgs libpwquality-dev; do apt-mark auto \"\$_p\" >/dev/null 2>&1 || true; done
@@ -249,21 +276,24 @@ cp /usr/share/vos/grub/grub /etc/default/grub
 
 mkdir -p /boot/grub
 update-grub
+# Probed from the build host's root; unused at boot.
+rm -f /boot/grub/grub.cfg
 
 cat > /etc/fstab <<FSTABEOF
 UUID=$_root_uuid /            ext4   defaults,relatime,errors=remount-ro  0 1
 UUID=$_esp_uuid  /boot/efi    vfat   umask=0077,shortname=mixed  0 2
-host_shared      $_guest_mnt  9p     trans=virtio,version=9p2000.L,rw,nofail,x-systemd.device-timeout=1s 0 0
+$_shared_fstab
 FSTABEOF
 
-mkdir -p $_guest_mnt
+[ -z \"$_shared_fstab\" ] || mkdir -p $_guest_mnt
 rm -rf /localdeb" || die "raw chroot bash-c failed"
 
-    # 9p over virtio has no suspend support: its queues die after S3 and the share hangs.
-    # Unmount before sleep, rebind the device for fresh queues and remount after.
-    vrun mkdir -p "$_root_dir/usr/lib/systemd/system-sleep"
-    vrun tee "$_root_dir/usr/lib/systemd/system-sleep/vos-host-shared" \
-        >/dev/null <<SLEEPEOF
+    if [ "${VOS_HOST_SHARED:-0}" = 1 ]; then
+        # 9p over virtio has no suspend support: its queues die after S3 and the share hangs.
+        # Unmount before sleep, rebind the device for fresh queues and remount after.
+        vrun mkdir -p "$_root_dir/usr/lib/systemd/system-sleep"
+        vrun tee "$_root_dir/usr/lib/systemd/system-sleep/vos-host-shared" \
+            >/dev/null <<SLEEPEOF
 #!/bin/sh
 D=/sys/bus/virtio/drivers/9pnet_virtio
 case "\$1" in
@@ -281,7 +311,8 @@ post)
 esac
 exit 0
 SLEEPEOF
-    vrun chmod 0755 "$_root_dir/usr/lib/systemd/system-sleep/vos-host-shared"
+        vrun chmod 0755 "$_root_dir/usr/lib/systemd/system-sleep/vos-host-shared"
+    fi
 
     _common_chroot_setup "$_root_dir" "$_hostname" "$_user" "$_pass" 0 \
         || die "_common_chroot_setup failed"
@@ -413,6 +444,7 @@ EOF
     { printf '# GRUB Environment Block\n'; head -c 999 /dev/zero | tr '\0' '#'; } \
         | vrun tee "$_esp_dir/boot/grub/grubenv" >/dev/null
 
+    _seal_machine_identity "$_root_dir"
     qemu_eject "$_root_dir" "$_arch"
 
     _assembly_cleanup
@@ -512,7 +544,10 @@ create_iso() {
 
     _iso_pkgs="$(get_iso_image_packages "$_arch")"
     [ "$_sshdebug" = 1 ] && _iso_pkgs="$_iso_pkgs python3 iproute2"
+    _nvidia_pkgs="$(get_nvidia_image_packages "$_arch")"
+    [ -z "$_nvidia_pkgs" ] || _iso_pkgs="$_iso_pkgs $_nvidia_pkgs"
     _iso_debs="$(cd "$_basedir" && ls *.deb | sed 's|^|/tmp/|' | tr '\n' ' ')"
+    vos_localdeb_source "$_chroot_dir" /tmp
     _iso_dev_pkgs="$(get_dev_packages "$_arch")"
     log_step "Installing debs into chroot..."
     if [ "$VOS_ROOTLESS" -eq 1 ] && ! command -v proot >/dev/null 2>&1; then
@@ -521,20 +556,24 @@ create_iso() {
         log_info "Rootless without proot: skipping apt-get inside chroot"
     else
         vchroot "$_chroot_dir" /usr/bin/env $CHROOT_PROXY DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 /bin/bash -c "set -e
-apt-get install -y --download-only --no-install-recommends dkms build-essential linux-headers-$_imagekernelversion $_iso_pkgs $_iso_debs" \
+apt-get install -y --download-only --no-install-recommends --allow-downgrades dkms build-essential linux-headers-$_imagekernelversion $_iso_pkgs $_iso_debs" \
             || die "iso package download failed"
         chroot_isolated "$_chroot_dir" /usr/bin/env $CHROOT_PROXY DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 /bin/bash -c "set -e
-apt-get remove -y vos nexus-dkms || true
+# Not vos: libxcb1 depends on it, removing it cascades through X, GL and PipeWire.
+apt-get remove -y nexus-dkms || true
 # Before anything builds an initramfs: /proc/swaps would hand it the build host's swap.
 mkdir -p /etc/initramfs-tools/conf.d
 echo RESUME=none > /etc/initramfs-tools/conf.d/resume
 apt-get install -y --no-install-recommends dkms build-essential linux-headers-$_imagekernelversion $_iso_pkgs
-apt-get install -y --no-install-recommends --reinstall $_iso_debs
+apt-get install -y --no-install-recommends --reinstall --allow-downgrades $_iso_debs
+$(nvidia_dkms_stage "$_nvidia_pkgs" "$_imagekernelversion")
 # Purge the build-only -dev packages, and what earlier vos versions pulled in
 # (e.g. fonts-noto-extra); dkms keeps what it needs. bake build reinstalls them.
 for _p in $_iso_dev_pkgs libpwquality-dev; do apt-mark auto \"\$_p\" >/dev/null 2>&1 || true; done
 apt-get autoremove -y --purge
 depmod -v $_imagekernelversion" || die "iso chroot bash-c failed (dpkg/kernel stage)"
+    # /tmp is the bind-mounted build dir: keep the index out of it.
+    rm -f "$_basedir/Packages" "$_basedir/Release"
 
         _common_chroot_setup "$_chroot_dir" "vitruvian" "" "" 1 \
             || die "_common_chroot_setup failed"
@@ -544,6 +583,7 @@ depmod -v $_imagekernelversion" || die "iso chroot bash-c failed (dpkg/kernel st
         fi
     fi
 
+    _seal_machine_identity "$_chroot_dir"
     qemu_eject "$_chroot_dir" "$_arch"
 
     _iso_cleanup
@@ -597,17 +637,17 @@ set default="0"
 set timeout=3
 set hidden_timeout=0
 menuentry "Vitruvian Live" {
-    linux /vmlinuz boot=live noeject quiet splash loglevel=3 systemd.show_status=false rd.udev.log_priority=3 console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200 oops=panic panic_on_warn=1 panic=0
+    linux /vmlinuz boot=live overlay.xino_auto=Y noeject quiet splash loglevel=3 systemd.show_status=false rd.udev.log_priority=3 console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200 oops=panic panic_on_warn=1 panic=0
     initrd /initrd
 }
 menuentry "Vitruvian Live (Safe Mode)" {
     insmod all_video
     set gfxpayload=1024x768x32,1024x768,800x600,auto
-    linux /vmlinuz boot=live noeject nomodeset acpi=off noapic nosmp console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200 ignore_loglevel systemd.show_status=true vitruvian.safemode vitruvian.disable_user_addons
+    linux /vmlinuz boot=live overlay.xino_auto=Y noeject nomodeset acpi=off noapic nosmp console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200 ignore_loglevel systemd.show_status=true vitruvian.safemode vitruvian.disable_user_addons
     initrd /initrd
 }
 menuentry "Vitruvian Live (Recovery)" {
-    linux /vmlinuz boot=live noeject console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200 ignore_loglevel vitruvian.recovery systemd.unit=rescue.target
+    linux /vmlinuz boot=live overlay.xino_auto=Y noeject console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200 ignore_loglevel vitruvian.recovery systemd.unit=rescue.target
     initrd /initrd
 }
 EOF
@@ -615,7 +655,7 @@ EOF
     if [ "$_sshdebug" = 1 ]; then
         cat <<'EOF' >>"$_basedir/image_tree/scratch/grub.cfg"
 menuentry "Vitruvian Live (SSH Debug)" {
-    linux /vmlinuz boot=live noeject console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200 ignore_loglevel systemd.show_status=true vitruvian.sshdebug
+    linux /vmlinuz boot=live overlay.xino_auto=Y noeject console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200 ignore_loglevel systemd.show_status=true vitruvian.sshdebug
     initrd /initrd
 }
 EOF
@@ -795,6 +835,21 @@ passwd -l root 2>/dev/null || true
 systemctl disable ssh.service 2>/dev/null || true
 systemctl disable ssh.socket 2>/dev/null || true
 
+# Debian presets enable these on install. xfsprogs is there for mkfs/repair,
+# not for a healer and weekly scrub on an ext4 root; nm-l2tp starts its own
+# IPsec per connection; ModemManager is D-Bus activated when asked for,
+# through the alias a plain disable would remove.
+systemctl disable xfs_healer_start.service xfs_scrub_all.timer \
+    strongswan-starter.service 2>/dev/null || true
+rm -f /etc/systemd/system/multi-user.target.wants/ModemManager.service
+# Started on demand: cups by its socket (and printer.target on hotplug),
+# wpa_supplicant by NetworkManager, accounts-daemon over D-Bus. cups.path
+# would start cupsd at every boot once its state file exists.
+rm -f /etc/systemd/system/multi-user.target.wants/cups.service \
+    /etc/systemd/system/multi-user.target.wants/cups.path \
+    /etc/systemd/system/multi-user.target.wants/wpa_supplicant.service \
+    /etc/systemd/system/graphical.target.wants/accounts-daemon.service
+
 # Live/raw marker — Installer strips this on --commit-setup.
 mkdir -p /etc/vos
 : > /etc/vos/live
@@ -809,11 +864,6 @@ if ! getent passwd vos-live >/dev/null; then
     # useradd does not preserve user.* xattrs (BEOS:TYPE); re-sync skel with cp to keep Tracker's New menu.
     cp -a --preserve=all /etc/skel/. /home/vos-live/
     chown -R vos-live:vos-live /home/vos-live/
-fi
-# Live ISO only: postinst cannot see /etc/vos/live (it runs before this
-# function creates the marker), so enable the live persona's boot script here.
-if [ \"$_live\" = 1 ]; then
-    systemctl enable userbootscript@vos-live.service 2>/dev/null || true
 fi
 # vos_login needs /dev/nexus for the pre-auth chain.
 getent group nexus >/dev/null && \\
@@ -856,7 +906,51 @@ mkdir -p /etc/systemd/system-generators
 ln -sf /dev/null /etc/systemd/system-generators/systemd-ssh-generator" || die "_common_chroot_setup chroot bash-c failed"
 
     # Build-time trade; every image path passes here so it never ships.
-    vrun rm -f "$_mnt/etc/dpkg/dpkg.cfg.d/vos-build-unsafe-io"
+    vrun rm -f "$_mnt/etc/dpkg/dpkg.cfg.d/vos-build-unsafe-io" \
+        "$_mnt/etc/apt/preferences.d/vos-own-build" \
+        "$_mnt/etc/apt/preferences.d/vos-local" \
+        "$_mnt/etc/apt/sources.list.d/vos-local.list"
+    vrun sh -c 'rm -f "$1"/var/lib/apt/lists/_localdeb_* "$1"/var/lib/apt/lists/_tmp_*' _ "$_mnt"
+}
+
+# Last step before sealing: strip per-machine identity so no two installs share it,
+# and stage the unit that regenerates host keys before sshd on every boot path.
+_seal_machine_identity() {
+    _sr="$1"
+    vrun tee "$_sr/etc/systemd/system/vos-ssh-hostkeys.service" >/dev/null <<'KEYEOF'
+[Unit]
+Description=Generate missing SSH host keys
+DefaultDependencies=no
+After=local-fs.target
+Before=ssh.service ssh.socket sshd.service vos-sshdebug.service
+ConditionFileIsExecutable=/usr/bin/ssh-keygen
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/ssh-keygen -A
+
+[Install]
+WantedBy=ssh.service ssh.socket
+KEYEOF
+    vrun chmod 0644 "$_sr/etc/systemd/system/vos-ssh-hostkeys.service"
+    for _t in ssh.service ssh.socket; do
+        vrun mkdir -p "$_sr/etc/systemd/system/$_t.wants"
+        vrun ln -sf /etc/systemd/system/vos-ssh-hostkeys.service \
+            "$_sr/etc/systemd/system/$_t.wants/vos-ssh-hostkeys.service"
+    done
+    vrun mkdir -p "$_sr/etc/systemd/system/vos-sshdebug.service.wants"
+    vrun ln -sf /etc/systemd/system/vos-ssh-hostkeys.service \
+        "$_sr/etc/systemd/system/vos-sshdebug.service.wants/vos-ssh-hostkeys.service"
+
+    vrun rm -f "$_sr"/etc/ssh/ssh_host_*
+    vrun rm -f "$_sr/etc/machine-id" "$_sr/var/lib/dbus/machine-id" \
+        "$_sr/var/lib/systemd/random-seed"
+    vrun touch "$_sr/etc/machine-id"
+    vrun chmod 0444 "$_sr/etc/machine-id"
+    if [ -d "$_sr/var/lib/dbus" ]; then
+        vrun ln -s /etc/machine-id "$_sr/var/lib/dbus/machine-id"
+    fi
 }
 
 _debug_ssh_setup() {
@@ -906,15 +1000,21 @@ chown root:root /etc/systemd/system/vos-sshdebug.service
 # No "|| true": if the unit cannot be enabled the image must not build.
 systemctl enable vos-sshdebug.service
 # Config drift must fail the build, not the debug boot.
-# sshd -t needs its privilege separation dir, which only exists at runtime.
+# sshd -t needs its privilege separation dir (runtime only) and a host key;
+# the image ships no host keys, so generate throwaway ones and remove them.
 if [ -x /usr/sbin/sshd ]; then
-    if [ -d /run/sshd ]; then
-        /usr/sbin/sshd -t
-    else
-        mkdir -p /run/sshd
-        /usr/sbin/sshd -t
-        rmdir /run/sshd
+    _mkrun=0
+    [ -d /run/sshd ] || { mkdir -p /run/sshd; _mkrun=1; }
+    _mkkeys=0
+    if ! ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1; then
+        ssh-keygen -A
+        _mkkeys=1
     fi
+    _rc=0
+    /usr/sbin/sshd -t || _rc=$?
+    [ "$_mkkeys" = 1 ] && rm -f /etc/ssh/ssh_host_*
+    [ "$_mkrun" = 1 ] && rmdir /run/sshd
+    [ "$_rc" = 0 ] || exit "$_rc"
 fi
 SSHEOF
 
@@ -999,7 +1099,7 @@ create_raspberry() {
     vrun mkdir -p "$_mnt/boot/firmware"
     vrun mount "$_boot_part" "$_mnt/boot/firmware"
 
-    : "${VOS_BASE_SUITE:=trixie}"
+    : "${VOS_BASE_SUITE:=testing}"
     log_step "Bootstrapping Debian $VOS_BASE_SUITE ($_deb_arch) for $(board_config "$_board" label)..."
     # Same debootstrap cache the base chroot uses.
     _dbcache="$_basedir/deb/archives"
@@ -1042,6 +1142,7 @@ deb http://security.debian.org/debian-security $VOS_BASE_SUITE-security main con
 APTSRC
 
     vos_repo_source "$_mnt"
+    vos_localdeb_source "$_mnt" /localdeb
 
     # Opt-in unsafe I/O for the disposable rootfs; removed again by
     # _common_chroot_setup so it never ships.
@@ -1055,10 +1156,18 @@ APTSRC
     # one-line form returned the trailing if-block and hid apt failures.
     vchroot "$_mnt" /usr/bin/env $CHROOT_PROXY DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 /bin/bash -c "set -e
 apt update
+# apt downgrades an unreachable source to a warning: retry a transient miss.
+if [ -f /etc/apt/sources.list.d/vitruvian.sources ]; then
+    for _ in 1 2 3; do
+        apt-cache policy | grep -q $VOS_REPO_HOST && break
+        sleep 30
+        apt update || true
+    done
+fi
 # apt downgrades an unreachable source to a warning, so prove the repo
 # resolved a candidate instead of shipping without VitruvianOS.
 if [ -f /etc/apt/sources.list.d/vitruvian.sources ]; then
-    apt-cache policy vos | grep Candidate | grep -qv none || {
+    apt-cache policy | grep -q $VOS_REPO_HOST || {
         echo refusing-empty-vos-repo >&2
         echo VitruvianOS repo is configured but unusable: refusing to build a board image with no VitruvianOS packages in it. >&2
         exit 1
@@ -1098,6 +1207,7 @@ apt-get install -y --no-install-recommends $_kern_pkgs
 apt-get install -y --no-install-recommends $_board_pkgs
 if ls /localdeb/*.deb >/dev/null 2>&1; then
     apt-get install -y --no-install-recommends --reinstall /localdeb/*.deb
+    for _d in /localdeb/*.deb; do _n=\$(dpkg-deb -f \$_d Package); [ \"\$(dpkg-query -W -f='\${Version}' \$_n 2>/dev/null)\" = \"\$(dpkg-deb -f \$_d Version)\" ] || { echo \"local deb \$_n is not installed at its own version\" >&2; exit 1; }; done
 fi
 rm -rf /localdeb
 # apt's package caches would otherwise ship in the image.
@@ -1198,6 +1308,7 @@ UUID=$_root_fsuuid  /               ext4  defaults,noatime  0 1
 UUID=$_boot_fsuuid  /boot/firmware  vfat  defaults          0 2
 FSTAB
 
+    _seal_machine_identity "$_mnt"
     qemu_eject "$_mnt" "$_board_arch"
 
     _loop_image_cleanup
@@ -1321,7 +1432,7 @@ create_uboot_board() {
     vrun mkdir -p "$_mnt/boot"
     vrun mount "$_boot_part" "$_mnt/boot"
 
-    : "${VOS_BASE_SUITE:=trixie}"
+    : "${VOS_BASE_SUITE:=testing}"
     log_step "Bootstrapping Debian $VOS_BASE_SUITE ($_deb_arch) for $_label..."
     # Reuse the tree's debootstrap cache; see create_raspberry for why.
     _dbcache="$_basedir/deb/archives"
@@ -1363,6 +1474,7 @@ deb http://security.debian.org/debian-security $VOS_BASE_SUITE-security main con
 APTSRC
 
     vos_repo_source "$_mnt"
+    vos_localdeb_source "$_mnt" /localdeb
 
     # Opt-in unsafe I/O for the build only; see create_raspberry for why.
     if [ "${VOS_UNSAFE_IO:-0}" = 1 ]; then
@@ -1373,9 +1485,17 @@ APTSRC
     log_step "Configuring $_label system..."
     vchroot "$_mnt" /usr/bin/env $CHROOT_PROXY DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 /bin/bash -c "set -e
 apt update
+# apt downgrades an unreachable source to a warning: retry a transient miss.
+if [ -f /etc/apt/sources.list.d/vitruvian.sources ]; then
+    for _ in 1 2 3; do
+        apt-cache policy | grep -q $VOS_REPO_HOST && break
+        sleep 30
+        apt update || true
+    done
+fi
 # See create_raspberry: prove the VOS repo actually resolved a candidate.
 if [ -f /etc/apt/sources.list.d/vitruvian.sources ]; then
-    apt-cache policy vos | grep Candidate | grep -qv none || {
+    apt-cache policy | grep -q $VOS_REPO_HOST || {
         echo refusing-empty-vos-repo >&2
         echo VitruvianOS repo is configured but unusable: refusing to build a board image with no VitruvianOS packages in it. >&2
         exit 1
@@ -1410,6 +1530,7 @@ echo RESUME=none > /etc/initramfs-tools/conf.d/resume
 apt-get install -y --no-install-recommends $_board_pkgs u-boot-menu
 if ls /localdeb/*.deb >/dev/null 2>&1; then
     apt-get install -y --no-install-recommends --reinstall /localdeb/*.deb
+    for _d in /localdeb/*.deb; do _n=\$(dpkg-deb -f \$_d Package); [ \"\$(dpkg-query -W -f='\${Version}' \$_n 2>/dev/null)\" = \"\$(dpkg-deb -f \$_d Version)\" ] || { echo \"local deb \$_n is not installed at its own version\" >&2; exit 1; }; done
 fi
 rm -rf /localdeb
 # apt's package caches would otherwise ship in the image.
@@ -1594,6 +1715,7 @@ FSTAB
         fi
     fi
 
+    _seal_machine_identity "$_mnt"
     qemu_eject "$_mnt" "$_board_arch"
 
     if [ "$VOS_ROOTLESS" -ne 1 ]; then

@@ -14,6 +14,7 @@ Application(Hardware
 	HwdataDatabase.cpp
 	MachineInfoReader.cpp
 	ModaliasParser.cpp
+	NvidiaDriver.cpp
 	OverclockTemperatures.cpp
 	OverclockView.cpp
 	RenderingView.cpp
@@ -22,4 +23,5 @@ Application(Hardware
 	LIBS shared localestub tracker udev hwaccel opengl
 	RDEF Hardware.rdef
 )
-DoCatalogs("application/x-vnd.vos-hardware-prefs" preferences/hardware)
+DoCatalogs("x-vnd.vos-hardware-prefs" preferences/hardware)
+UsePrivateHeaders(Hardware shared)

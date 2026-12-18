@@ -28,6 +28,7 @@
 
 
 #include "ServerWindow.h"
+#include "PortWaiter.h"
 
 #include <syslog.h>
 #include <new>
@@ -76,6 +77,7 @@
 #include "RenderingBuffer.h"
 #include "ServerApp.h"
 #include "ServerBitmap.h"
+#include "ViewSwapChain.h"
 #include "ServerPicture.h"
 #include "ServerProtocol.h"
 #include "Window.h"
@@ -624,6 +626,9 @@ ServerWindow::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 		// Only for internal use within this class
 		case AS_INTERNAL_HIDE_WINDOW:
 			_Hide();
+			break;
+		case AS_INTERNAL_FLUSH_SWAP_CHAINS:
+			fWindow->FlushSwapChains();
 			break;
 		case AS_MINIMIZE_WINDOW:
 		{
@@ -1181,6 +1186,11 @@ ServerWindow::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			break;
 		}
 
+		// Sent without the window lock, names its view.
+		case AS_VIEW_PRESENT:
+			_PresentSwapChain(link);
+			break;
+
 		case AS_VIEW_CREATE_ROOT:
 		{
 			DTRACE(("ServerWindow %s: Message AS_VIEW_CREATE_ROOT\n", fTitle));
@@ -1271,6 +1281,12 @@ ServerWindow::_DispatchViewMessage(int32 code,
 			fWindow->ScrollViewBy(fCurrentView, dh, dv);
 			break;
 		}
+		case AS_VIEW_CREATE_SWAP_CHAIN:
+		case AS_VIEW_RESIZE_SWAP_CHAIN:
+		case AS_VIEW_DELETE_SWAP_CHAIN:
+			_DispatchSwapChainMessage(code, link);
+			break;
+
 		case AS_VIEW_COPY_BITS:
 		{
 			BRect src;
@@ -2400,10 +2416,11 @@ fDesktop->LockSingleWindow();
 			link.Read<BPoint>(&offset);
 			link.Read<int32>(&bufferSize);
 
-			if (bufferSize > 0) {
+			if (bufferSize > 0 && bufferSize <= 1024 * 1024) {
 				char* buffer = new (nothrow) char[bufferSize];
 				BMessage dragMessage;
-				if (link.Read(buffer, bufferSize) == B_OK) {
+				if (buffer != NULL
+					&& link.Read(buffer, bufferSize) == B_OK) {
 					// Adopt any vref caps attached by the client.
 					port_cap_out* caps = NULL;
 					size_t capCount = 0;
@@ -2470,10 +2487,11 @@ fDesktop->LockSingleWindow();
 			link.Read<BPoint>(&offset);
 			link.Read<int32>(&bufferSize);
 
-			if (bufferSize > 0) {
+			if (bufferSize > 0 && bufferSize <= 1024 * 1024) {
 				char* buffer = new (nothrow) char[bufferSize];
 				BMessage dragMessage;
-				if (link.Read(buffer, bufferSize) == B_OK) {
+				if (buffer != NULL
+					&& link.Read(buffer, bufferSize) == B_OK) {
 					port_cap_out* caps = NULL;
 					size_t capCount = 0;
 					link.TakeVRefCaps(&caps, &capCount);
@@ -2632,6 +2650,161 @@ fDesktop->LockSingleWindow();
 			}
 			break;
 	}
+}
+
+
+/*!	Swap chain requests of the current view. Anything the client sent is
+	checked here: token, index, counts, sizes.
+*/
+void
+ServerWindow::_DispatchSwapChainMessage(int32 code,
+	BPrivate::LinkReceiver& link)
+{
+	using namespace BPrivate;
+
+	ViewSwapChain* chain = fCurrentView->SwapChain();
+
+	switch (code) {
+		case AS_VIEW_CREATE_SWAP_CHAIN:
+		case AS_VIEW_RESIZE_SWAP_CHAIN:
+		{
+			status_t status = B_BAD_VALUE;
+			bool created = false;
+			int32 token = 0;
+			int32 width = 0;
+			int32 height = 0;
+			int32 count = 0;
+
+			if (code == AS_VIEW_CREATE_SWAP_CHAIN) {
+				uint32 usage = 0;
+				int32 formatCount = 0;
+				link.Read<int32>(&width);
+				link.Read<int32>(&height);
+				link.Read<int32>(&count);
+				link.Read<uint32>(&usage);
+				if (link.Read<int32>(&formatCount) == B_OK
+						&& formatCount >= 0 && formatCount <= 4) {
+					// XRGB only; the modifiers say what the client takes.
+					bool acceptable = formatCount == 0;
+					uint64 modifiers[4];
+					int32 modifierCount = 0;
+					for (int32 i = 0; i < formatCount; i++) {
+						uint32 fourcc = 0;
+						uint64 modifier = 0;
+						link.Read<uint32>(&fourcc);
+						link.Read<uint64>(&modifier);
+						if (fourcc == kSwapFormatXRGB8888) {
+							acceptable = true;
+							modifiers[modifierCount++] = modifier;
+						}
+					}
+
+					if (!acceptable)
+						status = B_NOT_SUPPORTED;
+					else if (chain != NULL)
+						status = B_BUSY;
+					else {
+						chain = new(std::nothrow) ViewSwapChain(fServerApp,
+							this, fCurrentView);
+						created = chain != NULL;
+						if (created)
+							chain->SetRequest(usage, modifiers, modifierCount);
+						status = created
+							? chain->Allocate(width, height, count, false)
+							: B_NO_MEMORY;
+					}
+				}
+			} else {
+				link.Read<int32>(&token);
+				link.Read<int32>(&width);
+				if (link.Read<int32>(&height) == B_OK && chain != NULL
+						&& chain->Accepts(token))
+					status = chain->Allocate(width, height, 0, true);
+			}
+
+			if (status == B_OK) {
+				if (created)
+					fCurrentView->SetSwapChain(chain);
+				fLink.StartMessage(B_OK);
+				chain->Describe(fLink);
+				fLink.Attach<port_id>(fMessagePort);
+			} else {
+				if (created)
+					delete chain;
+				fLink.StartMessage(status);
+			}
+			fLink.Flush();
+			break;
+		}
+
+		case AS_VIEW_DELETE_SWAP_CHAIN:
+		{
+			int32 token = 0;
+			if (link.Read<int32>(&token) == B_OK && chain != NULL
+					&& chain->Accepts(token))
+				fCurrentView->SetSwapChain(NULL);
+			break;
+		}
+	}
+}
+
+
+/*!	A present the client wrote straight to the window port, so it never
+	waits for the client's window lock. Everything in it is checked here.
+*/
+void
+ServerWindow::_PresentSwapChain(BPrivate::LinkReceiver& link)
+{
+	using namespace BPrivate;
+
+	int32 viewToken = 0;
+	int32 token = 0;
+	int32 index = 0;
+	int32 rectCount = 0;
+	uint32 flags = 0;
+	link.Read<int32>(&viewToken);
+	link.Read<int32>(&token);
+	link.Read<int32>(&index);
+	link.Read<uint32>(&flags);
+	if (link.Read<int32>(&rectCount) != B_OK || rectCount < 0
+			|| rectCount > kSwapChainMaxDamage)
+		return;
+
+	BRegion damage;
+	for (int32 i = 0; i < rectCount; i++) {
+		BRect rect;
+		if (link.Read<BRect>(&rect) != B_OK)
+			return;
+		if (rect.IsValid())
+			damage.Include(rect);
+	}
+
+	View* view;
+	if (App()->ViewTokens().GetToken(viewToken, B_HANDLER_TOKEN,
+			(void**)&view) != B_OK || view->Window() == NULL
+		|| view->Window()->ServerWindow() != this)
+		return;
+
+	ViewSwapChain* chain = view->SwapChain();
+	if (chain != NULL && (flags & kPresentExternal) != 0)
+		chain->ReceiveExternal();
+	if (chain == NULL || !chain->Accepts(token))
+		return;
+
+	DrawingEngine* drawingEngine = fWindow->GetDrawingEngine();
+	if (!view->IsVisible() || !fWindow->IsVisible()
+			|| drawingEngine == NULL) {
+		chain->Drop(token, index);
+		return;
+	}
+
+	// While nothing under the view changed the chain needs no region.
+	BRegion clipping;
+	const bool steady = !fWindow->DrawingRegionChanged(view);
+	if (!steady)
+		fWindow->GetEffectiveDrawingRegion(view, clipping);
+	chain->Present(token, index, damage, flags, drawingEngine,
+		steady ? NULL : &clipping);
 }
 
 
@@ -2871,6 +3044,10 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 // TODO: Unbreak...
 //				if ((info.options & B_WAIT_FOR_RETRACE) != 0)
 //					fDesktop->HWInterface()->WaitForRetrace(20000);
+
+				if (info.options == 0 && fWindow->TryOverlayBitmap(fCurrentView,
+						bitmap, info.bitmapRect, info.viewRect))
+					break;
 
 				drawingEngine->DrawBitmap(bitmap, info.bitmapRect,
 					info.viewRect, info.options);
@@ -4457,21 +4634,69 @@ ServerWindow::_MessageLooper()
 
 	BPrivate::LinkReceiver& receiver = fLink.Receiver();
 	bool quitLoop = false;
+	// one batch spans a client frame, across link buffers
+	bool batchHeld = false;
+	bigtime_t batchStart = 0;
+	bigtime_t batchBound = 16667;
+	// observed client frame length, for the batch deadline
+	bigtime_t frameLength = 0;
+	PortWaiter waiter;
+	bool waiterTried = false;
+	HWInterface* hw = fDesktop->HWInterface();
+	// a bad message is skipped; only a dead port or a run of errors quits
+	int32 readErrors = 0;
 
 	while (!quitLoop) {
 		//STRACE(("info: ServerWindow::MonitorWin listening on port %ld.\n",
 		//	fMessagePort));
 
 		int32 code;
-		status_t status = receiver.GetNextMessage(code);
+		status_t status;
+		if (batchHeld) {
+			// sleep to the frame deadline, no polling
+			const bigtime_t deadline = batchStart + batchBound;
+			if (receiver.HasMessages()
+				|| (waiter.IsValid()
+					&& waiter.Wait(deadline) != PortWaiter::kDeadline)) {
+				status = receiver.GetNextMessage(code, 0);
+			} else if (waiter.IsValid()) {
+				status = B_TIMED_OUT;
+			} else {
+				// no fd: bounded blocking read
+				const bigtime_t left = deadline - system_time();
+				status = left > 0 ? receiver.GetNextMessage(code, left)
+					: B_TIMED_OUT;
+			}
+			if (status == B_TIMED_OUT) {
+				// the frame outlived its estimate
+				bigtime_t length = system_time() - batchStart;
+				frameLength = frameLength > length * 2
+					? frameLength : length * 2;
+				if (hw != NULL)
+					hw->NoteBatchTimeout();
+				_EndDrawBatch();
+				batchHeld = false;
+				status = receiver.GetNextMessage(code);
+			}
+		} else
+			status = receiver.GetNextMessage(code);
 		if (status != B_OK) {
-			// that shouldn't happen, it's our port
+			if (batchHeld) {
+				_EndDrawBatch();
+				batchHeld = false;
+			}
+			if (status != B_BAD_PORT_ID && ++readErrors < 16) {
+				printf("ServerWindow %s: skipping unreadable message: %s\n",
+					Title(), strerror(status));
+				continue;
+			}
 			printf("Someone deleted our message port!\n");
 
 			// try to let our client die happily
 			NotifyQuitRequested();
 			break;
 		}
+		readErrors = 0;
 
 #ifdef PROFILE_MESSAGE_LOOP
 		bigtime_t start = system_time();
@@ -4552,7 +4777,29 @@ ServerWindow::_MessageLooper()
 #ifdef PROFILE_MESSAGE_LOOP
 			bigtime_t dispatchStart = system_time();
 #endif
+			if (batchHeld && !_KeepsDrawBatch(code)) {
+				bigtime_t length = system_time() - batchStart;
+				frameLength = frameLength == 0
+					? length : (frameLength * 3 + length) / 4;
+				_EndDrawBatch();
+				batchHeld = false;
+			}
+			if (!batchHeld && _IsDrawMessage(code) && !fWindow->InUpdate()) {
+				batchHeld = _BeginDrawBatch();
+				batchStart = system_time();
+				const bigtime_t period = _RefreshPeriod();
+				batchBound = frameLength == 0 ? period
+					: min_c(max_c(frameLength + 250, 500), period);
+				if (batchHeld && !waiterTried) {
+					waiterTried = true;
+					waiter.SetPort(fMessagePort);
+				}
+			}
+			if (fReplyStats.Enabled() && receiver.NeedsReply())
+				fReplyStats.Count(code);
 			_DispatchMessage(code, receiver);
+			if (fReplyStats.Enabled())
+				fReplyStats.Report("w", Title());
 
 #ifdef PROFILE_MESSAGE_LOOP
 			if (code >= 0 && code < AS_LAST_CODE) {
@@ -4583,21 +4830,33 @@ ServerWindow::_MessageLooper()
 			}
 
 			// next message
+			if (batchHeld && system_time() - batchStart >= batchBound) {
+				_EndDrawBatch();
+				batchHeld = false;
+			}
 			status_t status = receiver.GetNextMessage(code);
 			if (status != B_OK) {
-				// that shouldn't happen, it's our port
-				printf("Someone deleted our message port!\n");
 				if (lockedDesktopSingleWindow)
 					fDesktop->UnlockSingleWindow();
+				if (status != B_BAD_PORT_ID && ++readErrors < 16) {
+					printf("ServerWindow %s: skipping unreadable message: %s\n",
+						Title(), strerror(status));
+					break;
+				}
+				printf("Someone deleted our message port!\n");
 
 				// try to let our client die happily
 				NotifyQuitRequested();
 				break;
 			}
+			readErrors = 0;
 		}
 
 		Unlock();
 	}
+
+	if (batchHeld)
+		_EndDrawBatch();
 
 	// We were asked to quit the message loop - either on request or because of
 	// an error.
@@ -4767,6 +5026,78 @@ ServerWindow::_UpdateCurrentDrawingRegion()
 		fWindow->GetEffectiveDrawingRegion(fCurrentView, fCurrentDrawingRegion);
 		fCurrentDrawingRegionValid = true;
 	}
+}
+
+
+bool
+ServerWindow::_IsDrawMessage(int32 code)
+{
+	return (code >= AS_STROKE_ARC && code <= AS_DRAW_STRING_WITH_OFFSETS)
+		|| code == AS_VIEW_DRAW_BITMAP || code == AS_VIEW_COPY_BITS
+		|| code == AS_VIEW_INVERT_RECT || code == AS_VIEW_DRAW_PICTURE
+		|| code == AS_VIEW_INVALIDATE_RECT || code == AS_VIEW_INVALIDATE_REGION;
+}
+
+
+// Frame messages keep a batch open; window and view structure ops, and
+// the client's sync, close it.
+bool
+ServerWindow::_KeepsDrawBatch(int32 code)
+{
+	if (code == AS_SYNC)
+		return false;
+	if (code >= AS_STROKE_ARC && code <= AS_DRAW_STRING_WITH_OFFSETS)
+		return true;
+	switch (code) {
+		case AS_VIEW_CREATE:
+		case AS_VIEW_DELETE:
+		case AS_VIEW_CREATE_ROOT:
+		case AS_VIEW_SHOW:
+		case AS_VIEW_HIDE:
+		case AS_VIEW_MOVE_TO:
+		case AS_VIEW_RESIZE_TO:
+		case AS_VIEW_SCROLL:
+		case AS_VIEW_BEGIN_RECT_TRACK:
+		case AS_VIEW_DRAG_RECT:
+		case AS_VIEW_DRAG_IMAGE:
+			return false;
+	}
+	return code >= AS_VIEW_CREATE && code <= AS_VIEW_CLIP_TO_SHAPE;
+}
+
+
+// The refresh period of the output, as a bound for one batch.
+bigtime_t
+ServerWindow::_RefreshPeriod() const
+{
+	HWInterface* hw = fDesktop->HWInterface();
+	if (hw != NULL) {
+		const bigtime_t period = hw->RefreshPeriod(fWindow->Frame());
+		if (period >= 4000 && period <= 100000)
+			return period;
+	}
+	return 16667;
+}
+
+
+// Invalidations of a message batch are published together at its end.
+bool
+ServerWindow::_BeginDrawBatch()
+{
+	HWInterface* hw = fDesktop->HWInterface();
+	if (hw == NULL || fWindow->Screen() == NULL)
+		return false;
+	return hw->BeginPublishBatch();
+}
+
+
+void
+ServerWindow::_EndDrawBatch()
+{
+	HWInterface* hw = fDesktop->HWInterface();
+	if (hw == NULL)
+		return;
+	hw->FinishPublishBatch();
 }
 
 

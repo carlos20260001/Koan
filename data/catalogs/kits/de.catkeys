@@ -1,4 +1,4 @@
-1	german	x-vnd.vos-libbe	310849835
+1	german	x-vnd.vos-libbe	2274266438
 All Rights Reserved.	AboutWindow		Alle Rechte vorbehalten.
 gold master	AboutWindow		Golden Master
 Undo	TextView		Rückgängig
@@ -7,7 +7,6 @@ OK	Dragger		OK
 gamma	AboutWindow		Gamma
 development	AboutWindow		Entwicklung
 {0, plural, one{%s byte/s} other{%s bytes/s}}	StringForRate	units per second	{0, plural, one{%s Byte/s} other{%s Bytes/s}}
-Print Server is not responding.	PrintJob		Drucker-Server reagiert nicht.
 About %app%	AboutMenuItem		Über %app%
 Warning	Dragger		Warnung
 Green:	ColorControl		Grün:
@@ -25,7 +24,7 @@ Paste	TextView		Einfügen
 OK	AboutWindow		OK
 %s MiB/s	StringForRate	units per second	%s MiB/s
 %s TiB	StringForSize	size unit	%s TiB
-Default Haiku window decorator.	Default decorator about box		Standard-Dekorator aller Fenster
+Default V\\OS window decorator.	Default decorator about box		Standard-Dekorator aller Fenster
 %s GiB	StringForSize	size unit	%s GiB
 %s B	StringForSize	size unit, narrow space	%s B
 Remove replicant	Dragger		Replikant entfernen

@@ -16,8 +16,11 @@
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 
+#include <AutoDeleter.h>
+
 #include "LinuxVolume.h"
 #include "KernelDebug.h"
+#include "errno_status.h"
 
 
 // "dir" may itself be "/" here: unlike Haiku, Vitruvian mounts the boot
@@ -79,11 +82,11 @@ _kern_read_statx(int fd, const char* path, bool traverseLink,
 	// Kernel/filesystem without statx (pre-4.11 or unusual FS): fall back to
 	// fstatat and synthesize a struct statx without STATX_BTIME.
 	if (errno != ENOSYS)
-		return -errno;
+		return vos_status_from_errno(errno);
 
 	struct stat st;
 	if (fstatat(fd, path, &st, flags) < 0)
-		return -errno;
+		return vos_status_from_errno(errno);
 
 	memset(stx, 0, sizeof(*stx));
 	stx->stx_mask = STATX_BASIC_STATS;
@@ -174,7 +177,7 @@ _kern_open(int fd, const char* path, int openMode, int perms)
 		(openMode & O_CREAT) != 0 ? perms : 0);
 
 	if (ret < 0)
-		return -errno;
+		return vos_status_from_errno(errno);
 
 	return ret;
 }
@@ -185,7 +188,7 @@ _kern_close(int fd)
 {
 	CALLED();
 
-	return (close(fd) < 0) ? -errno : B_OK;
+	return (close(fd) < 0) ? vos_status_from_errno(errno) : B_OK;
 }
 
 
@@ -218,7 +221,7 @@ _kern_open_dir(int fd, const char* path)
 				return B_NOT_A_DIRECTORY;
 			return B_ENTRY_NOT_FOUND;
 		}
-		return -errno;
+		return vos_status_from_errno(errno);
 	}
 
 	return ret;
@@ -233,22 +236,20 @@ _kern_open_parent_dir(int fd, char* name, size_t length)
 	if (fd < 0)
 		return B_BAD_VALUE;
 
-	int dirfd = _kern_open_dir(fd, "..");
-	if (dirfd < 0)
-		return -errno;
+	int openedDir = _kern_open_dir(fd, "..");
+	if (openedDir < 0)
+		return vos_status_from_errno(errno);
+
+	FileDescriptorCloser dirFd(openedDir);
 
 	if (name != NULL) {
-		if (length <= 0) {
-			close(dirfd);
+		if (length <= 0)
 			return B_BAD_VALUE;
-		}
 
 		char buf[B_PATH_NAME_LENGTH];
 		status_t ret = _kern_fd_to_path(fd, -1, buf, sizeof(buf));
-		if (ret != B_OK) {
-			close(dirfd);
+		if (ret != B_OK)
 			return ret;
-		}
 
 		// Treat empty path and "/" as the root -> leaf name must be "."
 		// (the GNU basename() returns "" instead of "." for these inputs).
@@ -257,27 +258,21 @@ _kern_open_parent_dir(int fd, char* name, size_t length)
 			baseName = (char*)".";
 		} else {
 			baseName = basename(buf);
-			if (baseName == NULL) {
-				close(dirfd);
+			if (baseName == NULL)
 				return B_ENTRY_NOT_FOUND;
-			}
 			if (baseName[0] == '\0' || strcmp(baseName, "/") == 0)
 				baseName = (char*)".";
 		}
 
 		size_t len = strlen(baseName);
-		if (len+1 > length) {
-			close(dirfd);
+		if (len+1 > length)
 			return B_BUFFER_OVERFLOW;
-		}
 
-		if (strlcpy(name, baseName, length) >= length) {
-			close(dirfd);
+		if (strlcpy(name, baseName, length) >= length)
 			return B_BUFFER_OVERFLOW;
-		}
 	}
 
-	return dirfd;
+	return dirFd.Detach();
 }
 
 
@@ -301,23 +296,22 @@ _kern_open_dir_virtual_ref(vref_id id, const char* name)
 		return B_BAD_VALUE;
 
 	bool hasName = name != NULL && strlen(name) != 0 && strcmp(name, ".") != 0;
-	int fd = hasName ? BPrivate::VRefCache::OpenPath(id)
+	int openedFd = hasName ? BPrivate::VRefCache::OpenPath(id)
 		: BPrivate::VRefCache::Open(id);
-	if (fd < 0)
-		return fd;
+	if (openedFd < 0)
+		return openedFd;
+
+	FileDescriptorCloser fd(openedFd);
 
 	if (!hasName) {
 		struct stat st;
-		if (fstat(fd, &st) == 0 && !S_ISDIR(st.st_mode)) {
-			close(fd);
+		if (fstat(fd.Get(), &st) == 0 && !S_ISDIR(st.st_mode))
 			return B_NOT_A_DIRECTORY;
-		}
-		return fd;
+		return fd.Detach();
 	}
 
-	int ret = openat(fd, name, O_DIRECTORY | O_CLOEXEC);
-	close(fd);
-	return (ret < 0) ? -errno : ret;
+	int ret = openat(fd.Get(), name, O_DIRECTORY | O_CLOEXEC);
+	return (ret < 0) ? vos_status_from_errno(errno) : ret;
 }
 
 
@@ -343,7 +337,7 @@ _kern_open_dir_entry_ref(dev_t device, ino_t node, const char* name)
 	}
 
 	int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-	return (fd < 0) ? -errno : fd;
+	return (fd < 0) ? vos_status_from_errno(errno) : fd;
 }
 
 
@@ -355,19 +349,19 @@ _kern_open_virtual_ref(vref_id id, const char* name,
 		return B_BAD_VALUE;
 
 	bool hasName = name != NULL && strlen(name) != 0 && strcmp(name, ".") != 0;
-	int fd = hasName ? BPrivate::VRefCache::OpenPath(id)
+	int openedFd = hasName ? BPrivate::VRefCache::OpenPath(id)
 		: BPrivate::VRefCache::Open(id);
-	if (fd < 0)
-		return fd;
+	if (openedFd < 0)
+		return openedFd;
 
+	FileDescriptorCloser fd(openedFd);
 	if (!hasName)
-		return fd;
+		return fd.Detach();
 
-	int retFd = open_at_mode(fd, name, openMode, perms);
+	int retFd = open_at_mode(fd.Get(), name, openMode, perms);
 	if (retFd < 0 && errno == EISDIR)
-		retFd = openat(fd, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
-	close(fd);
-	return (retFd < 0) ? -errno : retFd;
+		retFd = openat(fd.Get(), name, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+	return (retFd < 0) ? vos_status_from_errno(errno) : retFd;
 }
 
 
@@ -393,7 +387,7 @@ _kern_open_entry_ref(dev_t device, ino_t node, const char* name,
 	int fd = open_at_mode(AT_FDCWD, path, openMode, perms);
 	if (fd < 0 && errno == EISDIR)
 		fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
-	return (fd < 0) ? -errno : fd;
+	return (fd < 0) ? vos_status_from_errno(errno) : fd;
 }
 
 
@@ -421,15 +415,13 @@ _kern_entry_ref_to_path(dev_t device, ino_t node, const char* leaf,
 		if (id < 0)
 			return B_ENTRY_NOT_FOUND;
 
-		int fd = BPrivate::VRefCache::OpenPath(id);
-		if (fd < 0)
-			return fd;
+		int openedFd = BPrivate::VRefCache::OpenPath(id);
+		if (openedFd < 0)
+			return openedFd;
 
-		status_t ret = _kern_entry_ref_to_path_by_fd(fd, -1, leaf,
+		FileDescriptorCloser fd(openedFd);
+		return _kern_entry_ref_to_path_by_fd(fd.Get(), -1, leaf,
 			userPath, pathLength);
-
-		close(fd);
-		return ret;
 	}
 
 	// Exception to support opening volume roots: if dev_t/ino_t/leaf match
@@ -441,7 +433,7 @@ _kern_entry_ref_to_path(dev_t device, ino_t node, const char* leaf,
 	const char* mntDir = mountEntry.mount_point.String();
 	struct stat st;
 	if (stat(mntDir, &st) < 0)
-		return -errno;
+		return vos_status_from_errno(errno);
 
 	if (node != st.st_ino)
 		return B_ENTRY_NOT_FOUND;
@@ -526,7 +518,7 @@ _kern_fd_to_path(int fd, team_id team, char* buffer, size_t bufferSize)
 
 	ssize_t size = readlink(procPath, buffer, bufferSize - 1);
 	if (size < 0)
-		return -errno;
+		return vos_status_from_errno(errno);
 
 	buffer[size] = '\0';
 
@@ -558,7 +550,7 @@ _kern_read_link(int fd, const char* path, char* buffer, size_t* _bufferSize)
 	char target[PATH_MAX];
 	ssize_t size = readlinkat(fd, path, target, sizeof(target));
 	if (size < 0)
-		return (errno == ENOENT && path[0] == '\0') ? B_BAD_VALUE : -errno;
+		return (errno == ENOENT && path[0] == '\0') ? B_BAD_VALUE : vos_status_from_errno(errno);
 
 	memcpy(buffer, target, (size_t)size < *_bufferSize ? (size_t)size : *_bufferSize);
 	if ((size_t)size < *_bufferSize)
@@ -576,7 +568,7 @@ _kern_fsync(int fd)
 	if (fd < 0)
 		return B_FILE_ERROR;
 
-	return (fsync(fd) < 0) ? -errno : B_OK ;
+	return (fsync(fd) < 0) ? vos_status_from_errno(errno) : B_OK ;
 }
 
 
@@ -602,13 +594,13 @@ _kern_write_stat(int fd, const char* path, bool traverseLink,
 		// When path is NULL we operate directly on the fd.
 		if (path == NULL) {
 			if (fchmod(fd, st->st_mode) < 0)
-				return (errno == EBADF) ? B_NOT_SUPPORTED : -errno;
+				return (errno == EBADF) ? B_NOT_SUPPORTED : vos_status_from_errno(errno);
 		} else {
 			if (fchmodat(fd, path, st->st_mode,
 					traverseLink ? 0 : AT_SYMLINK_NOFOLLOW) < 0) {
 				if (errno == EOPNOTSUPP || errno == ENOTSUP)
 					return B_NOT_SUPPORTED;
-				return -errno;
+				return vos_status_from_errno(errno);
 			}
 		}
 	}
@@ -620,17 +612,17 @@ _kern_write_stat(int fd, const char* path, bool traverseLink,
 			if (fchown(fd, uid, gid) < 0) {
 				if (errno != EBADF || fchownat(fd, "", uid, gid,
 						AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) < 0)
-					return -errno;
+					return vos_status_from_errno(errno);
 			}
 		} else {
 			if (fchownat(fd, path, uid, gid, flags) < 0)
-				return -errno;
+				return vos_status_from_errno(errno);
 		}
 	}
 
 	if (statMask & B_STAT_SIZE && S_ISREG(st->st_mode)) {
 		if (ftruncate64(fd, st->st_size) < 0)
-			return -errno;
+			return vos_status_from_errno(errno);
 	}
 
 	// Linux has no userspace API to set the inode birth time (btime). statx
@@ -663,11 +655,11 @@ _kern_write_stat(int fd, const char* path, bool traverseLink,
 			if (futimens(fd, times) < 0) {
 				if (errno != EBADF
 					|| utimensat(fd, "", times, AT_EMPTY_PATH) < 0)
-					return -errno;
+					return vos_status_from_errno(errno);
 			}
 		} else {
 			if (utimensat(fd, path, times, flags) < 0)
-				return -errno;
+				return vos_status_from_errno(errno);
 		}
 	}
 
@@ -696,10 +688,10 @@ _kern_read_dir(int fd, struct dirent* buffer, size_t bufferSize, uint32 maxCount
 	if (maxCount > maxEntriesInBuffer)
 		maxCount = maxEntriesInBuffer;
 
-	size_t bufSize = maxCount * (LINUX_DIRENT64_HEADER + NAME_MAX);
+	size_t bufSize = maxCount * ((LINUX_DIRENT64_HEADER + NAME_MAX + 1 + 7) & ~(size_t)7);
 
-	void* direntBuffer = malloc(bufSize);
-	if (direntBuffer == NULL)
+	MemoryDeleter direntBuffer(malloc(bufSize));
+	if (direntBuffer.Get() == NULL)
 		return B_NO_MEMORY;
 
 	// Initialize to 0; will be updated to d_off of the last processed entry
@@ -707,12 +699,9 @@ _kern_read_dir(int fd, struct dirent* buffer, size_t bufferSize, uint32 maxCount
 	// was dead code (overwritten in the loop) and broke on some fd types.
 	off_t seekOffset = 0;
 
-	ssize_t ret = syscall(SYS_getdents64, fd, direntBuffer, bufSize);
-	if (ret < 0) {
-		int saved_errno = errno;
-		free(direntBuffer);
-		return -saved_errno;
-	}
+	ssize_t ret = _kern_read_dents(fd, direntBuffer.Get(), bufSize);
+	if (ret < 0)
+		return ret;
 
 	int i = 0;
 	size_t pos = 0;
@@ -721,7 +710,7 @@ _kern_read_dir(int fd, struct dirent* buffer, size_t bufferSize, uint32 maxCount
 		if ((size_t)ret - pos < LINUX_DIRENT64_HEADER)
 			break;
 
-		char* base = (char*)direntBuffer + pos;
+		char* base = (char*)direntBuffer.Get() + pos;
 		uint64_t d_ino = *(uint64_t*)(base + 0);
 		int64_t  d_off = *(int64_t*)(base + 8);
 		uint16_t reclen = *(uint16_t*)(base + 16);
@@ -737,11 +726,9 @@ _kern_read_dir(int fd, struct dirent* buffer, size_t bufferSize, uint32 maxCount
 
 		size_t name_len = reclen - LINUX_DIRENT64_HEADER;
 		size_t dst_size = sizeof(buffer[i].d_name);
-		size_t to_copy = name_len;
-		if (to_copy >= dst_size) {
-			free(direntBuffer);
+		size_t to_copy = strnlen(base + LINUX_DIRENT64_HEADER, name_len);
+		if (to_copy >= dst_size)
 			return B_BUFFER_OVERFLOW;
-		}
 		memcpy(buffer[i].d_name, base + LINUX_DIRENT64_HEADER, to_copy);
 		buffer[i].d_name[to_copy] = '\0';
 
@@ -749,8 +736,6 @@ _kern_read_dir(int fd, struct dirent* buffer, size_t bufferSize, uint32 maxCount
 		seekOffset = d_off;
 		i++;
 	}
-
-	free(direntBuffer);
 
 	if (pos < (size_t)ret) {
 		off_t offset = _kern_seek(fd, seekOffset, SEEK_SET);
@@ -774,7 +759,7 @@ _kern_read_dents(int fd, void* buffer, size_t bufferSize)
 		return B_FILE_ERROR;
 
 	ssize_t ret = syscall(SYS_getdents64, fd, buffer, bufferSize);
-	return ret < 0 ? -errno : ret;
+	return ret < 0 ? vos_status_from_errno(errno) : ret;
 }
 
 
@@ -787,7 +772,7 @@ _kern_seek(int fd, off_t pos, int seekType)
 		return B_FILE_ERROR;
 
 	off_t size = lseek(fd, pos, seekType);
-	return (size < 0) ? -errno : size;
+	return (size < 0) ? vos_status_from_errno(errno) : size;
 }
 
 
@@ -801,7 +786,7 @@ _kern_read(int fd, off_t pos, void* buffer, size_t bufferSize)
 
 	ssize_t size = (pos < 0) ? read(fd, buffer, bufferSize)
 		: pread(fd, buffer, bufferSize, pos);
-	return (size < 0) ? -errno : size;
+	return (size < 0) ? vos_status_from_errno(errno) : size;
 }
 
 
@@ -815,7 +800,7 @@ _kern_write(int fd, off_t pos, const void* buffer, size_t bufferSize)
 
 	ssize_t size = (pos < 0) ? write(fd, buffer, bufferSize)
 		: pwrite(fd, buffer, bufferSize, pos);
-	return (size < 0) ? -errno : size;
+	return (size < 0) ? vos_status_from_errno(errno) : size;
 }
 
 
@@ -848,7 +833,7 @@ _kern_remove_dir(int fd, const char* path)
 		flags |= AT_EMPTY_PATH;
 
 	if (unlinkat(fd, path, flags) < 0)
-		return -errno;
+		return vos_status_from_errno(errno);
 
 	return B_OK;
 }
@@ -871,7 +856,7 @@ _kern_rename(int oldDir, const char* oldPath,
 	if (newDir < 0)
 		newDir = AT_FDCWD;
 
-	return (renameat(oldDir, oldPath, newDir, newPath) < 0) ? -errno : B_OK;
+	return (renameat(oldDir, oldPath, newDir, newPath) < 0) ? vos_status_from_errno(errno) : B_OK;
 }
 
 
@@ -883,7 +868,7 @@ _kern_dup(int fd)
 		return B_FILE_ERROR;
 
 	int ret = dup(fd);
-	return (ret < 0) ? -errno : ret;
+	return (ret < 0) ? vos_status_from_errno(errno) : ret;
 }
 
 
@@ -895,7 +880,7 @@ _kern_create_dir(int fd, const char* path, int perms)
 	if (path == NULL)
 		return B_BAD_VALUE;
 
-	return (mkdirat((fd < 0 ? AT_FDCWD : fd), path, perms) < 0) ? -errno : B_OK;
+	return (mkdirat((fd < 0 ? AT_FDCWD : fd), path, perms) < 0) ? vos_status_from_errno(errno) : B_OK;
 }
 
 
@@ -908,7 +893,7 @@ _kern_create_symlink(int fd, const char* path,
 	if (path == NULL || toPath == NULL)
 		return B_BAD_VALUE;
 
-	return (symlinkat(toPath, (fd < 0 ? AT_FDCWD : fd), path) < 0) ? -errno : B_OK;
+	return (symlinkat(toPath, (fd < 0 ? AT_FDCWD : fd), path) < 0) ? vos_status_from_errno(errno) : B_OK;
 }
 
 
@@ -924,8 +909,8 @@ _kern_unlink(int fd, const char* path)
 		fd = AT_FDCWD;
 
 	if (path == NULL)
-		return (unlinkat(fd, "", AT_EMPTY_PATH) < 0) ? -errno : B_OK;
-	return (unlinkat(fd, path, 0) < 0) ? -errno : B_OK;
+		return (unlinkat(fd, "", AT_EMPTY_PATH) < 0) ? vos_status_from_errno(errno) : B_OK;
+	return (unlinkat(fd, path, 0) < 0) ? vos_status_from_errno(errno) : B_OK;
 }
 
 
@@ -943,11 +928,11 @@ _kern_lock_node(int fd)
 
 	if (fcntl(fd, F_SETLK, &lock) == -1) {
 		if (errno != EBADF)
-			return -errno;
+			return vos_status_from_errno(errno);
 
 		lock.l_type = F_RDLCK;
 		if (fcntl(fd, F_SETLK, &lock) == -1)
-			return -errno;
+			return vos_status_from_errno(errno);
 	}
 
 	return B_OK;
@@ -967,7 +952,7 @@ _kern_unlock_node(int fd)
 	lock.l_len = 0;
 
 	if (fcntl(fd, F_SETLK, &lock) == -1)
-		return -errno;
+		return vos_status_from_errno(errno);
 
 	return B_OK;
 }

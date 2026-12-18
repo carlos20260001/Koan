@@ -69,9 +69,10 @@ static bool sSubFolders = false;		// Include sub-folders?
 
 
 void
-usage(void)
+usage(int status)
 {
-	printf("usage: %s [ -ef ] [ -p <path-to-search> ] [ -s ] [ -a || -v <path-to-volume> ] expression\n"
+	FILE *stream = status != 0 ? stderr : stdout;
+	fprintf(stream, "usage: %s [ -ef ] [ -p <path-to-search> ] [ -s ] [ -a || -v <path-to-volume> ] expression\n"
 		"  -e\t\tdon't escape meta-characters\n"
 		"  -f\t\tshow only files (ie. no directories or symbolic links)\n"
 		"  -l\t\tmatch expression with localized application names\n"
@@ -82,11 +83,11 @@ usage(void)
 		"\t\tfile on that volume. Defaults to the current volume.\n"
 		"  Hint: '%s name=foo' will find files named \"foo\"\n",
 		kProgramName, kProgramName);
-	exit(0);
+	exit(status);
 }
 
 
-void
+int
 perform_query(BVolume &volume, const char *predicate, const char *filterpath)
 {
 	TFilteredQuery query;
@@ -115,12 +116,13 @@ perform_query(BVolume &volume, const char *predicate, const char *filterpath)
 	}
 	if (status != B_OK) {
 		fprintf(stderr, "%s: bad query expression\n", kProgramName);
-		return;
+		return 1;
 	}
 
 	BEntry entry;
 	BPath path;
-	while (query.GetNextEntry(&entry) == B_OK) {
+	status_t next;
+	while ((next = query.GetNextEntry(&entry)) == B_OK) {
 		if (sFilesOnly && !entry.IsFile())
 			continue;
 
@@ -133,9 +135,13 @@ perform_query(BVolume &volume, const char *predicate, const char *filterpath)
 		if (sLocalizedAppNames && predicate != NULL) {
 			entry_ref ref;
 
-			if (entry.GetRef(&ref) != B_OK || BLocaleRoster::Default()
-				->GetLocalizedFileName(string, ref) != B_OK)
+			if (entry.GetRef(&ref) != B_OK)
 				continue;
+
+			// no catalog entry: match on the file name itself
+			if (BLocaleRoster::Default()->GetLocalizedFileName(string, ref)
+					!= B_OK)
+				string = ref.name;
 
 			if (string.IFindFirst(predicate) < 0)
 				continue;
@@ -147,6 +153,13 @@ perform_query(BVolume &volume, const char *predicate, const char *filterpath)
 
 		printf("%s\n", string.String());
 	}
+
+	if (next != B_ENTRY_NOT_FOUND) {
+		fprintf(stderr, "%s: reading results failed: %s\n", kProgramName, strerror(next));
+		return 1;
+	}
+
+	return 0;
 }
 
 
@@ -155,7 +168,7 @@ main(int argc, char **argv)
 {
 	// Make sure we have the minimum number of arguments.
 	if (argc < 2)
-		usage();
+		usage(1);
 
 	// Which volume do we make the query on?
 	// Default to the current volume.
@@ -166,9 +179,13 @@ main(int argc, char **argv)
 	char directoryPath[B_PATH_NAME_LENGTH] = { '\0' };
 
 	// Parse command-line arguments.
+	bool queryFailed = false;
 	int opt;
-	while ((opt = getopt(argc, argv, "efsalv:p:")) != -1) {
+	while ((opt = getopt(argc, argv, "hefsalv:p:")) != -1) {
 		switch(opt) {
+			case 'h':
+				usage(0);
+				break;
 			case 'e':
 				sEscapeMetaChars = false;
 				break;
@@ -192,10 +209,13 @@ main(int argc, char **argv)
 				break;
 
 			default:
-				usage();
+				usage(1);
 				break;
 		}
 	}
+
+	if (optind >= argc)
+		usage(1);
 
 	BVolume volume;
 
@@ -216,8 +236,8 @@ main(int argc, char **argv)
 
 		if (!volume.KnowsQuery())
 			fprintf(stderr, "%s: volume containing %s is not query-enabled\n", kProgramName, volumePath);
-		else
-			perform_query(volume, argv[optind], directoryPath);
+		else if (perform_query(volume, argv[optind], directoryPath) != 0)
+			queryFailed = true;
 	} else {
 		// Okay, we want to query all the disks -- so iterate over
 		// them, one by one, running the query.
@@ -225,10 +245,11 @@ main(int argc, char **argv)
 		while (volumeRoster.GetNextVolume(&volume) == B_OK) {
 			// We don't print errors here -- this will catch /pipe and
 			// other filesystems we don't care about.
-			if (volume.KnowsQuery())
-				perform_query(volume, argv[optind], directoryPath);
+			if (volume.KnowsQuery()
+				&& perform_query(volume, argv[optind], directoryPath) != 0)
+				queryFailed = true;
 		}
 	}
 
-	return 0;
+	return queryFailed ? 1 : 0;
 }

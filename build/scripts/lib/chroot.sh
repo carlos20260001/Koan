@@ -28,13 +28,14 @@ qemu_eject() {
 # Debian mirror for debootstrap/apt in the chroot; override with DEBIAN_MIRROR.
 : "${DEBIAN_MIRROR:=http://deb.debian.org/debian/}"
 
-# Debian suite for the chroot and board rootfs; only trixie is proven.
-: "${VOS_BASE_SUITE:=trixie}"
+# Debian suite for the chroot and board rootfs; VOS_BASE_SUITE=trixie
+# selects the stable base.
+: "${VOS_BASE_SUITE:=testing}"
 
 # The V\OS apt source. The public key ships in the tree (and in
 # vos-archive). The suite pairs the Debian base with the channel:
 # VOS_CHANNEL=release gives trixie/testing, nightly (the default)
-# trixie-nightly/testing-nightly. VOS_REPO_SUITE overrides both.
+# stable-nightly/testing-nightly. VOS_REPO_SUITE overrides both.
 vos_repo_source()
 {
     _root="$1"
@@ -42,21 +43,49 @@ vos_repo_source()
     : "${VOS_REPO_KEY:=$LIB_DIR/../../../data/keys/vitruvian-archive-keyring.asc}"
     case "${VOS_CHANNEL:=nightly}" in
         release) : "${VOS_REPO_SUITE:=$VOS_BASE_SUITE}" ;;
-        nightly) : "${VOS_REPO_SUITE:=$VOS_BASE_SUITE-nightly}" ;;
+        nightly)
+            case "$VOS_BASE_SUITE" in
+                trixie) : "${VOS_REPO_SUITE:=stable-nightly}" ;;
+                *) : "${VOS_REPO_SUITE:=$VOS_BASE_SUITE-nightly}" ;;
+            esac ;;
         *) die "VOS_CHANNEL='$VOS_CHANNEL' is not release or nightly" ;;
     esac
     [ -f "$VOS_REPO_KEY" ] || die "V\\OS repo key not found: $VOS_REPO_KEY"
-    sudo install -d -m 755 "$_root/usr/share/keyrings" \
+    vrun install -d -m 755 "$_root/usr/share/keyrings" \
         "$_root/etc/apt/sources.list.d"
-    sudo install -m 644 "$VOS_REPO_KEY" \
+    vrun install -m 644 "$VOS_REPO_KEY" \
         "$_root/usr/share/keyrings/vitruvian-archive-keyring.asc"
-    sudo tee "$_root/etc/apt/sources.list.d/vitruvian.sources" >/dev/null <<VOSSRC
+    vrun tee "$_root/etc/apt/sources.list.d/vitruvian.sources" >/dev/null <<VOSSRC
 Types: deb
 URIs: $VOS_REPO_URL
 Suites: $VOS_REPO_SUITE
 Components: main
 Signed-By: /usr/share/keyrings/vitruvian-archive-keyring.asc
 VOSSRC
+    # The build makes its own vos packages: never take the dev ones from the
+    # repo, whose published set may be mid-update. vos and vos-data stay
+    # installable because the libraries we rebuild (libsdl3, libxcb) depend on
+    # vos; the image installs the local vos debs over them with --reinstall.
+    # Those rebuilt libraries must beat Debian here as vos-archive makes them
+    # on an installed system. A blanket pin does not work: apt then cannot
+    # satisfy the build's dependency set. Build time only: the image assembly
+    # removes the pin file again (_common_chroot_setup).
+    VOS_REPO_HOST="${VOS_REPO_URL#*://}"
+    VOS_REPO_HOST="${VOS_REPO_HOST%%/*}"
+    vrun install -d -m 755 "$_root/etc/apt/preferences.d"
+    vrun tee "$_root/etc/apt/preferences.d/vos-own-build" >/dev/null <<VOSPIN
+Package: vos-dev dh-vos
+Pin: origin $VOS_REPO_HOST
+Pin-Priority: -1
+
+Package: libsdl3* libsdl2-* libxcb* xserver-* xvfb xnest xwayland qt6-gtk-platformtheme qt5-gtk-platformtheme gpu-viewer
+Pin: origin $VOS_REPO_HOST
+Pin-Priority: 990
+
+Package: *
+Pin: origin $VOS_REPO_HOST
+Pin-Priority: 100
+VOSPIN
     log_info "V\\OS repo enabled: $VOS_REPO_URL $VOS_REPO_SUITE"
 
     # Koan builds its own vos, vos-*, dh-vos, netplus-extensions and
@@ -67,14 +96,54 @@ VOSSRC
     _repo_host="${VOS_REPO_URL#*://}"
     _repo_host="${_repo_host%%/*}"
     _repo_host="${_repo_host%%:*}"
-    sudo install -d -m 755 "$_root/etc/apt/preferences.d"
-    sudo tee "$_root/etc/apt/preferences.d/koan-local-packages.pref" >/dev/null <<VOSPIN
+    vrun install -d -m 755 "$_root/etc/apt/preferences.d"
+    vrun tee "$_root/etc/apt/preferences.d/koan-local-packages.pref" >/dev/null <<VOSPIN
 Explanation: Koan-built packages must not come from the V\\OS repo.
 Package: $VOS_REPO_PIN_PACKAGES
 Pin: origin "$_repo_host"
 Pin-Priority: -1
 VOSPIN
     log_info "Pinned out of $_repo_host: $VOS_REPO_PIN_PACKAGES"
+}
+
+# vos_localdeb_source ROOT DIR
+# Makes the debs this build made (DIR inside ROOT) an apt source pinned at
+# 1001, so every apt call resolves them over the repo and Debian, also offline
+# and as dependencies. The image ships what this session will publish.
+# Build time only: _common_chroot_setup removes it again.
+vos_localdeb_source()
+{
+    _ld_root="$1"
+    _ld_dir="$2"
+    ls "$_ld_root$_ld_dir"/*.deb >/dev/null 2>&1 || return 0
+    if [ "$VOS_ROOTLESS" -eq 1 ] && ! command -v proot >/dev/null 2>&1; then
+        log_info "Rootless without proot: no local deb apt source in $_ld_root"
+        return 0
+    fi
+    _ld_tmp="$(mktemp -d)"
+    for _ld_deb in "$_ld_root$_ld_dir"/*.deb; do
+        dpkg-deb -f "$_ld_deb" | sed "/^\s*$/d"
+        printf 'Filename: ./%s\nSize: %s\nSHA256: %s\n\n' "${_ld_deb##*/}" \
+            "$(stat -c %s "$_ld_deb")" "$(sha256sum "$_ld_deb" | cut -d' ' -f1)"
+    done > "$_ld_tmp/Packages"
+    {
+        printf 'Origin: vos-local\nLabel: vos-local\nSuite: vos-local\nDate: %s\nSHA256:\n' \
+            "$(LC_ALL=C date -Ru)"
+        printf ' %s %s Packages\n' "$(sha256sum "$_ld_tmp/Packages" | cut -d' ' -f1)" \
+            "$(stat -c %s "$_ld_tmp/Packages")"
+    } > "$_ld_tmp/Release"
+    vrun install -m 644 "$_ld_tmp/Packages" "$_ld_tmp/Release" "$_ld_root$_ld_dir/"
+    rm -rf "$_ld_tmp"
+    vrun install -d -m 755 "$_ld_root/etc/apt/sources.list.d" "$_ld_root/etc/apt/preferences.d"
+    echo "deb [trusted=yes] file:$_ld_dir ./" \
+        | vrun tee "$_ld_root/etc/apt/sources.list.d/vos-local.list" >/dev/null
+    printf 'Package: *\nPin: release o=vos-local\nPin-Priority: 1001\n' \
+        | vrun tee "$_ld_root/etc/apt/preferences.d/vos-local" >/dev/null
+    vchroot "$_ld_root" apt-get update \
+        -o Dir::Etc::sourcelist=sources.list.d/vos-local.list \
+        -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 \
+        || die "local deb source failed in $_ld_root"
+    log_info "local debs pinned over the repo: $(ls "$_ld_root$_ld_dir"/*.deb | wc -l)"
 }
 
 # Persistent per-arch .deb cache shared across chroot regenerations.
@@ -253,13 +322,13 @@ chroot_create() {
 
     if is_cross_build "$_arch"; then
         log_step "Bootstrapping Debian $VOS_BASE_SUITE ($_deb_arch) [foreign]..."
-        vrun debootstrap --arch="$_deb_arch" --variant=minbase --foreign \
+        vrun debootstrap --arch="$_deb_arch" --variant=minbase --include=ca-certificates --foreign \
             --cache-dir="$_debootstrap_cache" \
             "$VOS_BASE_SUITE" "$_chroot_dir" "$DEBIAN_MIRROR"
         qemu_inject "$_chroot_dir" "$_arch"
     else
         log_step "Bootstrapping Debian $VOS_BASE_SUITE ($_deb_arch)..."
-        vrun debootstrap --arch="$_deb_arch" --variant=minbase \
+        vrun debootstrap --arch="$_deb_arch" --variant=minbase --include=ca-certificates \
             --cache-dir="$_debootstrap_cache" \
             "$VOS_BASE_SUITE" "$_chroot_dir" "$DEBIAN_MIRROR"
     fi
@@ -331,10 +400,12 @@ EOF
         printf 'force-unsafe-io\n' \
           | vrun tee "$_chroot_dir/etc/dpkg/dpkg.cfg.d/vos-build-unsafe-io" >/dev/null
     fi
+    # One UTF-8 locale per shipped catalog language (zh_Hans/zh_Hant map to zh_CN/zh_TW).
+    _vos_locale_gen='en_US.UTF-8 UTF-8\nen_CA.UTF-8 UTF-8\nen_GB.UTF-8 UTF-8\nbe_BY.UTF-8 UTF-8\nca_ES.UTF-8 UTF-8\ncs_CZ.UTF-8 UTF-8\nda_DK.UTF-8 UTF-8\nde_DE.UTF-8 UTF-8\nel_GR.UTF-8 UTF-8\nes_ES.UTF-8 UTF-8\nfi_FI.UTF-8 UTF-8\nfr_FR.UTF-8 UTF-8\nhr_HR.UTF-8 UTF-8\nhu_HU.UTF-8 UTF-8\nid_ID.UTF-8 UTF-8\nit_IT.UTF-8 UTF-8\nja_JP.UTF-8 UTF-8\nko_KR.UTF-8 UTF-8\nlt_LT.UTF-8 UTF-8\nnb_NO.UTF-8 UTF-8\nnl_NL.UTF-8 UTF-8\npl_PL.UTF-8 UTF-8\npt_BR.UTF-8 UTF-8\npt_PT.UTF-8 UTF-8\nro_RO.UTF-8 UTF-8\nru_RU.UTF-8 UTF-8\nsk_SK.UTF-8 UTF-8\nsv_SE.UTF-8 UTF-8\nth_TH.UTF-8 UTF-8\ntr_TR.UTF-8 UTF-8\nuk_UA.UTF-8 UTF-8\nzh_CN.UTF-8 UTF-8\nzh_HK.UTF-8 UTF-8\nzh_SG.UTF-8 UTF-8\nzh_TW.UTF-8 UTF-8\neo UTF-8\nfur_IT UTF-8\n'
     # Download with the network, install isolated: cups-pdf's postinst ran lpadmin against the host's cupsd.
     vrun chroot "$_chroot_dir" /usr/bin/env $CHROOT_PROXY DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 /bin/bash -c "\
 echo 'vitruvian' > /etc/hostname && \
-apt update && apt install -y --download-only --no-install-recommends $_base_pkgs $_dev_pkgs \$DEBUG_PACKAGES"
+apt-get update -o Acquire::Retries=5 --error-on=any && apt install -y --download-only --no-install-recommends $_base_pkgs $_dev_pkgs \$DEBUG_PACKAGES"
     if [ "${VOS_NATIVE_UNPACK:-0}" = 1 ]; then
         # Unpack with the host dpkg (no emulation); configure stays in-chroot.
         # Any refusal falls back to the emulated apt transaction.
@@ -342,7 +413,7 @@ apt update && apt install -y --download-only --no-install-recommends $_base_pkgs
         if native_pkg_unpack "$_chroot_dir" \
            && chroot_isolated "$_chroot_dir" /usr/bin/env $CHROOT_PROXY DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 /bin/bash -c "\
 dpkg --configure -a && \
-echo 'en_US.UTF-8 UTF-8' > /etc/locale.gen && locale-gen && \
+printf '$_vos_locale_gen' > /etc/locale.gen && locale-gen && \
 exit"; then
             _native_ok=1
         else
@@ -352,7 +423,7 @@ exit"; then
     if [ "${_native_ok:-0}" = 0 ]; then
         chroot_isolated "$_chroot_dir" /usr/bin/env $CHROOT_PROXY DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 /bin/bash -c "\
 apt install -y --no-install-recommends $_base_pkgs $_dev_pkgs \$DEBUG_PACKAGES && \
-echo 'en_US.UTF-8 UTF-8' > /etc/locale.gen && locale-gen && \
+printf '$_vos_locale_gen' > /etc/locale.gen && locale-gen && \
 exit"
     fi
 
@@ -380,7 +451,7 @@ chroot_create_rootless() {
     # debootstrap --foreign runs first stage (download + extract) without
     # configuring. --no-check-gpg skips signature verification. As non-root
     # it may fail to create device nodes; we proceed anyway.
-    vrun debootstrap --arch="$_deb_arch" --variant=minbase --foreign --no-check-gpg \
+    vrun debootstrap --arch="$_deb_arch" --variant=minbase --include=ca-certificates --foreign --no-check-gpg \
         --cache-dir="$_debootstrap_cache" \
         "$VOS_BASE_SUITE" "$_chroot_dir" "$DEBIAN_MIRROR" || \
         log_warn "debootstrap first stage had errors (device nodes may be missing)"

@@ -403,6 +403,28 @@ enum {
 	// team_id (BSurface: team the window is listed under)
 	AS_SET_WINDOW_TEAM,
 
+	// Outputs and where their screens sit on the desktop.
+	AS_GET_OUTPUTS,
+	AS_SET_OUTPUT_ENABLED,
+	AS_SET_SCREEN_LAYOUT,
+	AS_SET_MAIN_SCREEN,
+
+	// Per-view swap chain of server allocated dma-buf buffers.
+	AS_VIEW_CREATE_SWAP_CHAIN,
+	AS_VIEW_RESIZE_SWAP_CHAIN,
+	AS_VIEW_PRESENT,
+	AS_VIEW_DELETE_SWAP_CHAIN,
+
+	AS_GET_VARIABLE_REFRESH,
+	AS_SET_VARIABLE_REFRESH,
+	AS_INTERNAL_FLUSH_SWAP_CHAINS,
+	AS_GET_SWAP_CHAIN_POLICY,
+
+	// Appended at the end: inserting mid-enum renumbers later codes.
+	AS_SET_CURSOR_SCALE,
+	AS_GET_CURSOR_SCALE,
+
+	// Koan: after upstream's codes, which keep their values.
 	// Display layout: the monitors, their arrangement and scaling
 	AS_GET_DISPLAY_LAYOUT,
 	AS_SET_DISPLAY_LAYOUT,
@@ -427,6 +449,10 @@ enum {
 	kAllocator			= 0x1,
 	kFramebuffer		= 0x2,
 	kHeap				= 0x4,
+	kGbm				= 0x8,
+		// The bits live in a GBM buffer object mapping; like
+		// kFramebuffer the reply carries the real bytes-per-row and
+		// the area maps the dma-buf pages directly.
 };
 
 #endif	// APP_SERVER_PROTOCOL_H

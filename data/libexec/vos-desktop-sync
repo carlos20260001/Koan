@@ -15,19 +15,41 @@
 # (image builds, chroots) the symlinks are made and the rest is left
 # for the next run, which happens at boot through vos-attrs-sync.service.
 
+# Exec= is resolved as the session resolves it: dpkg and systemd run this
+# without the games directories.
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/games:/usr/games
+export PATH
+
 MENU=/system/data/deskbar/menu/Applications
 STATE=/var/lib/vos/desktop
 MANIFEST=$STATE/manifest
 DIRS="/usr/share/applications /usr/local/share/applications /var/lib/flatpak/exports/share/applications"
 ICON_DIRS="/usr/share/icons /usr/local/share/icons /var/lib/flatpak/exports/share/icons /usr/share/pixmaps"
 
+# --check: succeed only when a run has work (icons pending, or an app type
+# the manifest lists is missing from the MIME database); no changes made.
+if [ "$1" = --check ]; then
+	[ -e "$STATE/pending" ] && exit 0
+	[ -f "$MANIFEST" ] || exit 1
+	awk -F'\t' '$4 != "" && $4 != "-" { split($4, a, ","); print a[1] }' "$MANIFEST" \
+		| while read -r sig; do
+			[ -e "/system/data/mime_db/$sig" ] || exit 1
+		done
+	[ $? -ne 0 ]
+	exit
+fi
+
 mkdir -p "$STATE" "$MENU" || exit 0
 [ -f "$MANIFEST" ] || : > "$MANIFEST"
+rm -f "$STATE"/icons/*.vic
 NEW=$(mktemp "$STATE/new.XXXXXX") || exit 0
 trap 'rm -f "$NEW"' EXIT
 
 have_nexus=0
 [ -e /dev/nexus ] && have_nexus=1
+
+# Icons are untrusted input: bound the memory of the decoders.
+ulimit -v 1048576 2>/dev/null
 
 # Succeeds when file $1 lists launcher $2 in its first column.
 listed() {
@@ -39,11 +61,6 @@ find_icon() {
 	case $1 in
 		/*) [ -f "$1" ] && echo "$1"; return ;;
 	esac
-	for root in $ICON_DIRS; do
-		for f in "$root/hicolor/scalable/apps/$1.svg" "$root/$1.svg"; do
-			[ -f "$f" ] && { echo "$f"; return; }
-		done
-	done
 	best=
 	bestsize=0
 	for root in $ICON_DIRS; do
@@ -57,17 +74,33 @@ find_icon() {
 		done
 	done
 	if [ -z "$best" ]; then
-		# Other themes: scalable first, then any size.
-		best=$(find $ICON_DIRS \( -name "$1.svg" -o -name "$1.png" \) 2>/dev/null \
+		# Scalable only: iconraw renders SVG.
+		for root in $ICON_DIRS; do
+			for f in "$root"/hicolor/scalable/apps/"$1".svg "$root/$1.svg"; do
+				[ -f "$f" ] && { best=$f; break 2; }
+			done
+		done
+	fi
+	if [ -z "$best" ]; then
+		# Other themes, any size.
+		best=$(find $ICON_DIRS \( -name "$1.png" -o -name "$1.svg" \) 2>/dev/null \
 			| sort -r | head -n1)
 	fi
 	[ -n "$best" ] && echo "$best"
 }
 
+# Raster icon file of launcher $1: a 128x128 PNG drawn at any size.
+raster_file() {
+	echo "$STATE/icons/$(printf %s "$1" | cksum | cut -d' ' -f1).png"
+}
+
 set_icon() {	# launcher icon-file
+	rf=$(raster_file "$1")
+	mkdir -p "$STATE/icons"
+	timeout 10 iconraw "$2" 128 png > "$rf.tmp" && [ -s "$rf.tmp" ] \
+		&& mv "$rf.tmp" "$rf" && seticon "$1" raster "$rf" || rm -f "$rf.tmp"
 	for size in 32 16; do
-		ffmpeg -v error -y -i "$2" -vf "scale=$size:$size:force_original_aspect_ratio=decrease,format=rgba,pad=$size:$size:(ow-iw)/2:(oh-ih)/2:color=0x00000000,format=bgra" \
-			-frames:v 1 -f rawvideo - 2>/dev/null | seticon "$1" $size || return 1
+		timeout 10 iconraw "$2" $size | seticon "$1" $size || return 1
 	done
 }
 
@@ -76,7 +109,16 @@ exec_bin() {
 	first=${1#\"}
 	first=${first%%[ \"]*}
 	case ${first##*/} in
-		env) first=$(printf %s "$1" | awk '{ for (i = 2; i <= NF; i++) if ($i !~ /=/ && $i !~ /^-/) { print $i; exit } }') ;;
+		env) set -- "$(printf %s "$1" | awk '{ for (i = 2; i <= NF; i++) if ($i !~ /=/ && $i !~ /^-/) { s = $i; for (j = i + 1; j <= NF; j++) s = s " " $j; print s; exit } }')"
+			first=${1%% *} ;;
+	esac
+	# "sh script": the script is the program, never the interpreter.
+	case ${first##*/} in
+		sh|dash|bash|python|python3|perl|ruby)
+			script=$(printf %s "$1" | awk '{ for (i = 2; i <= NF; i++) if ($i !~ /^-/) { print $i; exit } }')
+			script=${script#\"}
+			script=${script%\"}
+			first=$script ;;
 	esac
 	bin=$(command -v "$first" 2>/dev/null)
 	[ -f "$bin" ] && readlink -f "$bin"
@@ -86,28 +128,28 @@ exec_bin() {
 set_signature() {
 	# addattr -c writes the value as a string: the flags are written raw.
 	printf '\010\000\000\000' > "$STATE/appflags" || return 1
-	addattr -t string BEOS:APP_SIG "$2" "$1" \
+	addattr -t mime BEOS:APP_SIG "$2" "$1" \
 		&& addattr -f "$STATE/appflags" -c APPF BEOS:APP_FLAGS "$1"
 }
 
 # The signature gets the program as app file, the entry's file types and the
 # icon, in the system MIME database.
-set_types() {	# signature icon-file name program mime-types
+set_types() {	# signature icon-file name program mime-types launcher
 	[ "$1" = - ] && return
 	for size in 32 16; do
-		ffmpeg -v error -y -i "$2" -vf "scale=$size:$size:force_original_aspect_ratio=decrease,format=rgba,pad=$size:$size:(ow-iw)/2:(oh-ih)/2:color=0x00000000,format=bgra" \
-			-frames:v 1 -f rawvideo "$STATE/icon$size.raw" 2>/dev/null
+		timeout 10 iconraw "$2" $size > "$STATE/icon$size.raw"
 	done
+	rf=$(raster_file "$6")
 	old=$IFS
 	IFS=,
 	primary=1
 	for t in $1; do
 		[ -n "$t" ] || continue
 		if [ "$primary" = 1 ]; then
-			setapptype "$t" -d "$3" -l "$4" -t "$5" -i16 "$STATE/icon16.raw" -i32 "$STATE/icon32.raw"
+			setapptype "$t" -d "$3" -l "$4" -t "$5" -i16 "$STATE/icon16.raw" -i32 "$STATE/icon32.raw" -ir "$rf"
 			primary=0
 		else
-			setapptype "$t" -d "$3" -i16 "$STATE/icon16.raw" -i32 "$STATE/icon32.raw"
+			setapptype "$t" -d "$3" -i16 "$STATE/icon16.raw" -i32 "$STATE/icon32.raw" -ir "$rf"
 		fi
 	done
 	IFS=$old
@@ -168,6 +210,11 @@ for dir in $DIRS; do
 		[ -n "$bin" ] && [ -x "$bin" ] || continue
 		case $bin in /system/*) continue ;; esac
 		iconfile=$(find_icon "$icon")
+		if [ -z "$iconfile" ]; then
+			# Icon= names nothing installed: try the desktop file name.
+			base=${desktop##*/}
+			iconfile=$(find_icon "${base%.desktop}")
+		fi
 		forget=0
 		if [ -n "$wd" ] && [ -d "$wd" ]; then
 			# Path=: a small wrapper that starts the program there.
@@ -197,7 +244,7 @@ while IFS='	' read -r launcher desktop iconfile forget sigs mimes title; do
 	have=$(awk -F'\t' -v l="$launcher" '$1 == l { print $3; exit }' "$MANIFEST")
 	havesigs=$(awk -F'\t' -v l="$launcher" '$1 == l { print $4; exit }' "$MANIFEST")
 	want=$iconfile
-	[ -n "$iconfile" ] && [ -f "$iconfile" ] && want="$iconfile $(stat -c %Y "$iconfile")"
+	[ -n "$iconfile" ] && [ -f "$iconfile" ] && want="$iconfile $(stat -c %Y "$iconfile") p"
 	bin=$(readlink -f "$launcher")
 	[ "$sigs" = - ] && sigs=
 	if [ "$have_nexus" = 1 ] && [ -n "$sigs" ]; then
@@ -214,10 +261,11 @@ while IFS='	' read -r launcher desktop iconfile forget sigs mimes title; do
 	fi
 	done_icon=
 	if [ -n "$iconfile" ] && [ -f "$iconfile" ]; then
-		if [ "$have" = "$want" ] && [ "$forget" = 0 ] && [ "$havesigs" = "$sigs" ]; then
+		if [ "$have" = "$want" ] && [ "$forget" = 0 ] && [ "$havesigs" = "$sigs" ] \
+			&& [ -e "/system/data/mime_db/${sigs%%,*}" ]; then
 			done_icon=$want
 		elif [ "$have_nexus" = 1 ] && [ -n "$sigs" ] && set_icon "$bin" "$iconfile"; then
-			set_types "$sigs" "$iconfile" "$title" "$bin" "$mimes"
+			set_types "$sigs" "$iconfile" "$title" "$bin" "$mimes" "$bin"
 			done_icon=$want
 		fi
 	else
@@ -230,6 +278,7 @@ done < "$NEW"
 while IFS='	' read -r launcher desktop rest; do
 	[ -n "$launcher" ] || continue
 	listed "$OUT" "$launcher" && continue
+	rm -f "$(raster_file "$(readlink -f "$launcher" 2>/dev/null)")"
 	if [ -L "$launcher" ] || { [ -f "$launcher" ] \
 		&& grep -q '^# Generated by vos-desktop-sync' "$launcher"; }; then
 		rm -f "$launcher"

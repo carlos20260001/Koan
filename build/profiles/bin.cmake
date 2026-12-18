@@ -2,6 +2,7 @@
 	addattr
 	keystore
 	linkcatkeys
+	collectcatkeys
 	dumpcatalog
 	media_client
 	pc
@@ -65,6 +66,7 @@
 	mimeset
 	mountvolume
 	setmime
+	iconraw
 	seticon
 	setapptype
 	sysinfo

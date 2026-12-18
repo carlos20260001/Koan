@@ -15,6 +15,7 @@
 #include <Entry.h>
 #include <Messenger.h>
 #include <Path.h>
+#include <Screen.h>
 #include <String.h>
 
 #include <web/UrlNormalize.h>
@@ -24,9 +25,16 @@
 #include <web/WebBookmarks.h>
 #include <web/WebSettings.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+
+
+static const float kWindowWidth = 1000;
+static const float kWindowHeight = 700;
+static const float kCascadeX = 60;
+static const float kCascadeY = 45;
 #include <unistd.h>
 
 
@@ -34,29 +42,6 @@ static const char* kSettingsFileName = "settings";
 static const char* kBookmarksFileName = "bookmarks.html";
 static const char* kLastURLKey = "last_session_url";
 static const char* kPackagedExtensionsDir = "/system/data/netplus/extensions";
-
-static std::string
-_SelfPath()
-{
-	char buffer[1024];
-	ssize_t length = readlink("/proc/self/exe", buffer,
-		sizeof(buffer) - 1);
-	if (length <= 0)
-		return std::string();
-	buffer[length] = '\0';
-	return std::string(buffer);
-}
-
-
-static std::string
-_BaseName(const std::string& path)
-{
-	size_t slash = path.rfind('/');
-	if (slash == std::string::npos)
-		return path;
-	return path.substr(slash + 1);
-}
-
 
 static bool
 _LookupInstalled(const char* entryName, InstalledApp* into)
@@ -184,6 +169,9 @@ NetPlusApp::_LoadBookmarks()
 void
 NetPlusApp::ArgvReceived(int32 argc, char** argv)
 {
+	// An installed entry runs its own launcher, which re-runs NetPlus
+	// with --pwa=<id>; a resolved ref never carries the entry's name.
+	bool launchedApp = false;
 	for (int32 i = 1; i < argc; i++) {
 		if (strncmp(argv[i], "--pwa=", 6) == 0) {
 			InstalledApp app;
@@ -194,6 +182,7 @@ NetPlusApp::ArgvReceived(int32 argc, char** argv)
 				fPwa.startUrl = app.startUrl;
 				fPwa.display = app.display;
 				fPwa.iconPath = app.iconPath;
+				launchedApp = true;
 			}
 			continue;
 		}
@@ -202,9 +191,14 @@ NetPlusApp::ArgvReceived(int32 argc, char** argv)
 		// A link opened while running (e.g. /bin/open) gets a window.
 		if (fReady)
 			OpenWindow(argv[i], fSettings->PrivateBrowsing());
-		else if (fStartupURL.IsEmpty())
-			fStartupURL = argv[i];
+		else
+			fStartupURLs.Add(argv[i]);
 	}
+
+	// A fresh launch has these arguments before ReadyToRun and opens its
+	// window there; a second entry while running has to open one here.
+	if (launchedApp && fReady)
+		OpenWindow(fPwa.startUrl.c_str(), false, &fPwa);
 }
 
 
@@ -233,24 +227,27 @@ NetPlusApp::MessageReceived(BMessage* message)
 void
 NetPlusApp::RefsReceived(BMessage* message)
 {
-	// The Deskbar entry launches by refs: the symlink's name is the
-	// installed app's name.
+	// An installed entry launches with --pwa=; a ref only still names
+	// the app when the entry file itself is handed over, e.g. dropped.
+	// Anything else is a document.
 	entry_ref ref;
 	if (message->FindRef("refs", &ref) != B_OK)
 		return;
 
 	InstalledApp app;
 	if (!_LookupInstalled(ref.name, &app)) {
-		// A document (an .html file): open it as a file URL.
-		BPath path(&ref);
+		// A document (an .html file): open it as a file URL. Resolve a
+		// link so the page's relative resources load from its real folder.
+		BEntry entry(&ref, true);
+		BPath path(&entry);
 		if (path.InitCheck() != B_OK)
 			return;
 		BString url("file://");
 		url << path.Path();
 		if (fReady)
 			OpenWindow(url.String(), fSettings->PrivateBrowsing());
-		else if (fStartupURL.IsEmpty())
-			fStartupURL = url;
+		else
+			fStartupURLs.Add(url);
 		return;
 	}
 
@@ -271,6 +268,9 @@ NetPlusApp::RefsReceived(BMessage* message)
 void
 NetPlusApp::ReadyToRun()
 {
+	// Put back the Deskbar menu an older install had taken over.
+	DeskbarEntry::MigrateLegacyEntries();
+
 	_CreateDirs();
 	_LoadSettings();
 	_LoadBookmarks();
@@ -289,27 +289,35 @@ NetPlusApp::ReadyToRun()
 	// events through the app so they arrive once, not once per window.
 	BWebView::SetDownloadTarget(BMessenger(this));
 
-	if (!fPwa.installed) {
-		// A menu symlink launch delivers argv[0] as the link path.
-		InstalledApp app;
-		std::string base = _BaseName(_SelfPath());
-		if (!base.empty() && _LookupInstalled(base.c_str(), &app)) {
-			fPwa.installed = true;
-			fPwa.id = app.id;
-			fPwa.name = app.name;
-			fPwa.startUrl = app.startUrl;
-			fPwa.display = app.display;
-			fPwa.iconPath = app.iconPath;
-		}
-	}
-
+	// An installed entry is identified through --pwa= in ArgvReceived,
+	// which runs first; argv[0] and refs here are the resolved binary
+	// and carry no entry name to recover.
 	fReady = true;
 	if (fPwa.installed) {
 		OpenWindow(fPwa.startUrl.c_str(), false, &fPwa);
 		return;
 	}
 
-	const char* url = fStartupURL.String();
+	int32 count = fStartupURLs.CountStrings();
+	if (count > 0) {
+		// Several URLs cascade as one group centred on screen, the last
+		// one in front; tabs and toolbars of the others stay visible.
+		BRect screen = BScreen().Frame();
+		float width = kWindowWidth + (count - 1) * kCascadeX;
+		float height = kWindowHeight + (count - 1) * kCascadeY;
+		BPoint where(std::max(screen.left + 8, screen.left
+				+ (screen.Width() - width) / 2),
+			std::max(screen.top + 32, screen.top
+				+ (screen.Height() - height) / 2));
+		for (int32 i = 0; i < count; i++) {
+			OpenWindow(fStartupURLs.StringAt(i).String(),
+				fSettings->PrivateBrowsing(), NULL, count > 1 ? &where : NULL);
+			where += BPoint(kCascadeX, kCascadeY);
+		}
+		return;
+	}
+
+	const char* url = "";
 	BString restoreURL;
 	if (url[0] == '\0' && fSettings->RestoreSession()) {
 		auto it = fSettings->Values().find(kLastURLKey);
@@ -324,12 +332,17 @@ NetPlusApp::ReadyToRun()
 
 void
 NetPlusApp::OpenWindow(const char* url, bool privateWindow,
-	const PwaLaunchInfo* pwa)
+	const PwaLaunchInfo* pwa, const BPoint* where)
 {
-	BRect frame(100, 100, 1100, 800);
+	BRect frame(0, 0, kWindowWidth, kWindowHeight);
+	if (where != NULL)
+		frame.OffsetTo(*where);
+	else {
+		int32 step = fWindowCount % 8;
+		frame.OffsetTo(100 + step * kCascadeX, 100 + step * kCascadeY);
+	}
 	MainWindow* window = new MainWindow(frame, url, privateWindow, pwa);
-	// later windows keep their cascade offset
-	if (fWindowCount == 0 && pwa == NULL)
+	if (fWindowCount == 0 && pwa == NULL && where == NULL)
 		window->CenterOnScreen();
 	fWindowCount++;
 	window->Show();
@@ -343,6 +356,53 @@ NetPlusApp::WindowClosed(MainWindow* window)
 	fWindowCount--;
 	if (fWindowCount <= 0)
 		be_app->PostMessage(B_QUIT_REQUESTED);
+}
+
+
+int32_t
+NetPlusApp::CountBrowserWindows() const
+{
+	int32_t count = 0;
+	for (int32 i = 0; i < CountWindows(); i++) {
+		BWindow* window = WindowAt(i);
+		if (window != NULL && dynamic_cast<MainWindow*>(window) != NULL)
+			count++;
+	}
+	return count;
+}
+
+
+const char*
+NetPlusApp::BrowserWindowURLAt(int32_t index) const
+{
+	int32_t current = 0;
+	for (int32 i = 0; i < CountWindows(); i++) {
+		BWindow* window = WindowAt(i);
+		if (window == NULL)
+			continue;
+		MainWindow* main = dynamic_cast<MainWindow*>(window);
+		if (main == NULL || current++ != index)
+			continue;
+		return main->CurrentURL();
+	}
+	return "";
+}
+
+
+const char*
+NetPlusApp::BrowserWindowTitleAt(int32_t index) const
+{
+	int32_t current = 0;
+	for (int32 i = 0; i < CountWindows(); i++) {
+		BWindow* window = WindowAt(i);
+		if (window == NULL)
+			continue;
+		MainWindow* main = dynamic_cast<MainWindow*>(window);
+		if (main == NULL || current++ != index)
+			continue;
+		return main->CurrentTitle();
+	}
+	return "";
 }
 
 

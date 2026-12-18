@@ -39,6 +39,9 @@ All rights reserved.
 #include <Resources.h>
 #include <Entry.h>
 
+#include <map>
+#include <utility>
+
 #include "LockingList.h"
 #include "SettingsHandler.h"
 #include "Utilities.h"
@@ -215,6 +218,10 @@ private:
 
 	void _UnmountVolume(BMessage* message);
 	void _HandleUnmountVolumeReply(const BMessage* message);
+	void _RemoveVolumePoses(dev_t device);
+	void _SendUnmountRequestLater(const BMessage& request);
+
+	std::map<dev_t, std::pair<BMessage, int32> > fUnmountRetries;
 
 	BInfoWindow* FindInfoWindow(const node_ref*) const;
 

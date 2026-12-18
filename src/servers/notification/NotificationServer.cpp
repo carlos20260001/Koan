@@ -26,9 +26,12 @@
 #include <Roster.h>
 #include <systemd/sd-bus.h>
 
+#include "AccessibilitySettings.h"
 #include "NotificationInterface.h"
 #include "NotificationWindow.h"
 
+
+static const uint32 kMsgSyncSettings = 'a11y';
 
 struct NotificationClosedEvent {
 	uint32 id;
@@ -53,13 +56,17 @@ NotificationServer::NotificationServer(status_t& error)
 	fBusThread(-1),
 	fBus(NULL),
 	fClosedEventPort(-1),
-	fNextNotificationID(1)
+	fNextNotificationID(1),
+	fSettingsRunner(NULL),
+	fMonoApplied(false)
 {
 }
 
 
 NotificationServer::~NotificationServer()
 {
+	delete fSettingsRunner;
+
 	fRunning.store(false);
 	if (fBusThread >= 0) {
 		status_t result;
@@ -79,6 +86,12 @@ NotificationServer::ReadyToRun()
 	fWindow = new NotificationWindow();
 	if (fWindow == NULL)
 		fprintf(stderr, "notification_server: could not create notification window\n");
+
+	// The mono downmix is a PipeWire module owned by the process that
+	// loads it, so this long-lived server holds it for the session.
+	BMessage tick(kMsgSyncSettings);
+	fSettingsRunner = new BMessageRunner(BMessenger(this), &tick, 1000000);
+	_SyncMonoAudio();
 
 	fClosedEventPort = create_port(64, "notification_dbus_events");
 	if (fClosedEventPort < B_OK) {
@@ -106,6 +119,29 @@ NotificationServer::ReadyToRun()
 		wait_for_thread(fBusThread, &result);
 		fBusThread = -1;
 	}
+}
+
+
+void
+NotificationServer::_SyncMonoAudio()
+{
+	accessibility_settings settings;
+	accessibility_load_settings(settings);
+	if (settings.mono_audio == fMonoApplied)
+		return;
+
+	if (settings.mono_audio) {
+		BMediaGraph* graph = BMediaGraph::Instance();
+		media_client_id id = 0;
+		if (graph == NULL || graph->GetDefaultAudioOutput(&id) != B_OK
+			|| id == 0 || graph->SetDeviceMono(id, true) != B_OK)
+			return;	// retried on the next tick
+	} else {
+		BMediaGraph* graph = BMediaGraph::Instance();
+		if (graph == NULL || graph->SetDeviceMono(0, false) != B_OK)
+			return;
+	}
+	fMonoApplied = settings.mono_audio;
 }
 
 
@@ -174,6 +210,10 @@ NotificationServer::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case kMsgSyncSettings:
+			_SyncMonoAudio();
+			break;
+
 		case kNotificationMessage:
 		{
 			if (fWindow == NULL) {
@@ -183,12 +223,13 @@ NotificationServer::MessageReceived(BMessage* message)
 				return;
 			}
 
-			// Emit a sound for this event
+			// Emit a sound unless accessibility visual alerts replace it.
 			// Progress notifications only emit a sound if the visible percentage changed
 			int32 type = 0;
 			if (message->FindInt32("_type", &type) == B_OK) {
 				if (type < (int32)(sizeof(kSoundNames) / sizeof(const char*))
-					&& type != B_PROGRESS_NOTIFICATION)
+					&& type != B_PROGRESS_NOTIFICATION
+					&& !accessibility_visual_alerts_enabled())
 					system_beep(kSoundNames[type]);
 			}
 

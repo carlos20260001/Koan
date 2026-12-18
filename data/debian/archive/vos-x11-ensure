@@ -1,0 +1,24 @@
+#!/bin/sh
+# Runs after every dpkg run. An installed Qt program gets the native platform
+# plugin; without it Qt falls back to xcb.
+[ -d /run/systemd/system ] || exit 0
+installed() {
+	dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'install ok installed'
+}
+available() {
+	apt-cache policy "$1" 2>/dev/null | grep -q 'Candidate: [^(]'
+}
+want=
+qt() {
+	! installed "$1" || installed "$2" && return
+	available "$2" && want="$want $2"
+}
+qt libqt6gui6 qt6-vos-plugin
+qt libqt5gui5t64 qt5-vos-plugin
+qt libqt5gui5 qt5-vos-plugin
+[ -n "$want" ] || exit 0
+systemctl is-active --quiet vos-x11-ensure.service 2>/dev/null && exit 0
+# the hook runs under apt's dpkg lock: install from a detached unit that waits for it
+systemd-run --no-block --collect --quiet --unit=vos-x11-ensure \
+	apt-get -o DPkg::Lock::Timeout=600 install -y --no-install-recommends $want
+exit 0

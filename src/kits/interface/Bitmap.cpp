@@ -1328,14 +1328,23 @@ BBitmap::_InitObject(BRect bounds, color_space colorSpace, uint32 flags,
 		size_t size = bytesPerRow * (bounds.IntegerHeight() + 1);
 
 		if ((flags & B_BITMAP_NO_SERVER_LINK) != 0) {
-			fBasePointer = (uint8*)malloc(size);
-			if (fBasePointer) {
+			// With an area, the bits are the caller's, mapped here.
+			area_info info;
+			if (area >= B_OK && get_area_info(area, &info) == B_OK
+					&& areaOffset + size <= info.size) {
+				fBasePointer = (uint8*)info.address + areaOffset;
+				fArea = area;
+			} else if (area < B_OK)
+				fBasePointer = (uint8*)malloc(size);
+			else
+				error = B_BAD_VALUE;
+			if (error == B_OK && fBasePointer) {
 				fSize = size;
 				fColorSpace = colorSpace;
 				fBounds = bounds;
 				fBytesPerRow = bytesPerRow;
 				fFlags = flags;
-			} else
+			} else if (error == B_OK)
 				error = B_NO_MEMORY;
 		} else {
 			BPrivate::AppServerLink link;
@@ -1411,10 +1420,12 @@ BBitmap::_InitObject(BRect bounds, color_space colorSpace, uint32 flags,
 					if (error == B_OK)
 						fBasePointer += fAreaOffset;
 
-					if ((allocationFlags & kFramebuffer) != 0) {
+					if ((allocationFlags & (kFramebuffer | kGbm)) != 0) {
 						// The base pointer will now point to an overlay_client_data
 						// structure bytes per row might be modified to match
-						// hardware constraints
+						// hardware constraints. For kGbm the area maps the
+						// dma-buf pages of the buffer object directly, and the
+						// device supplied stride may exceed the format minimum.
 						link.Read<int32>(&bytesPerRow);
 						size = bytesPerRow * (bounds.IntegerHeight() + 1);
 					}
@@ -1504,7 +1515,9 @@ BBitmap::_CleanUp()
 		return;
 
 	if ((fFlags & B_BITMAP_NO_SERVER_LINK) != 0) {
-		free(fBasePointer);
+		if (fArea < B_OK)
+			free(fBasePointer);
+		fArea = -1;
 	} else if (fServerToken != -1) {
 		// During shutdown, app_server connection may be gone. Check be_app
 		// to detect shutdown and skip cleanup if needed.

@@ -37,6 +37,9 @@
 
 #include <MediaGraphPrivate.h>
 
+#include <FlexibleLabels.h>
+
+#include "CameraSectionView.h"
 #include "DeviceListView.h"
 #include "DeviceMixerView.h"
 #include "HardwareSectionView.h"
@@ -66,6 +69,7 @@ MediaWindow::MediaWindow(BRect frame, int32 initialSection)
 	fStreamsView(NULL),
 	fHardwareView(NULL),
 	fSoundsView(NULL),
+	fCameraView(NULL),
 	fStatusLabel(NULL),
 	fWatchingPipeWire(false),
 	fWatchRetryRunner(NULL)
@@ -78,6 +82,10 @@ MediaWindow::MediaWindow(BRect frame, int32 initialSection)
 	fContentPane->SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
 	fCards = new BCardLayout();
 	fContentPane->SetLayout(fCards);
+	// Sections are built on first use; a floor keeps the window from
+	// growing as each one is opened.
+	const float scale = be_plain_font->Size() / 12.0f;
+	fContentPane->SetExplicitMinSize(BSize(560 * scale, 400 * scale));
 
 	BLayoutBuilder::Group<>(this, B_HORIZONTAL)
 		.SetInsets(B_USE_WINDOW_SPACING)
@@ -104,6 +112,7 @@ MediaWindow::MediaWindow(BRect frame, int32 initialSection)
 			new BMessage(kMsgRetryWatch), 2000000);
 	}
 
+	MakeLabelsFlexible(this);
 	if (frame == BRect(100, 100, 880, 580))
 		CenterOnScreen();
 }
@@ -146,6 +155,8 @@ MediaWindow::_BuildSidebar()
 	fSidebarSections.push_back(kOutputSection);
 	fSidebar->AddItem(new BStringItem(B_TRANSLATE("Input")));
 	fSidebarSections.push_back(kInputSection);
+	fSidebar->AddItem(new BStringItem(B_TRANSLATE("Camera")));
+	fSidebarSections.push_back(kCameraSection);
 	fSidebar->AddItem(new BStringItem(B_TRANSLATE("Application volumes")));
 	fSidebarSections.push_back(kStreamsSection);
 	fSidebar->AddItem(new BStringItem(B_TRANSLATE("Hardware")));
@@ -171,6 +182,7 @@ MediaWindow::_BuildSidebar()
 	fSidebar->Select(0);
 
 	fStatusLabel = new BStringView("status", "");
+	MakeLabelFlexible(fStatusLabel);
 }
 
 
@@ -188,6 +200,10 @@ void
 MediaWindow::_ShowSection(Section s)
 {
 	BView* section = NULL;
+
+	// The camera is open only while its section is shown.
+	if (s != kCameraSection && fCameraView != NULL)
+		fCameraView->Deactivate();
 
 	switch (s) {
 		case kOutputSection:
@@ -263,6 +279,12 @@ MediaWindow::_ShowSection(Section s)
 				fSoundsView = new SoundsSectionView();
 			section = fSoundsView;
 			break;
+
+		case kCameraSection:
+			if (fCameraView == NULL)
+				fCameraView = new CameraSectionView();
+			section = fCameraView;
+			break;
 	}
 
 	if (section == NULL)
@@ -271,7 +293,11 @@ MediaWindow::_ShowSection(Section s)
 	// Sections stay as cards: the pane keeps the largest one's minimum.
 	if (section->Parent() == NULL)
 		fCards->AddView(section);
+	MakeLabelsFlexible(section);
 	fCards->SetVisibleItem(fCards->IndexOfView(section));
+
+	if (s == kCameraSection)
+		fCameraView->Activate();
 
 	fCurrentSection = section;
 	fShownSection = s;
@@ -311,6 +337,8 @@ MediaWindow::_OnPipeWireChanged(uint32 what, uint32 deviceId)
 
 	if (fHardwareView != NULL)
 		fHardwareView->NotifyChanged(what, deviceId);
+	if (fCameraView != NULL)
+		fCameraView->NotifyChanged();
 }
 
 
@@ -442,6 +470,8 @@ MediaWindow::MessageReceived(BMessage* msg)
 bool
 MediaWindow::QuitRequested()
 {
+	if (fCameraView != NULL)
+		fCameraView->Deactivate();
 	be_app->PostMessage(B_QUIT_REQUESTED);
 	return true;
 }

@@ -51,6 +51,11 @@ struct modeset_dev {
 	uint32_t        render_fb;
 #endif
 
+	/* XRGB8888 modifiers the primary plane takes; scanout buffers of the
+	   gbm path are allocated from them when present. */
+	uint64_t *scanout_mods;
+	uint32_t scanout_mod_count;
+
 	uint32_t cursor_handle;
 	uint32_t cursor_fb;
 	uint32_t cursor_w;
@@ -70,7 +75,18 @@ extern "C"
 #endif
 
 struct modeset_dev* get_dev();
+struct modeset_dev* get_dev_for(int fd);
 const drmModeModeInfo* modeset_pick_mode(int fd, drmModeConnector *conn);
+
+/* Set in the type of modes made here, never read from the kernel. */
+#define MODESET_TYPE_SYNTH	(1u << 30)
+#define MODESET_SYNTH_MAX	8
+/* Standard modes (CVT) an EDID-less connector lacks; returns the count. */
+int modeset_synth_modes(int fd, drmModeConnector *conn,
+			     drmModeModeInfo *out, int max);
+/* Atomic TEST_ONLY of a mode on a crtc; 0 if it passes or cannot be tested. */
+int modeset_test_mode(int fd, uint32_t connector, uint32_t crtc,
+			     const drmModeModeInfo *mode);
 int modeset_find_crtc(int fd, drmModeRes *res, drmModeConnector *conn,
 			     struct modeset_dev *dev);
 int modeset_create_fb(int fd, struct modeset_dev *dev);

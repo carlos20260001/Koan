@@ -16,6 +16,7 @@
 #include "AppFontManager.h"
 #include "ClientMemoryAllocator.h"
 #include "MessageLooper.h"
+#include "ProfileMessageSupport.h"
 #include "ServerFont.h"
 
 #include <ObjectList.h>
@@ -30,6 +31,7 @@ class BMessage;
 class BList;
 class Desktop;
 class DrawingEngine;
+class HWInterface;
 class ServerPicture;
 class ServerCursor;
 class ServerBitmap;
@@ -84,6 +86,10 @@ public:
 
 			ServerBitmap*		GetBitmap(int32 token) const;
 
+			// Swap chain budget: 2 chains of 4 screen sized buffers.
+			bool				ReserveSwapChain(size_t bytes, bool newChain);
+			void				ReleaseSwapChain(size_t bytes, bool chain);
+
 			ServerPicture*		CreatePicture(
 									const ServerPicture* original = NULL);
 			ServerPicture*		GetPicture(int32 token) const;
@@ -103,6 +109,8 @@ private:
 	virtual	void				_DispatchMessage(int32 code,
 									BPrivate::LinkReceiver& link);
 	virtual	void				_MessageLooper();
+			// Screen lock held.
+			HWInterface*		_ScreenInterface(int32 id) const;
 			status_t			_CreateWindow(int32 code,
 									BPrivate::LinkReceiver& link,
 									port_id& clientReplyPort);
@@ -120,6 +128,7 @@ private:
 	typedef std::map<int32, BReference<ServerPicture> > PictureMap;
 
 			port_id				fMessagePort;
+			ReplyStats			fReplyStats;
 			port_id				fClientReplyPort;
 									// our BApplication's event port
 
@@ -149,6 +158,8 @@ private:
 			// they quit.
 	mutable	BLocker				fMapLocker;
 			BitmapMap			fBitmapMap;
+			size_t				fSwapChainBytes;
+			int32				fSwapChainCount;
 			PictureMap			fPictureMap;
 
 			BReference<ServerCursor>
