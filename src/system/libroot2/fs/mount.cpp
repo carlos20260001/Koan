@@ -409,6 +409,8 @@ fs_unmount_volume(const char* path, uint32 flags)
 		umountFlags |= MNT_FORCE;
 
 	int ret = umount2(path, umountFlags);
+#ifdef NEXUS_VREF_REVOKE_MOUNT
+	// Not in the nexus Koan pins; see _kern_open_query().
 	if (ret < 0 && errno == EBUSY) {
 		// Node refs on the volume pin it; unmounting invalidates them.
 		int nmfd = BKernelPrivate::Team::GetNodeMonitorDescriptor();
@@ -416,6 +418,7 @@ fs_unmount_volume(const char* path, uint32 flags)
 		if (nmfd >= 0 && ioctl(nmfd, NEXUS_VREF_REVOKE_MOUNT, &req) >= 0)
 			ret = umount2(path, umountFlags);
 	}
+#endif
 	if (ret < 0) {
 		int err = errno;
 

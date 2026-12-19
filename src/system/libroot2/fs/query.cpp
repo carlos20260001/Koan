@@ -82,6 +82,16 @@ _kern_open_query(dev_t device, const char* query, size_t queryLength,
 	if (query == NULL || queryLength == 0)
 		return B_BAD_VALUE;
 
+#ifndef NEXUS_VREF_REVOKE_MOUNT
+	// Koan pins nexus before its index rework (whose rebuild walk overflows
+	// the kernel stack). That nexus answers no queries and has no device
+	// field; NEXUS_VREF_REVOKE_MOUNT came in the same series.
+	(void)device;
+	(void)flags;
+	(void)port;
+	(void)token;
+	return B_NOT_SUPPORTED;
+#else
 	int nmfd = BKernelPrivate::Team::GetNodeMonitorDescriptor();
 	if (nmfd < 0)
 		return B_NO_INIT;
@@ -107,6 +117,7 @@ _kern_open_query(dev_t device, const char* query, size_t queryLength,
 		return map_query_errno(errno);
 
 	return ret;
+#endif
 }
 
 
