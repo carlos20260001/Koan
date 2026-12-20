@@ -20,7 +20,7 @@ slate. The brand sheet these were taken from is
 | Place | What changed | Source |
 | --- | --- | --- |
 | Deskbar menu button | mark and wordmark instead of Haiku's feather; a light-text variant on dark panels; centred instead of cut off at the bottom | `src/apps/deskbar/icons.rdef` (`R_LeafLogoBitmap`, `R_LeafLogoDarkBitmap`), `BarMenuBar.cpp`, `BarMenuTitle.cpp` |
-| Desktop | the air/OS hills picture, scaled to fill, with outlined icon labels; installed for a new desktop and for one still set to Haiku's default logo (which air/OS does not ship) | `data/artwork/airos/airos-desktop.tga`, `src/kits/tracker/TrackerInitialState.cpp`, `build/jam/packages/Haiku` |
+| Desktop | the Koan beach picture, scaled to fill, with outlined icon labels; installed for a new desktop and for one still set to Haiku's default logo (which air/OS does not ship) | `data/artwork/airos/airos-desktop.svg` (source) rasterized to `airos-desktop.tga` by `tools/airos-branding/generate.py`, `src/kits/tracker/TrackerInitialState.cpp`, `build/jam/packages/Haiku` |
 | Boot screen | the air/OS logo above the stage icons; the boot disk stage icon carries the mark | `headers/private/kernel/boot/images-airos.h` (selected in `images.h` for every non-official build), `data/artwork/boot_splash/airos_splash_*.png` |
 | Boot volume on the Desktop | Haiku's hard disk with the mark where the leaf (or, in development builds, the bug) was | `src/kits/tracker/TrackerIcons.rdef` (`R_BootVolumeIcon`) |
 | `/boot/system` folder | folder with the mark instead of the leaf | `TrackerIcons.rdef` (`R_BeosFolderIcon`) |

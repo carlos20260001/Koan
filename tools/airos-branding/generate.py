@@ -4,7 +4,8 @@
 Usage (from anywhere):
 	python3 tools/airos-branding/generate.py [--boot-screen-tool PATH]
 
-Needs Python 3 with pycairo, Pillow and numpy.  --boot-screen-tool is the
+Needs Python 3 with pycairo, Pillow, numpy and librsvg's GObject bindings
+(gir1.2-rsvg-2.0) for the desktop picture.  --boot-screen-tool is the
 host build of src/tools/generate_boot_screen (jam '<build>generate_boot_screen');
 without it the boot screen PNGs are written but
 headers/private/kernel/boot/images-airos.h is left alone.
@@ -34,7 +35,6 @@ import icons
 import lockups
 import rdef
 import tga
-import wallpaper
 
 CLOUD_TEXT = (0xF6, 0xF3, 0xEA)
 
@@ -180,7 +180,19 @@ def boot_screen(tool):
 
 
 def desktop():
-	img = wallpaper.render(1920, 1080, None, dither=False)
+	# The desktop picture is drawn as an SVG (data/artwork/airos/
+	# airos-desktop.svg); rasterize it at 1920x1080 with its own
+	# preserveAspectRatio, since Tracker can only load the TGA everywhere.
+	import gi
+	gi.require_version('Rsvg', '2.0')
+	from gi.repository import Rsvg
+	W, H = 1920, 1080
+	handle = Rsvg.Handle.new_from_file(path('data/artwork/airos/airos-desktop.svg'))
+	surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, W, H)
+	viewport = Rsvg.Rectangle()
+	viewport.x, viewport.y, viewport.width, viewport.height = 0, 0, W, H
+	handle.render_document(cairo.Context(surface), viewport)
+	img = Image.open(io.BytesIO(png_bytes(surface))).convert('RGB')
 	tga.write_rle(path('data/artwork/airos/airos-desktop.tga'), img)
 	print('wrote data/artwork/airos/airos-desktop.tga')
 	preview = img.resize((960, 540), Image.LANCZOS)
