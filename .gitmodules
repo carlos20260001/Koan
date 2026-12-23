@@ -85,3 +85,8 @@
 	shallow = true
 	path = 3rdparty/airos-apps/developer/figcraft
 	url = https://github.com/airos-works/figcraft.git
+[submodule "3rdparty/airos-apps/internet/summit"]
+	path = 3rdparty/airos-apps/internet/summit
+	url = https://github.com/carlos20260001/summit.git
+	branch = koan
+	shallow = true

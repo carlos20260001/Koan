@@ -1454,6 +1454,35 @@ job queue and workers (3 per CPU; `launch.jobs=N` caps them);
       parsed and not applied by design (isolation is gVisor's), see
       `docs/koan/LAUNCH-DAEMON-UNITS.md` "Security"
 
+### M17 - Summit, air/OS's web browser, native (user, 2026-12-23)
+Summit (`airos-works/summit`, MIT, by jmgasper) is a submodule at
+`3rdparty/airos-apps/internet/summit`, tracking `carlos20260001/summit`
+branch `koan` (= `main` + Koan patches; merge `main` into `koan` before
+moving the pointer, as with Nexus). The user chose its native interface
+(`src/ui`, `src/main.cpp`: 270 Be API files) on WebKit's Haiku port
+(`engine/patches/0001-haiku-port.patch`, 2798 files, against upstream
+WebKit `0a0eae4697` and haikuwebkit `295ca3199a`), built on Linux against
+libbe/libroot2 with CMake, not Summit's Linux build (WPE + GTK/Qt, which
+would need X11 through yserver). `src/core` (browser logic, 260 files) is
+plain C++20 shared with every platform.
+- [x] P0 submodule, fork, this plan
+- [ ] P1 `summit_core` and its unit tests build and pass in the build
+      container (OpenSSL, C++20; the Linux tests of the top `CMakeLists.txt`)
+- [ ] P2 engine: `tools/prepare-webkit.py` source tree in the build tree;
+      `PORT=Haiku` on Linux: WTF/JSC first (`OS(LINUX)` is set, not
+      `OS(HAIKU)`: split each `OS(HAIKU)` into what needs the Haiku kernel
+      (areas, `get_system_info`, `system_time`: libroot2 has most) and what is
+      the Be API), then WebCore (Curl network, Cairo/Skia, Media Kit media),
+      then WebKit2 (its IPC over Haiku ports/BMessenger runs on Nexus ports)
+- [ ] P3 the browser: `Summit` against libbe on CMake (`src/ui` uses
+      `WebKitView`, `WebKitContext`, `WebKitEmbedding`, `WebKitInfo`,
+      `WebKitDiagnostics`, `WebKitInspector`, `WebKitExtensionPermission`),
+      installed with its resources, Deskbar entry, default browser
+- [ ] P4 QEMU: pages, video, WebGL through Zink (M11), high-density screens
+- Constraints: the WebKit build needs ~40 GB and hours per arch (the host
+  had 30 GB free on 2026-12-23); air/OS-only bits (`B_DIRECT_DEVICE_PIXELS`,
+  NVDEC/MPP decoders, BLE) come after P4
+
 ### Not started (later milestones)
 - WebKit (HaikuWebKit, for WebPositive; skipped behind a guard in M9 W4) and
   Koan's decorators (the Wayland server is M14, on Smithay)
