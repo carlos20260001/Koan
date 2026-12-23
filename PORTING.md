@@ -1466,8 +1466,10 @@ libbe/libroot2 with CMake, not Summit's Linux build (WPE + GTK/Qt, which
 would need X11 through yserver). `src/core` (browser logic, 260 files) is
 plain C++20 shared with every platform.
 - [x] P0 submodule, fork, this plan
-- [ ] P1 `summit_core` and its unit tests build and pass in the build
-      container (OpenSSL, C++20; the Linux tests of the top `CMakeLists.txt`)
+- [x] P1 `summit_core` and its unit tests build and pass in the build
+      container (OpenSSL, C++20; the Linux tests of the top `CMakeLists.txt`):
+      unchanged `koan` = `main` `8940d12`, Release, ctest 96/96 passed
+      (2026-12-23; not yet wired into Koan's CMake)
 - [ ] P2 engine: `tools/prepare-webkit.py` source tree in the build tree;
       `PORT=Haiku` on Linux: WTF/JSC first (`OS(LINUX)` is set, not
       `OS(HAIKU)`: split each `OS(HAIKU)` into what needs the Haiku kernel
