@@ -276,6 +276,22 @@ resolve_user_groups(gid_t** _groups, int* _count)
 			count = 1;
 		}
 	}
+	// Without logind nobody gives the seat's user the sound devices (its
+	// uaccess ACLs): the session's programs get the audio group instead,
+	// or PipeWire finds no sound card at all.
+	if (access("/run/systemd/system", F_OK) != 0) {
+		struct group* audio = getgrnam("audio");
+		bool member = audio == NULL;
+		for (int i = 0; !member && i < count; i++)
+			member = groups[i] == audio->gr_gid;
+		if (!member) {
+			gid_t* grown = (gid_t*)realloc(groups, (count + 1) * sizeof(gid_t));
+			if (grown != NULL) {
+				groups = grown;
+				groups[count++] = audio->gr_gid;
+			}
+		}
+	}
 	*_groups = groups;
 	*_count = count;
 	return true;
@@ -347,6 +363,98 @@ start_session_bus(const char* runtimeDir)
 		usleep(20000);
 	printf("janus_session: session bus for %s at %s (pid %d)\n", sUserName,
 		socketPath, (int)pid);
+}
+
+
+// The sound server: on the systemd boot the user manager starts PipeWire
+// and WirePlumber (vos-session-boot); here the session does. The Media
+// Kit's PipeWire add-on, the volume applet and Sound Card all talk to it.
+static pid_t sAudioPids[3] = { -1, -1, -1 };
+
+
+static pid_t
+start_session_daemon(const char* path, const char* runtimeDir)
+{
+	if (access(path, X_OK) != 0)
+		return -1;
+
+	gid_t* groups = NULL;
+	int groupCount = 0;
+	if (!resolve_user_groups(&groups, &groupCount))
+		return -1;
+
+	char bus[160];
+	snprintf(bus, sizeof(bus), "unix:path=%s/bus", runtimeDir);
+
+	pid_t pid = fork();
+	if (pid == 0) {
+		if (!drop_to_user(groups, groupCount))
+			_exit(126);
+		setenv("XDG_RUNTIME_DIR", runtimeDir, 1);
+		setenv("DBUS_SESSION_BUS_ADDRESS", bus, 1);
+		setenv("HOME", sUserHome, 1);
+		setenv("USER", sUserName, 1);
+		setenv("LOGNAME", sUserName, 1);
+		const char* name = strrchr(path, '/') + 1;
+		execl(path, name, (char*)NULL);
+		_exit(127);
+	}
+	free(groups);
+	if (pid < 0) {
+		fprintf(stderr, "janus_session: %s: fork: %s\n", path,
+			strerror(errno));
+	}
+	return pid;
+}
+
+
+static void
+start_audio_daemons(const char* runtimeDir)
+{
+	char socketPath[128];
+	snprintf(socketPath, sizeof(socketPath), "%s/pipewire-0", runtimeDir);
+	if (access(socketPath, F_OK) == 0)
+		return;
+
+	sAudioPids[0] = start_session_daemon("/usr/bin/pipewire", runtimeDir);
+	if (sAudioPids[0] <= 0)
+		return;
+	// WirePlumber and the Media Kit connect at once; wait for the socket.
+	for (int i = 0; i < 100 && access(socketPath, F_OK) != 0; i++)
+		usleep(20000);
+	sAudioPids[1] = start_session_daemon("/usr/bin/wireplumber", runtimeDir);
+	// What programs written for PulseAudio play to.
+	sAudioPids[2] = start_session_daemon("/usr/bin/pipewire-pulse",
+		runtimeDir);
+	printf("janus_session: sound server for %s (pids %d %d %d)\n",
+		sUserName, (int)sAudioPids[0], (int)sAudioPids[1],
+		(int)sAudioPids[2]);
+}
+
+
+static void
+stop_audio_daemons()
+{
+	for (int i = 2; i >= 0; i--) {
+		if (sAudioPids[i] <= 0)
+			continue;
+		kill(sAudioPids[i], SIGTERM);
+		waitpid(sAudioPids[i], NULL, 0);
+		sAudioPids[i] = -1;
+	}
+}
+
+
+static bool
+forget_audio_daemon(pid_t pid)
+{
+	for (int i = 0; i < 3; i++) {
+		if (sAudioPids[i] == pid) {
+			sAudioPids[i] = -1;
+			return true;
+		}
+	}
+	return false;
 }
 
 
@@ -429,6 +537,7 @@ setup_session_without_logind()
 		return;
 	}
 	start_session_bus(runtimeDir);
+	start_audio_daemons(runtimeDir);
 }
 
 
@@ -2249,6 +2358,7 @@ teardown_and_exit()
 		libseat_close_seat(sSeat);
 		sSeat = NULL;
 	}
+	stop_audio_daemons();
 	stop_session_bus();
 	close_pam_session();
 	remove_own_session_cgroup();
@@ -2532,6 +2642,8 @@ daemon_loop()
 				sSessionBusPid = -1;
 				continue;
 			}
+			if (forget_audio_daemon(reaped))
+				continue;
 			// A zero exit is the registrar's logout quit dance; only
 			// deaths earn a supervised restart.
 			if (invalidate_app_by_pid(reaped, name, sizeof(name))
