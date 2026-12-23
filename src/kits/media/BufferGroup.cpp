@@ -130,8 +130,6 @@ BBufferGroup::~BBufferGroup()
 	CALLED();
 	if (fBufferList != NULL)
 		fBufferList->DeleteGroupAndPut(fReclaimSem);
-
-	delete_sem(fReclaimSem);
 }
 
 
@@ -252,7 +250,8 @@ BBufferGroup::WaitForBuffers()
 	// This has happened when can aquire "fReclaimSem"
 
 	status_t status;
-	while ((status = acquire_sem(fReclaimSem)) == B_INTERRUPTED)
+	while ((status = fBufferList->AcquireGroup(fReclaimSem, 1,
+			B_RELATIVE_TIMEOUT, B_INFINITE_TIMEOUT)) == B_INTERRUPTED)
 		;
 	if (status != B_OK)
 		return status;
@@ -260,7 +259,7 @@ BBufferGroup::WaitForBuffers()
 	// we need to release the "fReclaimSem" now, else we would block
 	// requesting of new buffers
 
-	return release_sem(fReclaimSem);
+	return fBufferList->ReleaseGroup(fReclaimSem, 1);
 }
 
 
@@ -286,7 +285,8 @@ BBufferGroup::ReclaimAllBuffers()
 
 	status_t status = B_ERROR;
 	do {
-		status = acquire_sem_etc(fReclaimSem, count, B_RELATIVE_TIMEOUT, 0);
+		status = fBufferList->AcquireGroup(fReclaimSem, count,
+			B_RELATIVE_TIMEOUT, 0);
 	} while (status == B_INTERRUPTED);
 
 	if (status != B_OK)
@@ -295,7 +295,7 @@ BBufferGroup::ReclaimAllBuffers()
 	// we need to release the "fReclaimSem" now, else we would block
 	// requesting of new buffers
 
-	return release_sem_etc(fReclaimSem, count, 0);
+	return fBufferList->ReleaseGroup(fReclaimSem, count);
 }
 
 
@@ -351,19 +351,24 @@ BBufferGroup::_Init()
 	fRequestError = B_ERROR;
 	fBufferCount = 0;
 
-	// Create the reclaim semaphore
-	// This is also used as a system wide unique identifier for this group
-	fReclaimSem = create_sem(0, "buffer reclaim sem");
-	if (fReclaimSem < 0) {
-		ERROR("BBufferGroup::InitBufferGroup: couldn't create fReclaimSem\n");
-		return (status_t)fReclaimSem;
-	}
+	fReclaimSem = -1;
 
 	fBufferList = BPrivate::SharedBufferList::Get();
 	if (fBufferList == NULL) {
 		ERROR("BBufferGroup::InitBufferGroup: SharedBufferList::Get() "
 			"failed\n");
 		return B_ERROR;
+	}
+
+	// The count of reclaimed buffers, in the shared list so that every
+	// team sees it. Its key is also the group's system wide identifier.
+	fReclaimSem = fBufferList->RegisterGroup();
+	if (fReclaimSem < 0) {
+		ERROR("BBufferGroup::InitBufferGroup: no reclaim count\n");
+		status_t status = (status_t)fReclaimSem;
+		fBufferList->Put();
+		fBufferList = NULL;
+		return status;
 	}
 
 	return B_OK;

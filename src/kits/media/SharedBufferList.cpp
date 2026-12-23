@@ -15,7 +15,10 @@
 
 #include <SharedBufferList.h>
 
+#include <errno.h>
+#include <signal.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <Autolock.h>
 #include <Buffer.h>
@@ -23,12 +26,23 @@
 
 #include <MediaDebug.h>
 #include <DataExchange.h>
+#include <libroot/futex.h>
 
 
 static BPrivate::SharedBufferList* sList = NULL;
 static area_id sArea = -1;
 static int32 sRefCount = 0;
 static BLocker sLocker("shared buffer list");
+
+// How often a waiter for the lock checks that its holder still lives.
+static const bigtime_t kLockHolderCheck = 500000;
+
+
+static bool
+team_is_alive(int32 team)
+{
+	return team > 0 && (kill((pid_t)team, 0) == 0 || errno != ESRCH);
+}
 
 
 namespace BPrivate {
@@ -134,21 +148,44 @@ SharedBufferList::DeleteGroupAndPut(sem_id groupReclaimSem)
 		Unlock();
 	}
 
+	UnregisterGroup(groupReclaimSem);
 	Put();
 }
 
 
+/*!	A futex in the list, which every team maps. A team that dies holding
+	it (killed while it played) would leave every team's media hanging: a
+	waiter that finds the holder gone takes the lock over.
+*/
 status_t
 SharedBufferList::Lock()
 {
-	if (atomic_add(&fAtom, 1) > 0) {
-		status_t status;
-		do {
-			status = acquire_sem(fSemaphore);
-		} while (status == B_INTERRUPTED);
-
-		return status;
+	int32 self = (int32)getpid();
+	int32 state = atomic_test_and_set(&fAtom, 1, 0);
+	if (state == 0) {
+		atomic_set(&fLockHolder, self);
+		return B_OK;
 	}
+
+	if (state != 2)
+		state = atomic_get_and_set(&fAtom, 2);
+	while (state != 0) {
+		status_t status = futex_wait_shared(&fAtom, 2, kLockHolderCheck);
+		if (status == B_TIMED_OUT) {
+			int32 holder = atomic_get(&fLockHolder);
+			if (holder != 0 && holder != self && !team_is_alive(holder)
+				&& atomic_test_and_set(&fLockHolder, self, holder) == holder) {
+				ERROR("SharedBufferList: team %" B_PRId32 " died holding the "
+					"lock, taking it over\n", holder);
+				atomic_set(&fAtom, 2);
+				return B_OK;
+			}
+		} else if (futex_wait_failed(status))
+			return status;
+		state = atomic_get_and_set(&fAtom, 2);
+	}
+
+	atomic_set(&fLockHolder, self);
 	return B_OK;
 }
 
@@ -156,9 +193,139 @@ SharedBufferList::Lock()
 status_t
 SharedBufferList::Unlock()
 {
-	if (atomic_add(&fAtom, -1) > 1)
-		return release_sem(fSemaphore);
+	atomic_set(&fLockHolder, 0);
+	if (atomic_get_and_set(&fAtom, 0) == 2)
+		futex_wake_shared(&fAtom, 1);
 
+	return B_OK;
+}
+
+
+sem_id
+SharedBufferList::RegisterGroup()
+{
+	if (Lock() != B_OK)
+		return B_ERROR;
+
+	int32 index = -1;
+	for (int32 i = 0; i < kMaxGroups; i++) {
+		if (fGroups[i].key == 0) {
+			index = i;
+			break;
+		}
+	}
+	if (index < 0) {
+		// the groups of teams that are gone
+		_RemoveStaleEntries();
+		for (int32 i = 0; i < kMaxGroups; i++) {
+			if (fGroups[i].key != 0 && !team_is_alive(fGroups[i].team)) {
+				fGroups[i].key = 0;
+				if (index < 0)
+					index = i;
+			}
+		}
+	}
+	if (index < 0) {
+		Unlock();
+		return B_NO_MORE_SEMS;
+	}
+
+	int32 generation = (++fGroupGeneration) & 0x7fff;
+	if (generation == 0)
+		generation = fGroupGeneration = 1;
+
+	_group_info& group = fGroups[index];
+	group.count = 0;
+	group.waiters = 0;
+	group.team = (int32)getpid();
+	group.key = (generation << 16) | (index + 1);
+	sem_id key = group.key;
+
+	Unlock();
+	return key;
+}
+
+
+void
+SharedBufferList::UnregisterGroup(sem_id groupKey)
+{
+	if (Lock() != B_OK)
+		return;
+
+	_group_info* group = _Group(groupKey);
+	if (group != NULL) {
+		group->key = 0;
+		// a waiter finds the key gone
+		atomic_add(&group->count, 1);
+		futex_wake_all_shared(&group->count);
+	}
+
+	Unlock();
+}
+
+
+/*!	acquire_sem_etc() on the group's count of reclaimed buffers. */
+status_t
+SharedBufferList::AcquireGroup(sem_id groupKey, int32 count, uint32 flags,
+	bigtime_t timeout)
+{
+	_group_info* group = _Group(groupKey);
+	if (group == NULL || count < 1)
+		return B_BAD_SEM_ID;
+
+	bigtime_t deadline = 0;
+		// none
+	bool tryOnly = false;
+	if ((flags & B_ABSOLUTE_TIMEOUT) != 0)
+		deadline = timeout;
+	else if ((flags & B_RELATIVE_TIMEOUT) != 0
+		&& timeout != B_INFINITE_TIMEOUT) {
+		if (timeout <= 0)
+			tryOnly = true;
+		else
+			deadline = system_time() + timeout;
+	}
+
+	for (;;) {
+		int32 available = atomic_get(&group->count);
+		if (group->key != groupKey)
+			return B_BAD_SEM_ID;
+		if (available >= count) {
+			if (atomic_test_and_set(&group->count, available - count,
+					available) == available) {
+				return B_OK;
+			}
+			continue;
+		}
+		if (tryOnly)
+			return B_WOULD_BLOCK;
+
+		bigtime_t left = 0;
+		if (deadline != 0) {
+			left = deadline - system_time();
+			if (left <= 0)
+				return B_TIMED_OUT;
+		}
+
+		atomic_add(&group->waiters, 1);
+		status_t status = futex_wait_shared(&group->count, available, left);
+		atomic_add(&group->waiters, -1);
+		if (futex_wait_failed(status))
+			return status;
+	}
+}
+
+
+status_t
+SharedBufferList::ReleaseGroup(sem_id groupKey, int32 count)
+{
+	_group_info* group = _Group(groupKey);
+	if (group == NULL)
+		return B_BAD_SEM_ID;
+
+	atomic_add(&group->count, count);
+	if (atomic_get(&group->waiters) > 0)
+		futex_wake_all_shared(&group->count);
 	return B_OK;
 }
 
@@ -223,7 +390,7 @@ SharedBufferList::AddBuffer(sem_id groupReclaimSem, BBuffer* buffer)
 	fInfos[fCount].reclaimed = true;
 	fCount++;
 
-	return release_sem_etc(groupReclaimSem, 1, B_DO_NOT_RESCHEDULE);
+	return ReleaseGroup(groupReclaimSem, 1);
 }
 
 
@@ -281,7 +448,7 @@ SharedBufferList::RequestBuffer(sem_id groupReclaimSem, int32 buffersInGroup,
 	do {
 		status_t status;
 		do {
-			status = acquire_sem_etc(groupReclaimSem, count, acquireFlags,
+			status = AcquireGroup(groupReclaimSem, count, acquireFlags,
 				timeout);
 		} while (status == B_INTERRUPTED);
 
@@ -293,7 +460,7 @@ SharedBufferList::RequestBuffer(sem_id groupReclaimSem, int32 buffersInGroup,
 		if (status != B_OK) {
 			ERROR("SharedBufferList:: RequestBuffer: Lock failed: %s\n",
 				strerror(status));
-			release_sem_etc(groupReclaimSem, count, 0);
+			ReleaseGroup(groupReclaimSem, count);
 			return B_ERROR;
 		}
 
@@ -311,8 +478,7 @@ SharedBufferList::RequestBuffer(sem_id groupReclaimSem, int32 buffersInGroup,
 
 					// if we requested more than one buffer, release the rest
 					if (count > 1) {
-						release_sem_etc(groupReclaimSem, count - 1,
-							B_DO_NOT_RESCHEDULE);
+						ReleaseGroup(groupReclaimSem, count - 1);
 					}
 
 					// And mark all buffers with the same ID as requested in
@@ -326,7 +492,7 @@ SharedBufferList::RequestBuffer(sem_id groupReclaimSem, int32 buffersInGroup,
 			}
 		}
 
-		release_sem_etc(groupReclaimSem, count, B_DO_NOT_RESCHEDULE);
+		ReleaseGroup(groupReclaimSem, count);
 		if (Unlock() != B_OK) {
 			ERROR("SharedBufferList:: RequestBuffer: unlock failed\n");
 			return B_ERROR;
@@ -363,7 +529,7 @@ SharedBufferList::RecycleBuffer(BBuffer* buffer)
 				continue;
 			}
 			fInfos[i].reclaimed = true;
-			release_sem_etc(fInfos[i].reclaim_sem, 1, B_DO_NOT_RESCHEDULE);
+			ReleaseGroup(fInfos[i].reclaim_sem, 1);
 		}
 	}
 
@@ -455,11 +621,10 @@ SharedBufferList::_Init()
 {
 	CALLED();
 
-	fSemaphore = create_sem(0, "shared buffer list lock");
-	if (fSemaphore < 0)
-		return fSemaphore;
-
 	fAtom = 0;
+	fLockHolder = 0;
+	fGroupGeneration = 0;
+	memset(fGroups, 0, sizeof(fGroups));
 
 	for (int32 i = 0; i < kMaxBuffers; i++) {
 		fInfos[i].id = -1;
@@ -481,9 +646,7 @@ SharedBufferList::_RemoveStaleEntries()
 {
 	int32 removed = 0;
 	for (int32 i = 0; i < fCount; i++) {
-		sem_info info;
-		if (fInfos[i].id != -1
-			&& get_sem_info(fInfos[i].reclaim_sem, &info) == B_OK)
+		if (fInfos[i].id != -1 && _GroupIsAlive(fInfos[i].reclaim_sem))
 			continue;
 
 		removed++;
@@ -511,10 +674,8 @@ SharedBufferList::_RequestBufferInOtherGroups(sem_id groupReclaimSem,
 			// TODO: this can deadlock if BBuffers with same media_buffer_id
 			// exist in more than one BBufferGroup, and RequestBuffer()
 			// is called on both groups (which should not be done).
-			status_t status;
-			do {
-				status = acquire_sem(fInfos[i].reclaim_sem);
-			} while (status == B_INTERRUPTED);
+			status_t status = AcquireGroup(fInfos[i].reclaim_sem, 1,
+				B_RELATIVE_TIMEOUT, B_INFINITE_TIMEOUT);
 
 			// try to skip entries that belong to crashed teams
 			if (status != B_OK)
@@ -530,6 +691,25 @@ SharedBufferList::_RequestBufferInOtherGroups(sem_id groupReclaimSem,
 			fInfos[i].reclaimed = false;
 		}
 	}
+}
+
+
+SharedBufferList::_group_info*
+SharedBufferList::_Group(sem_id groupKey)
+{
+	int32 index = (groupKey & 0xffff) - 1;
+	if (groupKey <= 0 || index < 0 || index >= kMaxGroups
+		|| fGroups[index].key != groupKey)
+		return NULL;
+	return &fGroups[index];
+}
+
+
+bool
+SharedBufferList::_GroupIsAlive(sem_id groupKey)
+{
+	_group_info* group = _Group(groupKey);
+	return group != NULL && team_is_alive(group->team);
 }
 
 
