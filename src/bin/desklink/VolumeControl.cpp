@@ -12,6 +12,7 @@
 
 #include "VolumeControl.h"
 
+#include <math.h>
 #include <string.h>
 #include <stdio.h>
 
@@ -33,6 +34,7 @@
 
 #include "desklink.h"
 #include "MixerControl.h"
+#include "PipeWireAudio.h"
 #include "VolumeWindow.h"
 
 
@@ -329,8 +331,19 @@ VolumeControl::MessageReceived(BMessage* message)
 			Invalidate();
 			break;
 
+		case kMsgAudioChanged:
+			// PipeWire's volume, mute or default output changed
+			if (IsEnabled() != fMixerControl->IsConnected())
+				_ConnectVolume();
+			else if (!IsTracking())
+				SetValue((int32)roundf(fMixerControl->Volume()));
+			Invalidate();
+			break;
+
 		case B_MEDIA_SERVER_STARTED:
 		{
+			if (fMixerControl->PipeWire() != NULL)
+				break;
 			BMessage reconnect(kMsgReconnectVolume);
 			BMessageRunner::StartSending(this, &reconnect, 1000000LL, 1);
 			fConnectRetries = 3;
@@ -339,6 +352,8 @@ VolumeControl::MessageReceived(BMessage* message)
 
 		case B_MEDIA_SERVER_QUIT:
 		{
+			if (fMixerControl->PipeWire() != NULL)
+				break;
 			// No media server around
 			SetLabel(B_TRANSLATE("No media server running"));
 			SetEnabled(false);
@@ -496,6 +511,7 @@ VolumeControl::_ConnectVolume()
 
 	const char* errorString = NULL;
 	float volume = 0.0f;
+	fMixerControl->SetTarget(BMessenger(this));
 	fMixerControl->Connect(&volume, &errorString);
 
 	if (errorString != NULL) {
@@ -515,8 +531,8 @@ VolumeControl::_ConnectVolume()
 
 	SetEnabled(errorString == NULL);
 
-	fOriginalValue = (int32)volume;
-	SetValue((int32)volume);
+	fOriginalValue = (int32)roundf(volume);
+	SetValue(fOriginalValue);
 }
 
 

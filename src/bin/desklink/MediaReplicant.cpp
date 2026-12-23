@@ -17,6 +17,7 @@
 //! Volume control, and media shortcuts in Deskbar
 
 
+#include <math.h>
 #include <new>
 #include <stdio.h>
 #include <string.h>
@@ -30,6 +31,7 @@
 #include <IconUtils.h>
 #include <Menu.h>
 #include <MenuItem.h>
+#include <MessageRunner.h>
 #include <Path.h>
 #include <PopUpMenu.h>
 #include <Resources.h>
@@ -43,6 +45,7 @@
 #include "AudioDevices.h"
 #include "desklink.h"
 #include "MixerControl.h"
+#include "PipeWireAudio.h"
 #include "VolumeControl.h"
 #include "VolumeWindow.h"
 
@@ -54,6 +57,8 @@
 static const uint32 kMsgOpenMediaSettings = 'mese';
 static const uint32 kMsgSetAudioOutput = 'saou';
 static const uint32 kMsgSetAudioInput = 'sain';
+static const uint32 kMsgReconnectPipeWire = 'rcpw';
+static const bigtime_t kReconnectDelay = 2000000;
 
 static const char* kReplicantName = "MediaReplicant";
 	// R5 name needed, Media prefs manel removes by name
@@ -106,7 +111,7 @@ public:
 		if (control->IsMuted())
 			text = fMuteMessage;
 		else
-			text.SetToFormat(B_TRANSLATE("%g dB"), control->Volume());
+			text.SetToFormat(B_TRANSLATE("%g dB"), roundf(control->Volume()));
 
 		if (!fOutput.IsEmpty()) {
 			text << "\n" << B_TRANSLATE_COMMENT("Output:",
@@ -160,7 +165,10 @@ private:
 
 			status_t		_DisconnectMixer();
 			status_t		_ConnectMixer();
+			bool			_PipeWireLost();
+			void			_ScheduleReconnect(int32 attempt);
 			void			_UpdateDeviceNames();
+			void			_UpdateToolTip();
 			BMenu*			_MakeDeviceMenu(const char* label, bool outputs,
 								uint32 what);
 
@@ -325,61 +333,69 @@ MediaReplicant::MessageReceived(BMessage* message)
 		case kMsgSetAudioOutput:
 		case kMsgSetAudioInput:
 		{
-			int32 node;
-			if (message->FindInt32("node", &node) != B_OK)
-				break;
-			int32 inputID;
-			if (message->FindInt32("input", &inputID) != B_OK)
-				inputID = -1;
-
-			AudioDevices devices;
+			bool output = message->what == kMsgSetAudioOutput;
+			AudioDevices devices(fMixerControl != NULL
+				? fMixerControl->PipeWire() : NULL);
 			status_t status;
-			if (message->what == kMsgSetAudioOutput)
-				status = devices.SetOutput(node, inputID);
-			else
-				status = devices.SetInput(node);
+			const char* pipeWireName;
+			if (message->FindString("pipewire", &pipeWireName) == B_OK)
+				status = devices.SetPipeWireDefault(output, pipeWireName);
+			else {
+				int32 node;
+				if (message->FindInt32("node", &node) != B_OK)
+					break;
+				int32 inputID;
+				if (message->FindInt32("input", &inputID) != B_OK)
+					inputID = -1;
+				status = output ? devices.SetOutput(node, inputID)
+					: devices.SetInput(node);
+			}
 			if (status != B_OK) {
 				fprintf(stderr, "MediaReplicant: could not set the audio %s: "
-					"%s\n", message->what == kMsgSetAudioOutput
-						? "output" : "input", strerror(status));
+					"%s\n", output ? "output" : "input", strerror(status));
 			}
-			// (the media server tells us with B_MEDIA_DEFAULT_CHANGED)
+			// (PipeWire tells us with kMsgAudioChanged, the media server
+			// with B_MEDIA_DEFAULT_CHANGED)
+			break;
+		}
+
+		case kMsgAudioChanged:
+			// PipeWire's volume, mute, outputs or defaults changed
+			if (_PipeWireLost()) {
+				// PipeWire went away (restarted, or the session's ended):
+				// a new one is another connection
+				_ScheduleReconnect(0);
+				break;
+			}
+			_UpdateToolTip();
+			Invalidate();
+			break;
+
+		case kMsgReconnectPipeWire:
+		{
+			_ConnectMixer();
+			// a minute, then the Media Kit's mixer stays
+			int32 attempt = message->GetInt32("attempt", 0);
+			if ((fMixerControl == NULL || fMixerControl->PipeWire() == NULL
+					|| _PipeWireLost()) && attempt < 30)
+				_ScheduleReconnect(attempt + 1);
+			_UpdateToolTip();
+			Invalidate();
 			break;
 		}
 
 		case kMsgToggleBeep:
-		{
-			if (fMixerControl == NULL)
-				break;
-
-			BMenuItem* item;
-			if (message->FindPointer("source", (void**)&item) != B_OK)
-				break;
-
-			if (!item->IsEnabled())
-				break;
-
-			item->SetMarked(!item->IsMarked());
-			fMixerControl->SetBeep(item->IsMarked());
+			// (Not from the item in the message's "source": the pop-up menu
+			// runs asynchronously and deletes itself, item and all, when it
+			// closes, which can be before this message is handled.)
+			if (fMixerControl != NULL)
+				fMixerControl->SetBeep(!fMixerControl->Beep());
 			break;
-		}
 
 		case kMsgToggleMute:
-		{
-			if (fMixerControl == NULL)
-				break;
-
-			BMenuItem* item;
-			if (message->FindPointer("source", (void**)&item) != B_OK)
-				break;
-
-			if (!item->IsEnabled())
-				break;
-
-			item->SetMarked(!item->IsMarked());
-			fMixerControl->SetMuted(item->IsMarked());
+			if (fMixerControl != NULL)
+				fMixerControl->SetMuted(!fMixerControl->IsMuted());
 			break;
-		}
 
 		case B_MOUSE_WHEEL_CHANGED:
 		{
@@ -415,11 +431,26 @@ MediaReplicant::MessageReceived(BMessage* message)
 			break;
 
 		case B_MEDIA_SERVER_STARTED:
-			_ConnectMixer();
+			if (fMixerControl == NULL || fMixerControl->PipeWire() == NULL)
+				_ConnectMixer();
 			break;
 
 		case B_MEDIA_SERVER_QUIT:
-			_DisconnectMixer();
+			// (Not _DisconnectMixer(): that would stop watching for the
+			// media server to come back. With PipeWire's volume, the
+			// media server is not needed at all.)
+			if (fMixerControl != NULL && fMixerControl->PipeWire() == NULL) {
+				BMediaRoster* roster = BMediaRoster::CurrentRoster();
+				if (roster != NULL
+					&& fMixerControl->MuteNode() != media_node::null) {
+					roster->StopWatching(this, fMixerControl->MuteNode(),
+						B_MEDIA_NEW_PARAMETER_VALUE);
+				}
+				delete fMixerControl;
+				fMixerControl = NULL;
+				SetToolTip(B_TRANSLATE("Media services not running"));
+				Invalidate();
+			}
 			break;
 
 		case B_MEDIA_NODE_CREATED:
@@ -432,8 +463,13 @@ MediaReplicant::MessageReceived(BMessage* message)
 			if (roster != NULL
 				&& message->FindInt32("media_node_id", &mixerNodeID) == B_OK
 				&& roster->GetNodeFor(mixerNodeID, &mixerNode) == B_OK) {
-				if (mixerNode.kind == B_SYSTEM_MIXER)
+				// (kind is a set of flags: the mixer is a producer and a
+				// consumer too, so it never equals B_SYSTEM_MIXER)
+				if ((mixerNode.kind & B_SYSTEM_MIXER) != 0
+					&& (fMixerControl == NULL
+						|| fMixerControl->PipeWire() == NULL)) {
 					_ConnectMixer();
+				}
 
 				roster->ReleaseNode(mixerNode);
 				Invalidate();
@@ -552,19 +588,20 @@ status_t
 MediaReplicant::_DisconnectMixer()
 {
 	BMediaRoster* roster = BMediaRoster::CurrentRoster();
-	if (roster == NULL)
-		return B_ERROR;
-
-	roster->StopWatching(this, B_MEDIA_SERVER_STARTED);
-	roster->StopWatching(this, B_MEDIA_SERVER_QUIT);
-	roster->StopWatching(this, B_MEDIA_NODE_CREATED);
-	roster->StopWatching(this, B_MEDIA_DEFAULT_CHANGED);
+	if (roster != NULL) {
+		roster->StopWatching(this, B_MEDIA_SERVER_STARTED);
+		roster->StopWatching(this, B_MEDIA_SERVER_QUIT);
+		roster->StopWatching(this, B_MEDIA_NODE_CREATED);
+		roster->StopWatching(this, B_MEDIA_DEFAULT_CHANGED);
+	}
 
 	if (fMixerControl == NULL)
 		return B_OK;
 
-	if (fMixerControl->MuteNode() != media_node::null)
-		roster->StopWatching(this, fMixerControl->MuteNode(), B_MEDIA_NEW_PARAMETER_VALUE);
+	if (roster != NULL && fMixerControl->MuteNode() != media_node::null) {
+		roster->StopWatching(this, fMixerControl->MuteNode(),
+			B_MEDIA_NEW_PARAMETER_VALUE);
+	}
 
 	delete fMixerControl;
 	fMixerControl = NULL;
@@ -573,23 +610,45 @@ MediaReplicant::_DisconnectMixer()
 }
 
 
+bool
+MediaReplicant::_PipeWireLost()
+{
+	if (fMixerControl == NULL || fMixerControl->PipeWire() == NULL)
+		return false;
+	SoundState state;
+	fMixerControl->PipeWire()->Snapshot(state);
+	return !state.connected;
+}
+
+
+void
+MediaReplicant::_ScheduleReconnect(int32 attempt)
+{
+	BMessage reconnect(kMsgReconnectPipeWire);
+	reconnect.AddInt32("attempt", attempt);
+	BMessageRunner::StartSending(BMessenger(this), &reconnect,
+		kReconnectDelay, 1);
+}
+
+
 status_t
 MediaReplicant::_ConnectMixer()
 {
 	_DisconnectMixer();
 
+	// (The volume is PipeWire's when it runs: the media server need not.)
 	BMediaRoster* roster = BMediaRoster::Roster();
-	if (roster == NULL)
-		return B_ERROR;
-
-	roster->StartWatching(this, B_MEDIA_SERVER_STARTED);
-	roster->StartWatching(this, B_MEDIA_SERVER_QUIT);
-	roster->StartWatching(this, B_MEDIA_NODE_CREATED);
-	roster->StartWatching(this, B_MEDIA_DEFAULT_CHANGED);
+	if (roster != NULL) {
+		roster->StartWatching(this, B_MEDIA_SERVER_STARTED);
+		roster->StartWatching(this, B_MEDIA_SERVER_QUIT);
+		roster->StartWatching(this, B_MEDIA_NODE_CREATED);
+		roster->StartWatching(this, B_MEDIA_DEFAULT_CHANGED);
+	}
 
 	fMixerControl = new(std::nothrow) MixerControl();
 	if (fMixerControl == NULL)
 		return B_NO_MEMORY;
+	fMixerControl->SetTarget(BMessenger(this));
 
 	const char* errorString = NULL;
 	float volume = 0.0f;
@@ -597,19 +656,46 @@ MediaReplicant::_ConnectMixer()
 
 	if (errorString != NULL && *errorString != '\0') {
 		SetToolTip(errorString);
-		delete fMixerControl;
-		fMixerControl = NULL;
-		return B_ERROR;
+		if (fMixerControl->PipeWire() == NULL) {
+			delete fMixerControl;
+			fMixerControl = NULL;
+			return B_ERROR;
+		}
+		// PipeWire has no output yet: it tells us when one comes
+		return B_OK;
 	}
 
 	VolumeToolTip* tip = new VolumeToolTip(fMixerControl->VolumeWhich());
 	SetToolTip(tip);
 	_UpdateDeviceNames();
 
-	if (fMixerControl->MuteNode() != media_node::null)
-		roster->StartWatching(this, fMixerControl->MuteNode(), B_MEDIA_NEW_PARAMETER_VALUE);
+	if (roster != NULL && fMixerControl->MuteNode() != media_node::null) {
+		roster->StartWatching(this, fMixerControl->MuteNode(),
+			B_MEDIA_NEW_PARAMETER_VALUE);
+	}
 
 	return B_OK;
+}
+
+
+/*!	After PipeWire changed something: the tool tip names the volume and the
+	devices, or says that there is no output.
+*/
+void
+MediaReplicant::_UpdateToolTip()
+{
+	if (fMixerControl == NULL)
+		return;
+
+	if (!fMixerControl->IsConnected()) {
+		if (dynamic_cast<VolumeToolTip*>(ToolTip()) != NULL)
+			SetToolTip(B_TRANSLATE("No sound output"));
+		return;
+	}
+
+	if (dynamic_cast<VolumeToolTip*>(ToolTip()) == NULL)
+		SetToolTip(new VolumeToolTip(fMixerControl->VolumeWhich()));
+	_UpdateDeviceNames();
 }
 
 
@@ -622,7 +708,8 @@ MediaReplicant::_UpdateDeviceNames()
 	if (tip == NULL)
 		return;
 
-	AudioDevices devices;
+	AudioDevices devices(fMixerControl != NULL
+		? fMixerControl->PipeWire() : NULL);
 	BString output;
 	BString input;
 	devices.GetDefaultOutputName(output);
@@ -641,7 +728,8 @@ MediaReplicant::_MakeDeviceMenu(const char* label, bool outputs, uint32 what)
 	BMenu* menu = new BMenu(label);
 	menu->SetFont(be_plain_font);
 
-	AudioDevices devices;
+	AudioDevices devices(fMixerControl != NULL
+		? fMixerControl->PipeWire() : NULL);
 	std::vector<AudioDevices::Device> list;
 	if (outputs)
 		devices.GetOutputs(list);
@@ -650,7 +738,10 @@ MediaReplicant::_MakeDeviceMenu(const char* label, bool outputs, uint32 what)
 
 	for (size_t i = 0; i < list.size(); i++) {
 		BMessage* message = new BMessage(what);
-		message->AddInt32("node", list[i].node);
+		if (!list[i].pipeWireName.IsEmpty())
+			message->AddString("pipewire", list[i].pipeWireName);
+		else
+			message->AddInt32("node", list[i].node);
 		if (list[i].inputID >= 0)
 			message->AddInt32("input", list[i].inputID);
 		BMenuItem* item = new BMenuItem(list[i].name.String(), message);

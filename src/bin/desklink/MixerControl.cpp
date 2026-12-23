@@ -14,6 +14,8 @@
 
 #include "MixerControl.h"
 
+#include <math.h>
+#include <new>
 #include <string.h>
 
 #include <Debug.h>
@@ -22,8 +24,39 @@
 #include <ParameterWeb.h>
 #include <Path.h>
 
+#include "PipeWireAudio.h"
+
 
 static const char* kSettingsFile = "x-vnd.vos-desklink";
+
+// PipeWire's volume (0 to 1, cubic, as the user sees it) in the dB the
+// slider shows: 60 * log10(volume), the lowest step is silence
+static const float kPipeWireMinimum = -60.0f;
+static const float kPipeWireMaximum = 0.0f;
+static const bigtime_t kPipeWireTimeout = 1000000;
+
+
+static float
+pipewire_to_db(float volume)
+{
+	if (volume <= 0.001f)
+		return kPipeWireMinimum;
+	float db = 60.0f * log10f(volume);
+	if (db < kPipeWireMinimum)
+		return kPipeWireMinimum;
+	if (db > kPipeWireMaximum)
+		return kPipeWireMaximum;
+	return db;
+}
+
+
+static float
+db_to_pipewire(float db)
+{
+	if (db <= kPipeWireMinimum)
+		return 0.0f;
+	return powf(10.0f, db / 60.0f);
+}
 
 
 MixerControl::MixerControl()
@@ -38,7 +71,8 @@ MixerControl::MixerControl()
 	fMin(0.0f),
 	fMax(0.0f),
 	fStep(0.0f),
-	fRoster(NULL)
+	fRoster(NULL),
+	fAudio(NULL)
 {
 	fRoster = BMediaRoster::Roster();
 
@@ -48,8 +82,33 @@ MixerControl::MixerControl()
 
 MixerControl::~MixerControl()
 {
-	_SaveSettings();
 	_Disconnect();
+	delete fAudio;
+}
+
+
+/*!	The settings are saved as they change, not when the control goes: the
+	Deskbar's replicant and each volume window have a control of their
+	own, and the last one to go would otherwise write back what it read
+	when it was made.
+*/
+void
+MixerControl::SetVolumeWhich(int32 volumeWhich)
+{
+	if (fVolumeWhich == volumeWhich)
+		return;
+	fVolumeWhich = volumeWhich;
+	_SaveSettings();
+}
+
+
+void
+MixerControl::SetBeep(bool beep)
+{
+	if (fBeep == beep)
+		return;
+	fBeep = beep;
+	_SaveSettings();
 }
 
 
@@ -57,6 +116,36 @@ bool
 MixerControl::Connect(float* _value, const char** _error)
 {
 	_Disconnect();
+
+	// The volume of the output PipeWire plays to is what everything that
+	// makes a sound goes through: the programs that use PipeWire (or
+	// PulseAudio, or ALSA) directly, and the Media Kit's mixer, which is
+	// one of PipeWire's streams. The Media Kit mixer's own gain is only
+	// used without PipeWire.
+	if (fAudio == NULL) {
+		fAudio = new(std::nothrow) PipeWireAudio(fTarget);
+		if (fAudio != NULL && (fAudio->Init() != B_OK
+				|| fAudio->Sync(kPipeWireTimeout) != B_OK)) {
+			delete fAudio;
+			fAudio = NULL;
+		}
+	}
+	if (fAudio != NULL) {
+		fMin = kPipeWireMinimum;
+		fMax = kPipeWireMaximum;
+		fStep = 1;
+		if (_value != NULL)
+			*_value = Volume();
+
+		SoundEndpoint output;
+		if (fAudio->GetDefault(true, output))
+			return true;
+
+		const char* errorString = "No sound output";
+		if (_error != NULL)
+			*_error = errorString;
+		return false;
+	}
 
 	status_t status = B_OK;
 	const char* errorString = NULL;
@@ -195,6 +284,10 @@ MixerControl::Connect(float* _value, const char** _error)
 bool
 MixerControl::IsConnected()
 {
+	if (fAudio != NULL) {
+		SoundEndpoint output;
+		return fAudio->GetDefault(true, output);
+	}
 	return fGainMediaNode != media_node::null;
 }
 
@@ -202,6 +295,13 @@ MixerControl::IsConnected()
 void
 MixerControl::SetMuted(bool mute)
 {
+	if (fAudio != NULL) {
+		SoundEndpoint output;
+		if (fAudio->GetDefault(true, output))
+			fAudio->SetMuted(output.id, mute);
+		return;
+	}
+
 	if (fMuteParameter == NULL)
 		return;
 
@@ -213,6 +313,11 @@ MixerControl::SetMuted(bool mute)
 bool
 MixerControl::IsMuted()
 {
+	if (fAudio != NULL) {
+		SoundEndpoint output;
+		return fAudio->GetDefault(true, output) && output.muted;
+	}
+
 	if (fMuteParameter == NULL)
 		return false;
 
@@ -227,6 +332,19 @@ MixerControl::IsMuted()
 void
 MixerControl::SetVolume(float volume)
 {
+	if (fAudio != NULL) {
+		SoundEndpoint output;
+		if (!fAudio->GetDefault(true, output))
+			return;
+		if (volume < fMin)
+			volume = fMin;
+		else if (volume > fMax)
+			volume = fMax;
+		if (volume != pipewire_to_db(output.volume))
+			fAudio->SetVolume(output.id, db_to_pipewire(volume));
+		return;
+	}
+
 	if (fMixerParameter == NULL)
 		return;
 
@@ -243,7 +361,7 @@ MixerControl::SetVolume(float volume)
 void
 MixerControl::ChangeVolumeBy(float value)
 {
-	if (fMixerParameter == NULL || value == 0.0f)
+	if ((fAudio == NULL && fMixerParameter == NULL) || value == 0.0f)
 		return;
 
 	float volume = Volume();
@@ -254,6 +372,13 @@ MixerControl::ChangeVolumeBy(float value)
 float
 MixerControl::Volume() const
 {
+	if (fAudio != NULL) {
+		SoundEndpoint output;
+		if (!fAudio->GetDefault(true, output))
+			return kPipeWireMinimum;
+		return pipewire_to_db(output.volume);
+	}
+
 	if (fMixerParameter == NULL)
 		return 0.0f;
 
@@ -302,11 +427,11 @@ MixerControl::_LoadSettings()
 
 	int32 volumeWhich;
 	if (message.FindInt32("volwhich", &volumeWhich) == B_OK)
-		SetVolumeWhich(volumeWhich);
+		fVolumeWhich = volumeWhich;
 
 	bool dontBeep;
 	if (message.FindBool("dontbeep", &dontBeep) == B_OK)
-		SetBeep(!dontBeep);
+		fBeep = !dontBeep;
 }
 
 

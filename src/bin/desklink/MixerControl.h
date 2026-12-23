@@ -15,8 +15,10 @@
 
 
 #include <MediaRoster.h>
+#include <Messenger.h>
 
 class BContinuousParameter;
+class PipeWireAudio;
 class BParameter;
 class BParameterWeb;
 
@@ -30,14 +32,22 @@ public:
 							MixerControl();
 							~MixerControl();
 
+			void			SetTarget(BMessenger target) { fTarget = target; }
+				// who gets kMsgAudioChanged when PipeWire's volume, mute
+				// or default output change; set before Connect()
+
 			bool			Connect(float* _value = NULL, const char** _error = NULL);
 			bool			IsConnected();
 
-			void			SetVolumeWhich(int32 volumeWhich) { fVolumeWhich = volumeWhich; };
+			PipeWireAudio*	PipeWire() const { return fAudio; }
+				// non-NULL when the volume is PipeWire's (the default
+				// output's), not the Media Kit mixer's
+
+			void			SetVolumeWhich(int32 volumeWhich);
 			int32			VolumeWhich() const { return fVolumeWhich; };
 
-			void			SetBeep(bool beep) { fBeep = beep; };
-			int32			Beep() const { return fBeep; };
+			void			SetBeep(bool beep);
+			bool			Beep() const { return fBeep; };
 
 			void			SetMuted(bool mute);
 			bool			IsMuted();
@@ -68,6 +78,8 @@ private:
 			float			fMax;
 			float			fStep;
 			BMediaRoster*	fRoster;
+			BMessenger		fTarget;
+			PipeWireAudio*	fAudio;
 };
 
 

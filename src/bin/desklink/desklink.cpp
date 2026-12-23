@@ -27,6 +27,7 @@
 #include <String.h>
 
 #include "AudioDevices.h"
+#include "PipeWireAudio.h"
 #include "DeskButton.h"
 #include "VolumeWindow.h"
 
@@ -97,8 +98,12 @@ main(int, char **argv)
 		}
 
 		if (strcmp(argv[i], "--audio-devices") == 0) {
-			// the physical audio outputs and inputs, the defaults marked
-			AudioDevices devices;
+			// the physical audio outputs and inputs, the defaults marked:
+			// PipeWire's when it runs, as the applet shows them
+			PipeWireAudio audio((BMessenger()));
+			bool pipeWire = audio.Init() == B_OK
+				&& audio.Sync(2000000) == B_OK;
+			AudioDevices devices(pipeWire ? &audio : NULL);
 			std::vector<AudioDevices::Device> list;
 			for (int32 pass = 0; pass < 2; pass++) {
 				bool outputs = pass == 0;
@@ -112,7 +117,10 @@ main(int, char **argv)
 						list[j].node);
 					if (list[j].inputID >= 0)
 						printf(" input %" B_PRId32, list[j].inputID);
-					printf(" \"%s\"\n", list[j].name.String());
+					printf(" \"%s\"", list[j].name.String());
+					if (list[j].pipeWireName.Length() > 0)
+						printf(" (%s)", list[j].pipeWireName.String());
+					printf("\n");
 				}
 			}
 			return 0;

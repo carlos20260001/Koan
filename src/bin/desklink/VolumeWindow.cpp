@@ -24,6 +24,7 @@
 #include <StringView.h>
 
 #include "AudioDevices.h"
+#include "PipeWireAudio.h"
 #include "VolumeControl.h"
 
 
@@ -77,7 +78,10 @@ VolumeWindow::VolumeWindow(BRect frame)
 	box->AddChild(fVolumeSlider);
 
 	// which devices the sound goes to and comes from
-	AudioDevices devices;
+	// (PipeWire's defaults, if it runs: what everything plays to)
+	PipeWireAudio audio((BMessenger()));
+	bool pipeWire = audio.Init() == B_OK && audio.Sync(500000) == B_OK;
+	AudioDevices devices(pipeWire ? &audio : NULL);
 	BString output;
 	if (!devices.GetDefaultOutputName(output))
 		output = B_TRANSLATE("<none>");

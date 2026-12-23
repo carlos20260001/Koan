@@ -12,9 +12,14 @@
 #include <String.h>
 
 
-/*!	The physical audio inputs and outputs the media server knows (sound
-	cards, HDMI audio, USB headsets and webcam microphones), and which of
-	them are the defaults that applications use.
+class PipeWireAudio;
+
+
+/*!	The physical audio inputs and outputs (sound cards, HDMI audio, USB
+	headsets and webcam microphones), and which of them are the defaults
+	that applications use. With a PipeWire connection, they are PipeWire's
+	sinks and sources and its defaults, which all programs use, the Media
+	Kit's mixer included; without, the media server's physical nodes.
 */
 class AudioDevices {
 public:
@@ -25,9 +30,11 @@ public:
 					// the node as a whole
 				BString			name;
 				bool			isDefault;
+				BString			pipeWireName;
+					// node.name of a PipeWire sink or source, else empty
 			};
 
-								AudioDevices();
+								AudioDevices(PipeWireAudio* audio = NULL);
 
 			status_t			GetOutputs(std::vector<Device>& devices);
 			status_t			GetInputs(std::vector<Device>& devices);
@@ -39,9 +46,20 @@ public:
 			status_t			SetOutput(media_node_id node, int32 inputID);
 			status_t			SetInput(media_node_id node);
 
+			//! Makes a PipeWire sink or source the default for everyone
+			status_t			SetPipeWireDefault(bool output,
+									const char* name);
+
 private:
+			bool				_UsesPipeWire();
+			status_t			_GetPipeWireDevices(bool outputs,
+									std::vector<Device>& devices);
+			status_t			_FollowPipeWireDefault(bool output);
+
 			status_t			_GetDevices(bool outputs,
 									std::vector<Device>& devices);
+
+			PipeWireAudio*		fAudio;
 };
 
 

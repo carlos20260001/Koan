@@ -11,12 +11,18 @@
 #include <MediaNode.h>
 #include <MediaRoster.h>
 
+#include <PipeWireNodes.h>
+
+#include "PipeWireAudio.h"
+
 
 static const int32 kMaxNodes = 32;
 static const int32 kMaxInputs = 32;
 
 
-AudioDevices::AudioDevices()
+AudioDevices::AudioDevices(PipeWireAudio* audio)
+	:
+	fAudio(audio)
 {
 }
 
@@ -24,6 +30,8 @@ AudioDevices::AudioDevices()
 status_t
 AudioDevices::GetOutputs(std::vector<Device>& devices)
 {
+	if (_UsesPipeWire())
+		return _GetPipeWireDevices(true, devices);
 	return _GetDevices(true, devices);
 }
 
@@ -31,6 +39,8 @@ AudioDevices::GetOutputs(std::vector<Device>& devices)
 status_t
 AudioDevices::GetInputs(std::vector<Device>& devices)
 {
+	if (_UsesPipeWire())
+		return _GetPipeWireDevices(false, devices);
 	return _GetDevices(false, devices);
 }
 
@@ -39,7 +49,7 @@ bool
 AudioDevices::GetDefaultOutputName(BString& name)
 {
 	std::vector<Device> devices;
-	if (_GetDevices(true, devices) != B_OK)
+	if (GetOutputs(devices) != B_OK)
 		return false;
 
 	for (size_t i = 0; i < devices.size(); i++) {
@@ -56,7 +66,7 @@ bool
 AudioDevices::GetDefaultInputName(BString& name)
 {
 	std::vector<Device> devices;
-	if (_GetDevices(false, devices) != B_OK)
+	if (GetInputs(devices) != B_OK)
 		return false;
 
 	for (size_t i = 0; i < devices.size(); i++) {
@@ -84,6 +94,15 @@ AudioDevices::SetOutput(media_node_id nodeID, int32 inputID)
 	status_t status = roster->GetNodeFor(nodeID, &node);
 	if (status != B_OK)
 		return status;
+
+	// A node ID the caller remembered can be another node's by now (the
+	// media add-on server restarted, while a menu was open): connecting
+	// the system mixer to an input leaves the Media Kit without a mixer.
+	if ((node.kind & (B_BUFFER_CONSUMER | B_PHYSICAL_OUTPUT))
+			!= (B_BUFFER_CONSUMER | B_PHYSICAL_OUTPUT)) {
+		roster->ReleaseNode(node);
+		return B_BAD_VALUE;
+	}
 
 	if (inputID < 0)
 		status = roster->SetAudioOutput(node);
@@ -119,9 +138,108 @@ AudioDevices::SetInput(media_node_id nodeID)
 	if (status != B_OK)
 		return status;
 
+	if ((node.kind & (B_BUFFER_PRODUCER | B_PHYSICAL_INPUT))
+			!= (B_BUFFER_PRODUCER | B_PHYSICAL_INPUT)) {
+		roster->ReleaseNode(node);
+		return B_BAD_VALUE;
+	}
+
 	status = roster->SetAudioInput(node);
 	roster->ReleaseNode(node);
 	return status;
+}
+
+
+/*!	Makes the sink (or source) of that node.name PipeWire's default, and
+	points the Media Kit at its node that follows PipeWire's default, so
+	that the Be applications move over too.
+*/
+status_t
+AudioDevices::SetPipeWireDefault(bool output, const char* name)
+{
+	if (fAudio == NULL)
+		return B_NO_INIT;
+
+	status_t status = fAudio->SetDefault(output, name);
+	if (status != B_OK)
+		return status;
+
+	_FollowPipeWireDefault(output);
+	return B_OK;
+}
+
+
+bool
+AudioDevices::_UsesPipeWire()
+{
+	if (fAudio == NULL)
+		return false;
+	SoundState state;
+	fAudio->Snapshot(state);
+	return state.connected;
+}
+
+
+status_t
+AudioDevices::_GetPipeWireDevices(bool outputs, std::vector<Device>& devices)
+{
+	devices.clear();
+
+	SoundState state;
+	fAudio->Snapshot(state);
+	for (size_t i = 0; i < state.endpoints.size(); i++) {
+		const SoundEndpoint& endpoint = state.endpoints[i];
+		if (endpoint.output != outputs)
+			continue;
+		Device device;
+		device.node = -1;
+		device.inputID = -1;
+		device.name = endpoint.description;
+		device.isDefault = endpoint.isDefault;
+		device.pipeWireName = endpoint.name;
+		devices.push_back(device);
+	}
+	return B_OK;
+}
+
+
+status_t
+AudioDevices::_FollowPipeWireDefault(bool output)
+{
+	if (!BMediaRoster::IsRunning())
+		return B_NO_INIT;
+
+	status_t status;
+	BMediaRoster* roster = BMediaRoster::Roster(&status);
+	if (roster == NULL)
+		return status;
+
+	media_format format;
+	format.type = B_MEDIA_RAW_AUDIO;
+	live_node_info info[8];
+	int32 count = 8;
+	status = roster->GetLiveNodes(info, &count, output ? &format : NULL,
+		output ? NULL : &format,
+		output ? PIPEWIRE_DEFAULT_OUTPUT_NAME : PIPEWIRE_DEFAULT_INPUT_NAME,
+		output ? (B_BUFFER_CONSUMER | B_PHYSICAL_OUTPUT)
+			: (B_BUFFER_PRODUCER | B_PHYSICAL_INPUT));
+	if (status != B_OK)
+		return status;
+	if (count < 1)
+		return B_NAME_NOT_FOUND;
+
+	media_node current;
+	status = output ? roster->GetAudioOutput(&current)
+		: roster->GetAudioInput(&current);
+	if (status == B_OK) {
+		bool same = current.node == info[0].node.node;
+		roster->ReleaseNode(current);
+		if (same)
+			return B_OK;
+	}
+
+	return output ? roster->SetAudioOutput(info[0].node)
+		: roster->SetAudioInput(info[0].node);
 }
 
 
