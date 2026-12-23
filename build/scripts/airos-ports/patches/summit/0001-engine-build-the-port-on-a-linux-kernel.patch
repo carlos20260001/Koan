@@ -1,0 +1,236 @@
+From 06bd7d64b70b53129c3b824687444c11fd40ed73 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 16:06:49 +0000
+Subject: [PATCH] Engine: build the port on a Linux kernel against a Be API
+ there
+
+engine/patches/linux/0001-be-api-on-a-linux-kernel.patch applies on top of
+0001-haiku-port.patch. With a Linux compiler OS(LINUX) is set and the
+original kernel's OS() is not, while PLATFORM() still selects the port's
+Be API code. Kernel-level code takes WTF's existing Linux paths (memory
+status from /proc, thread priorities); the run loop, language, time zone
+and file system code on libbe stays. libbe/libroot come from
+BE_API_LINUX_LIBRARY_DIR; libgnu, libexecinfo, libbsd and libnetwork are
+not linked (glibc has them).
+
+With Koan's headers (build/scripts/summit/configure-webkit.sh), the 550
+objects of WTF, bmalloc and JavaScriptCore compile with GCC 13, and
+libJavaScriptCore's only undefined symbols are the libbe/libroot ones.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01BXBJ8d7nxDWCq6apmd76K8
+---
+
+Summit patch 0001, for carlos20260001/summit branch koan-engine (based on
+koan 8940d12). The branch could not be pushed from the session that wrote it
+(no GitHub access to the fork); apply it there with:
+
+    git -C 3rdparty/airos-apps/internet/summit checkout -b koan-engine 8940d12
+    git -C 3rdparty/airos-apps/internet/summit am \
+        ../../../../build/scripts/airos-ports/patches/summit/0001-engine-build-the-port-on-a-linux-kernel.patch
+
+It adds engine/patches/linux/0001-be-api-on-a-linux-kernel.patch (WebKit
+changes on top of engine/patches/0001-haiku-port.patch), which
+build/scripts/summit/configure-webkit.sh applies. That script also finds the
+patch here if the submodule does not have it yet.
+
+Copyright 2026, Koan contributors. Distributed under the terms of the MIT
+License (this description).
+
+ .../linux/0001-be-api-on-a-linux-kernel.patch | 184 ++++++++++++++++++
+ 1 file changed, 184 insertions(+)
+ create mode 100644 engine/patches/linux/0001-be-api-on-a-linux-kernel.patch
+
+diff --git a/engine/patches/linux/0001-be-api-on-a-linux-kernel.patch b/engine/patches/linux/0001-be-api-on-a-linux-kernel.patch
+new file mode 100644
+index 0000000..e28970a
+--- /dev/null
++++ b/engine/patches/linux/0001-be-api-on-a-linux-kernel.patch
+@@ -0,0 +1,184 @@
++Subject: [PATCH] The Haiku port on a Linux kernel (Be API over Linux)
++
++Copyright 2026, Koan contributors. Distributed under the terms of the MIT
++License (this description; the hunks below keep the licenses of the files
++they change).
++
++Applies on top of engine/patches/0001-haiku-port.patch, against the upstream
++WebKit commit pinned in engine/sources.lock.json. Applied by Koan's
++build/scripts/summit/configure-webkit.sh after tools/prepare-webkit.py.
++
++PORT=Haiku built with a Linux compiler against a Be API implemented on a
++Linux kernel (Koan: libbe, libroot2 and the Nexus module). There the compiler
++defines __linux__, not __HAIKU__: OS(LINUX) is set and OS(HAIKU) is not, and
++PLATFORM(HAIKU) (BUILDING_HAIKU__, from OptionsHaiku.cmake) still selects the
++port's Be API code. The rule this patch follows:
++
++- OS(HAIKU) stays the original kernel and its libroot (areas,
++  get_next_area_info, the runtime_loader, the original TLS and exit order).
++  On a Linux kernel those paths compile out and WTF/JSC/bmalloc take their
++  existing OS(LINUX) code, which is the right one for that kernel (mmap,
++  signals, /proc, sched_setattr).
++- What is the Be API (BLooper run loop, BLocale language and time zone,
++  BPath file system, debugger()) is PLATFORM(HAIKU) and is kept.
++
++Changes:
++- OptionsHaiku.cmake: BE_API_LINUX when CMAKE_SYSTEM_NAME is Linux, and
++  BE_API_LINUX_LIBRARY_DIR for libbe.so/libroot.so (left unlinked when unset).
++- WTF PlatformHaiku.cmake: on Linux, linux/CurrentProcessMemoryStatus.cpp,
++  linux/MemoryFootprintLinux.cpp (from /proc, all mappings) and
++  linux/HighPriorityThreads.cpp (ThreadingPOSIX's OS(LINUX) code calls it)
++  instead of the area-based haiku/ files; libbe/libroot from the SDK
++  directory, no libexecinfo (glibc has backtrace()), no /system/develop paths.
++- JavaScriptCore PlatformHaiku.cmake: no libbsd/libnetwork on Linux (glibc).
++- OptionsHaiku.cmake: no libgnu on Linux (glibc has memmem and the rest);
++  LLIntSettingsExtractor, a build-time helper, links against it otherwise.
++- WTF Assertions.h: <kernel/OS.h> for PLATFORM(HAIKU), since CRASH() and
++  WTFReportBacktrace call debugger() on the platform whatever the kernel.
++
++ Source/JavaScriptCore/PlatformHaiku.cmake |  9 ++++++---
++ Source/WTF/wtf/Assertions.h               |  4 +++-
++ Source/WTF/wtf/PlatformHaiku.cmake        | 40 +++++++++++++++++++++++++++++-----------
++ Source/cmake/OptionsHaiku.cmake           | 24 +++++++++++++++++++++++-
++ 4 files changed, 61 insertions(+), 16 deletions(-)
++
++diff --git a/Source/JavaScriptCore/PlatformHaiku.cmake b/Source/JavaScriptCore/PlatformHaiku.cmake
++index 6d3d18801..a4ab29d2b 100644
++--- a/Source/JavaScriptCore/PlatformHaiku.cmake
+++++ b/Source/JavaScriptCore/PlatformHaiku.cmake
++@@ -22,6 +22,9 @@ install(FILES API/JavaScript.h
++         DESTINATION "${HEADER_INSTALL_DIR}/JavaScriptCore"
++ )
++ 
++-list(APPEND JavaScriptCore_LIBRARIES
++-	bsd network
++-)
+++# On a Linux kernel the sockets and the BSD functions are glibc's.
+++if (NOT BE_API_LINUX)
+++    list(APPEND JavaScriptCore_LIBRARIES
+++        bsd network
+++    )
+++endif ()
++diff --git a/Source/WTF/wtf/Assertions.h b/Source/WTF/wtf/Assertions.h
++index 7f4709d67..7a8f9c3df 100644
++--- a/Source/WTF/wtf/Assertions.h
+++++ b/Source/WTF/wtf/Assertions.h
++@@ -57,7 +57,9 @@
++ #include <wtf/spi/darwin/ReasonSPI.h>
++ #endif
++ 
++-#if OS(HAIKU)
+++// debugger() is libroot's (libroot2 on a Linux kernel), used by CRASH() and
+++// WTFReportBacktrace below on the Haiku platform whatever the kernel.
+++#if PLATFORM(HAIKU)
++ #include <kernel/OS.h>
++ #include <stdio.h>
++ #endif
++diff --git a/Source/WTF/wtf/PlatformHaiku.cmake b/Source/WTF/wtf/PlatformHaiku.cmake
++index 7272fa366..89afd4f9c 100644
++--- a/Source/WTF/wtf/PlatformHaiku.cmake
+++++ b/Source/WTF/wtf/PlatformHaiku.cmake
++@@ -2,10 +2,8 @@ list(APPEND WTF_SOURCES
++     generic/MainThreadGeneric.cpp
++     generic/WorkQueueGeneric.cpp
++ 
++-    haiku/CurrentProcessMemoryStatus.cpp
++     haiku/FileSystemHaiku.cpp
++     haiku/LanguageHaiku.cpp
++-    haiku/MemoryFootprintHaiku.cpp
++     haiku/RunLoopHaiku.cpp
++     haiku/TimeZoneHaiku.cpp
++ 
++@@ -33,14 +31,34 @@ list(APPEND WTF_PUBLIC_HEADERS
++     unix/UnixFileDescriptor.h
++ )
++ 
++-list(APPEND WTF_LIBRARIES
++-    ${ZLIB_LIBRARIES}
++-    be execinfo
++-)
++-
++-list(APPEND WTF_INCLUDE_DIRECTORIES
++-    /system/develop/headers/private/system/arch/$ENV{BE_HOST_CPU}/
++-    /system/develop/headers/private/system
++-)
+++# The Be API on a Linux kernel (BE_API_LINUX, OptionsHaiku.cmake): OS(LINUX) is
+++# set and OS(HAIKU) is not, so the code that asks the kernel (memory status,
+++# thread priorities) takes WTF's Linux implementation, and the Be API parts
+++# above (BLooper run loop, BLocale language and time zone, BPath file system)
+++# stay as they are.
+++if (BE_API_LINUX)
+++    list(APPEND WTF_SOURCES
+++        linux/CurrentProcessMemoryStatus.cpp
+++        linux/HighPriorityThreads.cpp
+++        linux/MemoryFootprintLinux.cpp
+++    )
+++    list(APPEND WTF_LIBRARIES
+++        ${ZLIB_LIBRARIES}
+++        ${BE_API_LINUX_LIBRARIES}
+++    )
+++else ()
+++    list(APPEND WTF_SOURCES
+++        haiku/CurrentProcessMemoryStatus.cpp
+++        haiku/MemoryFootprintHaiku.cpp
+++    )
+++    list(APPEND WTF_LIBRARIES
+++        ${ZLIB_LIBRARIES}
+++        be execinfo
+++    )
+++    list(APPEND WTF_INCLUDE_DIRECTORIES
+++        /system/develop/headers/private/system/arch/$ENV{BE_HOST_CPU}/
+++        /system/develop/headers/private/system
+++    )
+++endif ()
++ 
++ add_definitions(-D_DEFAULT_SOURCE)
++diff --git a/Source/cmake/OptionsHaiku.cmake b/Source/cmake/OptionsHaiku.cmake
++index 21407f14f..c4e15de27 100644
++--- a/Source/cmake/OptionsHaiku.cmake
+++++ b/Source/cmake/OptionsHaiku.cmake
++@@ -9,6 +9,26 @@ SET(PROJECT_VERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}.${PROJECT_
++ add_definitions(-DHAIKU_WEBKIT_VERSION=\"${PROJECT_VERSION}\")
++ add_definitions(-DBUILDING_HAIKU__=1)
++ 
+++# The Be API on a Linux kernel: libbe and a libroot that implements the kernel
+++# kit over Linux (Koan's libroot2 and Nexus). OS(LINUX) is set there and
+++# OS(HAIKU) is not, while PLATFORM(HAIKU) (BUILDING_HAIKU__) still selects the
+++# port's Be API code. The caller gives the headers' include flags in
+++# CMAKE_C_FLAGS/CMAKE_CXX_FLAGS (build/scripts/summit/configure-webkit.sh in
+++# Koan) and the directory of libbe.so and libroot.so here; without it the
+++# libraries link with their Be API symbols left undefined.
+++if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+++    set(BE_API_LINUX ON)
+++    set(BE_API_LINUX_LIBRARY_DIR "" CACHE PATH "Directory with libbe.so and libroot.so of the Be API on Linux")
+++    if (BE_API_LINUX_LIBRARY_DIR)
+++        find_library(BE_API_LINUX_LIBBE be PATHS ${BE_API_LINUX_LIBRARY_DIR} NO_DEFAULT_PATH REQUIRED)
+++        find_library(BE_API_LINUX_LIBROOT root PATHS ${BE_API_LINUX_LIBRARY_DIR} NO_DEFAULT_PATH REQUIRED)
+++        set(BE_API_LINUX_LIBRARIES ${BE_API_LINUX_LIBBE} ${BE_API_LINUX_LIBROOT})
+++    else ()
+++        message(WARNING "BE_API_LINUX_LIBRARY_DIR is not set: libbe and libroot are not linked")
+++        set(BE_API_LINUX_LIBRARIES "")
+++    endif ()
+++endif ()
+++
++ CALCULATE_LIBRARY_VERSIONS_FROM_LIBTOOL_TRIPLE(JAVASCRIPTCORE 25 4 7)
++ 
++ # Force libstdc++ to export std::isinf and friends. This should be fixed on
++@@ -482,7 +502,8 @@ endif ()
++ #set(CMAKE_CXX_VISIBILITY_PRESET hidden)
++ #set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
++ 
++-# Always link libgnu (memmem, ...)
+++# Always link libgnu (memmem, ...); glibc has those functions itself.
+++if (NOT BE_API_LINUX)
++ find_library(GNU_LIBRARY gnu)
++ 
++ set(CMAKE_C_STANDARD_LIBRARIES
++@@ -491,6 +512,7 @@ set(CMAKE_C_STANDARD_LIBRARIES
++ set(CMAKE_CXX_STANDARD_LIBRARIES
++ 	"${CMAKE_CXX_STANDARD_LIBRARIES} ${GNU_LIBRARY}"
++ )
+++endif ()
++ 
++ # chrome.offscreen (MV3 offscreen documents). WebKit implements the API behind this
++ # flag; the Haiku port provides the UI-process half in
+-- 
+2.43.0
+

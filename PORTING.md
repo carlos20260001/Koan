@@ -1476,6 +1476,44 @@ plain C++20 shared with every platform.
       (areas, `get_system_info`, `system_time`: libroot2 has most) and what is
       the Be API), then WebCore (Curl network, Cairo/Skia, Media Kit media),
       then WebKit2 (its IPC over Haiku ports/BMessenger runs on Nexus ports)
+  - [x] P2a WTF, bmalloc and JavaScriptCore compile on Linux against Koan's
+        headers (branch `summit-engine`, 2026-12-23, cloud container, GCC 13.3,
+        CMake 3.28, ICU 74, 4 cores). `build/scripts/summit/configure-webkit.sh
+        --build` prepares WebKit `0a0eae4697` with the Haiku patch
+        (sha256 `43ed795a…`) in Summit's ignored `.cache/WebKit`, applies
+        Summit's `engine/patches/linux/0001-be-api-on-a-linux-kernel.patch`,
+        configures `PORT=Haiku` JSC-only (WebCore/WebKit off, WebRTC/media
+        stream off) with `-D__VOS__=1`, `-include LinuxBuildCompatibility.h`
+        and Koan's header directories after the system ones (`-idirafter`),
+        and compiles 550/550 objects (WTF 179, bmalloc 173, JSC 198 unified)
+        with no errors; the build-time helpers `LLIntSettingsExtractor` and
+        `LLIntOffsetsExtractor` link and run (they generate the LLInt
+        offsets). The Be API sources (`RunLoopHaiku` on BLooper/BHandler,
+        `LanguageHaiku`, `TimeZoneHaiku` on BLocaleRoster, `FileSystemHaiku`
+        on BPath) compile against `headers/os` (ninja deps checked).
+        The split (`OS(HAIKU)` = the original kernel and libroot, compiled out
+        on Linux, where WTF's `OS(LINUX)` code is the right one;
+        `PLATFORM(HAIKU)` = the Be API, kept): CMake only, plus one header.
+        Memory status and footprint from `/proc` (`linux/`) instead of areas,
+        `linux/HighPriorityThreads.cpp`, no libgnu/libexecinfo/libbsd/
+        libnetwork (glibc), libbe/libroot from `BE_API_LINUX_LIBRARY_DIR`;
+        `Assertions.h` includes `<kernel/OS.h>` for `PLATFORM(HAIKU)` since
+        `CRASH()` calls `debugger()`. Summit commit `06bd7d6` on `koan-engine`
+        could not be pushed (no GitHub access to the fork from that session):
+        `build/scripts/airos-ports/patches/summit/0001-engine-build-the-port-on-a-linux-kernel.patch`
+        (`git am` in the submodule; the submodule pointer is unchanged)
+  - [ ] P2b link: `libJavaScriptCore.so` fails only on 91 undefined Be API
+        symbols (BLooper 33, BHandler 17, BMessage 10, BMessenger,
+        BLocaleRoster, BTimeZone, BPath, BString, BArchivable, BApplication,
+        `be_app`, `debugger`, `find_thread`, `rename_thread`,
+        `find_directory`), all from the four Be API sources above and all
+        provided by libbe/libroot2; list in
+        `build/scripts/summit/webkit-be-api-symbols.txt`. Next: in the build
+        container, `KOAN_LIB_DIR=<build>/lib configure-webkit.sh --build all`,
+        then run `jsc` and `tools/test-jsc-in-vm.sh`'s checks on Koan
+  - Not verified: linking against libbe/libroot, running jsc, anything in
+    QEMU; `ENABLE_WEB_RTC` and `ENABLE_MEDIA_STREAM` are off for P2a
+    (libevent/libwebrtc come with WebCore)
 - [ ] P3 the browser: `Summit` against libbe on CMake (`src/ui` uses
       `WebKitView`, `WebKitContext`, `WebKitEmbedding`, `WebKitInfo`,
       `WebKitDiagnostics`, `WebKitInspector`, `WebKitExtensionPermission`),
@@ -1562,3 +1600,4 @@ plain C++20 shared with every platform.
 | 2026-12-14 | `15529b7c52` | M10 volume applet: `desklink` as a RunnableAddOn (Deskbar's `load_add_on()` + `instantiate_deskbar_item`); classic Media Kit in the image (`libmedia`, `media_server`, `media_addon_server`; janus_session starts `media_server` at login); media_addon_server opens add-ons through the directory's virtual ref; `xfer_entry_ref` carries a path between teams; libroot2 `strdup`/`strndup` keep their NULL test (GCC deleted it); writer add-on heap overflow fixed; `esound_sink` left out of the image as in air/OS; postinst makes `/system/bin` a link to `/bin` again (it was a directory holding `bin -> /bin`). Verified on koan-devkit (hand-deployed binaries): Media Kit lists PipeWire's outputs and inputs, the mixer plays into PipeWire, `desklink --add-volume` puts the speaker in the Deskbar tray, `setvolume` moves the mixer gain. Not verified: janus_session's start of `media_server` at login and the postinst link (need a new package/image and a fresh login) |
 | 2026-12-14 | (this commit) | Follow-ups to the volume applet: index_server opens its analyser add-ons through the directory's virtual ref (as media_addon_server and input_server); libroot2's fatal-signal handler no longer allocates (`backtrace_symbols_fd`, libgcc_s loaded at start) and arms a 10 s `alarm()` unless `VOS_DEBUGGER_ACTION` is `gdb`/`wait`, so a crash on a corrupted heap ends the team instead of hanging on the malloc lock; Debug builds still print libbacktrace's file:line after the raw trace. Verified on koan-devkit: a threaded heap-overflow test hung for good with the old libroot and now prints its stack and exits at once; `wait` still waits; the fixed index_server (run by hand, it is not in the image) loads AudioTagAnalyser and FullTextAnalyser |
 | 2026-12-14 | (this commit) | M14 Wayland GPU clients: smithay-koan advertises `zwp_linux_dmabuf_v1` v4, its feedback naming the render node (`VOS_WAYLAND_RENDER_NODE` or the first `/dev/dri/renderD*`), ARGB/XRGB/ABGR/XBGR8888 linear; Mesa picks the hardware driver (EGL was llvmpipe, hardware Vulkan swapchains failed). Zero copy: a toplevel that is one dmabuf surface goes to app_server as that buffer (`set_dmabuf` callback, `koan_cmd_set_buffer.dmabuf_fd`), shown as a keyed overlay the KMS GLES pass samples (`HWInterface::ImportOverlayBuffer`, `BitmapManager::CreateImportedOverlayBitmap`, KmsOverlay fourcc/offset); subsurfaces, popups and other buffers are composed as before, and a dmabuf the pass cannot take is copied through a mapping. `Overlay::TakeOverToken` now moves the channel. `VOS_WAYLAND_ZERO_COPY=0` turns it off. Display modes: the `displays` settings keep each output's exact timing and `SetScreenMode` stores them, so a mode the monitor does not list (1366x768@59.95 on a 1360x768 monitor) comes back at the next start. Verified on koan-devkit (Intel HD 4600): `eglinfo -p wayland` reports the Intel driver, es2gears (GLES) and vkcube (Vulkan) on Wayland, the GPU frame dump (`/tmp/vos-kms-dump-request`) shows both from their own buffers with correct overlap; 1366x768@59.95 back after a session restart. smithay-koan tests 20/20. Not done: no explicit sync (a client may reuse a released buffer while the pass still samples it), screenshots of zero-copy windows show the key colour (they read the CPU frame buffer) |
+| 2026-12-23 | (this commit) | M17 P2a: Summit engine (`PORT=Haiku`, WebKit `0a0eae4697`) on Linux against Koan's headers, `build/scripts/summit/configure-webkit.sh`: WTF, bmalloc and JavaScriptCore compile, 550/550 objects (GCC 13.3, cloud container); `libJavaScriptCore.so` links but for 91 Be API symbols of libbe/libroot (no Koan libraries there). Summit change saved as `build/scripts/airos-ports/patches/summit/0001-*.patch` (fork not pushable from the session) |

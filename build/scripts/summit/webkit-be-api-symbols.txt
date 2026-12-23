@@ -1,0 +1,95 @@
+# Be API symbols that libJavaScriptCore.so (Summit engine, PORT=Haiku on Linux,
+# M17 P2) leaves undefined when linked without libbe/libroot: what Koan's libbe.so
+# and libroot.so must export (check with nm -D --defined-only). Demangled, one per
+# line; from the link of 2026-12-23 at WebKit 0a0eae4697.
+BApplication::InitCheck() const
+BArchivable::AllArchived(BMessage*) const
+BArchivable::AllUnarchived(BMessage const*)
+BArchivable::_ReservedArchivable3()
+BHandler::AddFilter(BMessageFilter*)
+BHandler::Archive(BMessage*, bool) const
+BHandler::BHandler(char const*)
+BHandler::GetSupportedSuites(BMessage*)
+BHandler::LockLooper()
+BHandler::Looper() const
+BHandler::MessageReceived(BMessage*)
+BHandler::Perform(unsigned int, void*)
+BHandler::RemoveFilter(BMessageFilter*)
+BHandler::ResolveSpecifier(BMessage*, int, BMessage*, int, char const*)
+BHandler::SendNotices(unsigned int, BMessage const*)
+BHandler::SetFilterList(BList*)
+BHandler::SetNextHandler(BHandler*)
+BHandler::_ReservedHandler2()
+BHandler::_ReservedHandler3()
+BHandler::_ReservedHandler4()
+BHandler::~BHandler()
+BLocaleRoster::Default()
+BLocaleRoster::GetDefaultTimeZone(BTimeZone*) const
+BLocaleRoster::GetPreferredLanguages(BMessage*) const
+BLocaleRoster::Refresh()
+BLooper::AddCommonFilter(BMessageFilter*)
+BLooper::AddHandler(BHandler*)
+BLooper::Archive(BMessage*, bool) const
+BLooper::BLooper(char const*, int, int)
+BLooper::ConvertToMessage(void*, int)
+BLooper::DispatchMessage(BMessage*, BHandler*)
+BLooper::GetSupportedSuites(BMessage*)
+BLooper::IsMessageWaiting() const
+BLooper::Lock()
+BLooper::LockingThread() const
+BLooper::LooperForThread(int)
+BLooper::MessageFromPort(long)
+BLooper::MessageQueue() const
+BLooper::MessageReceived(BMessage*)
+BLooper::Perform(unsigned int, void*)
+BLooper::PostMessage(unsigned int, BHandler*, BHandler*)
+BLooper::Quit()
+BLooper::QuitRequested()
+BLooper::RemoveCommonFilter(BMessageFilter*)
+BLooper::RemoveHandler(BHandler*)
+BLooper::ResolveSpecifier(BMessage*, int, BMessage*, int, char const*)
+BLooper::Run()
+BLooper::SetCommonFilterList(BList*)
+BLooper::Thread() const
+BLooper::Unlock()
+BLooper::_ReservedLooper1()
+BLooper::_ReservedLooper2()
+BLooper::_ReservedLooper3()
+BLooper::_ReservedLooper4()
+BLooper::_ReservedLooper5()
+BLooper::_ReservedLooper6()
+BLooper::task_looper()
+BLooper::~BLooper()
+BMessage::AddInt64(char const*, long)
+BMessage::AddPointer(char const*, void const*)
+BMessage::BMessage()
+BMessage::BMessage(unsigned int)
+BMessage::FindInt64(char const*, long*) const
+BMessage::FindPointer(char const*, void**) const
+BMessage::FindString(char const*, char const**) const
+BMessage::FindString(char const*, int, BString*) const
+BMessage::GetInfo(char const*, unsigned int*, int*) const
+BMessage::~BMessage()
+BMessageFilter::BMessageFilter(unsigned int, filter_result (*)(BMessage*, BHandler**, BMessageFilter*))
+BMessageQueue::CountMessages() const
+BMessageQueue::NextMessage()
+BMessenger::BMessenger(BHandler const*, BLooper const*, int*)
+BMessenger::BMessenger(BMessenger const&)
+BMessenger::SendMessage(BMessage*, BHandler*, long) const
+BMessenger::~BMessenger()
+BPath::BPath()
+BPath::Path() const
+BPath::~BPath()
+BString::BString()
+BString::ReplaceAll(char, char, int)
+BString::~BString()
+BTimeZone::BTimeZone(char const*, BLanguage const*)
+BTimeZone::ID() const
+BTimeZone::~BTimeZone()
+be_app
+debugger
+find_directory(directory_which, BPath*, bool, BVolume*)
+find_thread
+rename_thread
+typeinfo for BHandler
+typeinfo for BLooper
