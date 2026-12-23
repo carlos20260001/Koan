@@ -14,6 +14,7 @@
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/statvfs.h>
+#include <sys/xattr.h>
 
 #include <pthread.h>
 
@@ -151,10 +152,20 @@ LinuxVolume::FillVolumeInfo(const BPrivate::MountEntry& entry, fs_info* info)
 	// BVolume::KnowsAttr() said no, and Tracker kept every folder's state,
 	// the Desktop's background with it, in its per-user store instead of
 	// the folder, where Backgrounds writes it: the wallpaper never showed.
+	bool hasXattr = false;
 	for (int i = 0; kXattrTypes[i] != NULL; i++) {
 		if (strcmp(fsType, kXattrTypes[i]) == 0)
-			info->flags |= B_FS_HAS_MIME | B_FS_HAS_ATTR;
+			hasXattr = true;
 	}
+	// Others are asked: the live system's root is an overlay on a tmpfs,
+	// which keeps user.* attributes too. A missing attribute (ENODATA)
+	// means the file system has them; ENOTSUP that it has none.
+	if (!hasXattr) {
+		hasXattr = getxattr(mntDir, "user.beos.probe", NULL, 0) >= 0
+			|| errno == ENODATA;
+	}
+	if (hasXattr)
+		info->flags |= B_FS_HAS_MIME | B_FS_HAS_ATTR;
 
 	if ((vfs.f_flag & ST_RDONLY) != 0
 			|| (entry.flags & MS_RDONLY) != 0
