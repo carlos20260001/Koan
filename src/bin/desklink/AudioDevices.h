@@ -54,7 +54,6 @@ private:
 			bool				_UsesPipeWire();
 			status_t			_GetPipeWireDevices(bool outputs,
 									std::vector<Device>& devices);
-			status_t			_FollowPipeWireDefault(bool output);
 
 			status_t			_GetDevices(bool outputs,
 									std::vector<Device>& devices);

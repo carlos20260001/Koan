@@ -4,7 +4,7 @@
  */
 
 
-#include "OutputVolume.h"
+#include "SoundVolume.h"
 
 #include <math.h>
 #include <new>
@@ -69,8 +69,8 @@ slider_to_db(int32 value)
 }
 
 
-/*static*/ OutputVolume*
-OutputVolume::Create()
+/*static*/ SoundVolume*
+SoundVolume::Create(bool output)
 {
 	PipeWireAudio* audio = new(std::nothrow) PipeWireAudio(BMessenger());
 	if (audio == NULL)
@@ -79,20 +79,21 @@ OutputVolume::Create()
 		delete audio;
 		return NULL;
 	}
-	SoundEndpoint output;
-	if (!audio->GetDefault(true, output)) {
+	SoundEndpoint device;
+	if (!audio->GetDefault(output, device)) {
 		delete audio;
 		return NULL;
 	}
-	return new(std::nothrow) OutputVolume(audio);
+	return new(std::nothrow) SoundVolume(audio, output);
 }
 
 
-OutputVolume::OutputVolume(PipeWireAudio* audio)
+SoundVolume::SoundVolume(PipeWireAudio* audio, bool output)
 	:
 	BGroupView(B_VERTICAL, 0),
 	fAudio(audio),
-	fOutputID(UINT32_MAX),
+	fOutput(output),
+	fDeviceID(UINT32_MAX),
 	fDragging(false)
 {
 	fSlider = new BSlider("volume", NULL, new BMessage(kMsgVolumeDone), 0,
@@ -128,14 +129,14 @@ OutputVolume::OutputVolume(PipeWireAudio* audio)
 }
 
 
-OutputVolume::~OutputVolume()
+SoundVolume::~SoundVolume()
 {
 	delete fAudio;
 }
 
 
 void
-OutputVolume::AttachedToWindow()
+SoundVolume::AttachedToWindow()
 {
 	BGroupView::AttachedToWindow();
 
@@ -147,32 +148,32 @@ OutputVolume::AttachedToWindow()
 
 
 void
-OutputVolume::MessageReceived(BMessage* message)
+SoundVolume::MessageReceived(BMessage* message)
 {
 	switch (message->what) {
 		case kMsgAudioChanged:
 			// the volume changed elsewhere (the Deskbar, another program),
-			// or another output became the default
+			// or another device became the default
 			_Update();
 			break;
 
 		case kMsgVolumeMoved:
 			fDragging = true;
 			_ShowValue(fSlider->Value());
-			if (fOutputID != UINT32_MAX)
-				fAudio->SetVolume(fOutputID, slider_to_volume(fSlider->Value()));
+			if (fDeviceID != UINT32_MAX)
+				fAudio->SetVolume(fDeviceID, slider_to_volume(fSlider->Value()));
 			break;
 
 		case kMsgVolumeDone:
 			fDragging = false;
 			_ShowValue(fSlider->Value());
-			if (fOutputID != UINT32_MAX)
-				fAudio->SetVolume(fOutputID, slider_to_volume(fSlider->Value()));
+			if (fDeviceID != UINT32_MAX)
+				fAudio->SetVolume(fDeviceID, slider_to_volume(fSlider->Value()));
 			break;
 
 		case kMsgMute:
-			if (fOutputID != UINT32_MAX)
-				fAudio->SetMuted(fOutputID, fMute->Value() == B_CONTROL_ON);
+			if (fDeviceID != UINT32_MAX)
+				fAudio->SetMuted(fDeviceID, fMute->Value() == B_CONTROL_ON);
 			break;
 
 		default:
@@ -183,13 +184,13 @@ OutputVolume::MessageReceived(BMessage* message)
 
 
 void
-OutputVolume::_Update()
+SoundVolume::_Update()
 {
-	SoundEndpoint output;
-	bool found = fAudio->GetDefault(true, output);
-	fOutputID = found ? output.id : UINT32_MAX;
+	SoundEndpoint device;
+	bool found = fAudio->GetDefault(fOutput, device);
+	fDeviceID = found ? device.id : UINT32_MAX;
 
-	bool usable = found && output.hasVolume;
+	bool usable = found && device.hasVolume;
 	fSlider->SetEnabled(usable);
 	fMute->SetEnabled(usable);
 	if (!found)
@@ -197,19 +198,19 @@ OutputVolume::_Update()
 
 	// while the slider is dragged it shows where the pointer is
 	if (!fDragging) {
-		int32 value = volume_to_slider(output.volume);
+		int32 value = volume_to_slider(device.volume);
 		if (fSlider->Value() != value)
 			fSlider->SetValue(value);
 		_ShowValue(value);
 	}
-	int32 muted = output.muted ? B_CONTROL_ON : B_CONTROL_OFF;
+	int32 muted = device.muted ? B_CONTROL_ON : B_CONTROL_OFF;
 	if (fMute->Value() != muted)
 		fMute->SetValue(muted);
 }
 
 
 void
-OutputVolume::_ShowValue(int32 sliderValue)
+SoundVolume::_ShowValue(int32 sliderValue)
 {
 	BString text;
 	text.SetToFormat(B_TRANSLATE("%.1f dB"), slider_to_db(sliderValue));

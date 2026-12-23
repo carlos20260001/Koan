@@ -2,8 +2,8 @@
  * Copyright 2026, Koan contributors. All rights reserved.
  * Distributed under the terms of the MIT License.
  */
-#ifndef OUTPUT_VOLUME_H
-#define OUTPUT_VOLUME_H
+#ifndef SOUND_VOLUME_H
+#define SOUND_VOLUME_H
 
 
 #include <GroupView.h>
@@ -16,27 +16,30 @@ class Card;
 class PipeWireAudio;
 
 
-/*!	The volume and mute of the sound server's default output: what every
-	program plays through, the Media Kit's mixer included, and what the
-	Deskbar volume control changes too.
+/*!	The volume and mute of the sound server's default output (or input):
+	what every program plays through (or records from), the Media Kit's
+	mixer included. The Deskbar volume control changes the same output.
+	When another device becomes the default, it shows that one's.
 */
-class OutputVolume : public BGroupView {
+class SoundVolume : public BGroupView {
 public:
-	static	OutputVolume*		Create();
+	static	SoundVolume*		Create(bool output);
 									// NULL without a sound server
-	virtual						~OutputVolume();
+	virtual						~SoundVolume();
 
 	virtual	void				AttachedToWindow();
 	virtual	void				MessageReceived(BMessage* message);
 
 private:
-								OutputVolume(PipeWireAudio* audio);
+								SoundVolume(PipeWireAudio* audio,
+									bool output);
 
 			void				_Update();
 			void				_ShowValue(int32 sliderValue);
 
 			PipeWireAudio*		fAudio;
-			uint32				fOutputID;
+			bool				fOutput;
+			uint32				fDeviceID;
 			BSlider*			fSlider;
 			BStringView*		fValue;
 			BCheckBox*			fMute;
@@ -44,4 +47,4 @@ private:
 };
 
 
-#endif	// OUTPUT_VOLUME_H
+#endif	// SOUND_VOLUME_H

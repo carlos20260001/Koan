@@ -4,7 +4,7 @@
 # The classic Media Kit (libmedia) talks to media_server, whose PipeWire
 # node add-on (src/add-ons/media/media-add-ons/pipewire) provides the
 # devices; libmidi for the MIDI page; pipewire_audio for the volume of the
-# sound server's default output (OutputVolume).
+# sound server's outputs and inputs (SoundDevices, SoundVolume).
 if(NOT TARGET pipewire_audio)
 	message(STATUS "Media: skipped, needs pipewire_audio")
 	return()
@@ -20,7 +20,8 @@ Application(
 	Media.cpp
 	MediaModel.cpp
 	MediaWindow.cpp
-	OutputVolume.cpp
+	SoundDevices.cpp
+	SoundVolume.cpp
 	Pages.cpp
 	ParameterForm.cpp
 	Sidebar.cpp

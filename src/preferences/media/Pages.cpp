@@ -48,7 +48,8 @@
 #include "Cards.h"
 #include "LiveViews.h"
 #include "MediaMessages.h"
-#include "OutputVolume.h"
+#include "SoundDevices.h"
+#include "SoundVolume.h"
 #include "ParameterForm.h"
 
 
@@ -396,14 +397,19 @@ OutputPage::AttachedToWindow()
 void
 OutputPage::Build()
 {
+	// With a sound server, its outputs: the one chosen is everyone's.
 	AddTitle(B_TRANSLATE("Play sound through"));
-	AddDeviceChoices(AddCard(), ROLE_AUDIO_OUTPUT);
+	SoundDevices* devices = SoundDevices::Create(true);
+	if (devices != NULL)
+		AddView(devices);
+	else
+		AddDeviceChoices(AddCard(), ROLE_AUDIO_OUTPUT);
 
 	// The sound server's default output is what everything plays through,
 	// the Media Kit's mixer included, and what the Deskbar volume control
 	// changes: its volume is the one shown here. The Media Kit mixer's own
 	// gain stays on the Mixer page, and stands in without a sound server.
-	OutputVolume* volume = OutputVolume::Create();
+	SoundVolume* volume = SoundVolume::Create(true);
 	if (volume != NULL) {
 		AddTitle(B_TRANSLATE("Volume"));
 		AddView(volume);
@@ -543,7 +549,17 @@ void
 InputPage::Build()
 {
 	AddTitle(B_TRANSLATE("Record sound from"));
-	AddDeviceChoices(AddCard(), ROLE_AUDIO_INPUT);
+	SoundDevices* devices = SoundDevices::Create(false);
+	if (devices != NULL)
+		AddView(devices);
+	else
+		AddDeviceChoices(AddCard(), ROLE_AUDIO_INPUT);
+
+	SoundVolume* volume = SoundVolume::Create(false);
+	if (volume != NULL) {
+		AddTitle(B_TRANSLATE("Volume"));
+		AddView(volume);
+	}
 
 	if (Model()->DefaultFor(ROLE_AUDIO_INPUT) != NULL) {
 		AddTitle(B_TRANSLATE("Input level"));
