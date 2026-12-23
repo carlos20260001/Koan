@@ -48,6 +48,7 @@
 #include "Cards.h"
 #include "LiveViews.h"
 #include "MediaMessages.h"
+#include "OutputVolume.h"
 #include "ParameterForm.h"
 
 
@@ -398,9 +399,20 @@ OutputPage::Build()
 	AddTitle(B_TRANSLATE("Play sound through"));
 	AddDeviceChoices(AddCard(), ROLE_AUDIO_OUTPUT);
 
+	// The sound server's default output is what everything plays through,
+	// the Media Kit's mixer included, and what the Deskbar volume control
+	// changes: its volume is the one shown here. The Media Kit mixer's own
+	// gain stays on the Mixer page, and stands in without a sound server.
+	OutputVolume* volume = OutputVolume::Create();
+	if (volume != NULL) {
+		AddTitle(B_TRANSLATE("Volume"));
+		AddView(volume);
+	}
+
 	BMediaRoster* roster = BMediaRoster::CurrentRoster();
 	media_node mixer;
-	if (roster != NULL && roster->GetAudioMixer(&mixer) == B_OK) {
+	if (volume == NULL && roster != NULL
+		&& roster->GetAudioMixer(&mixer) == B_OK) {
 		BParameterWeb* web = NULL;
 		if (roster->GetParameterWebFor(mixer, &web) == B_OK && web != NULL) {
 			ParameterForm* form = new ParameterForm(web, NULL,

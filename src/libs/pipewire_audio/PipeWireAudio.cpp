@@ -476,7 +476,7 @@ PipeWireAudio::Init()
 	pw_thread_loop_lock(fLoop);
 
 	fCore = pw_context_connect(fContext,
-		pw_properties_new(PW_KEY_APP_NAME, "desklink", NULL), 0);
+		pw_properties_new(PW_KEY_APP_NAME, pw_get_prgname(), NULL), 0);
 	if (fCore == NULL) {
 		pw_thread_loop_unlock(fLoop);
 		return B_ERROR;
@@ -708,8 +708,8 @@ PipeWireAudio::PlayTestSound(const char* sinkName)
 	pw_properties* props = pw_properties_new(
 		PW_KEY_MEDIA_TYPE, "Audio",
 		PW_KEY_MEDIA_CATEGORY, "Playback",
-		PW_KEY_APP_NAME, "desklink",
-		PW_KEY_NODE_DESCRIPTION, "Sound Card test sound",
+		PW_KEY_APP_NAME, pw_get_prgname(),
+		PW_KEY_NODE_DESCRIPTION, "Test sound",
 		NULL);
 	if (sinkName != NULL && sinkName[0] != '\0')
 		pw_properties_set(props, PW_KEY_TARGET_OBJECT, sinkName);
@@ -1018,6 +1018,20 @@ PipeWireAudio::_CoreError(void* data, uint32_t id, int seq, int res,
 		pw_thread_loop_signal(audio->fLoop, false);
 		audio->_Changed();
 	}
+}
+
+
+void
+PipeWireAudio::SetTarget(BMessenger target)
+{
+	if (fLoop != NULL)
+		pw_thread_loop_lock(fLoop);
+	fTarget = target;
+	// what changed while nobody was told: the new target reads it all
+	fChangePending = true;
+	fTarget.SendMessage(kMsgAudioChanged);
+	if (fLoop != NULL)
+		pw_thread_loop_unlock(fLoop);
 }
 
 

@@ -75,6 +75,9 @@ public:
 								PipeWireAudio(BMessenger target);
 								~PipeWireAudio();
 
+			void				SetTarget(BMessenger target);
+				// who gets kMsgAudioChanged from now on; it gets one at once
+
 			status_t			Init();
 			status_t			Sync(bigtime_t timeout);
 				// waits until PipeWire told what it has: the outputs and
