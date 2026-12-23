@@ -604,6 +604,67 @@ PipeWireAudio::Snapshot(SoundState& state)
 	}
 
 	pw_thread_loop_unlock(fLoop);
+
+	_NumberSameNames(state);
+}
+
+
+/*!	Two cards of one model have one name, and so do their outputs: the
+	second and later get a number ("Built-in Audio 2"), an output the number
+	of its card, so that a list tells them apart and an output matches its
+	card's profile menu.
+*/
+/*static*/ void
+PipeWireAudio::_NumberSameNames(SoundState& state)
+{
+	std::map<uint32, int32> cardNumber;
+	for (size_t i = 0; i < state.cards.size(); i++) {
+		int32 number = 1;
+		for (size_t j = 0; j < i; j++) {
+			if (state.cards[j].description == state.cards[i].description)
+				number++;
+		}
+		cardNumber[state.cards[i].id] = number;
+	}
+	for (size_t i = 0; i < state.cards.size(); i++) {
+		int32 number = cardNumber[state.cards[i].id];
+		if (number > 1)
+			state.cards[i].description << " " << number;
+	}
+
+	std::vector<BString> original;
+	for (size_t i = 0; i < state.endpoints.size(); i++)
+		original.push_back(state.endpoints[i].description);
+
+	for (size_t i = 0; i < state.endpoints.size(); i++) {
+		SoundEndpoint& endpoint = state.endpoints[i];
+		std::map<uint32, int32>::iterator card
+			= cardNumber.find(endpoint.cardID);
+		int32 ownCardNumber = card != cardNumber.end() ? card->second : 0;
+
+		int32 same = 0;
+		int32 before = 0;
+		bool cardNumberIsUnique = ownCardNumber > 0;
+		for (size_t j = 0; j < state.endpoints.size(); j++) {
+			if (j == i || state.endpoints[j].output != endpoint.output
+				|| original[j] != original[i])
+				continue;
+			same++;
+			if (j < i)
+				before++;
+			std::map<uint32, int32>::iterator other
+				= cardNumber.find(state.endpoints[j].cardID);
+			if (other == cardNumber.end() || other->second == ownCardNumber)
+				cardNumberIsUnique = false;
+		}
+		if (same == 0)
+			continue;
+
+		// the number of its card when that tells them apart, else its place
+		int32 number = cardNumberIsUnique ? ownCardNumber : before + 1;
+		if (number > 1)
+			endpoint.description << " " << number;
+	}
 }
 
 

@@ -118,6 +118,7 @@ private:
 	static	void				_CoreError(void* data, uint32_t id, int seq,
 									int res, const char* message);
 
+	static	void				_NumberSameNames(SoundState& state);
 			status_t			_SetNodeControls(Node* node, bool setVolume,
 									float volume, bool setMute, bool muted);
 
